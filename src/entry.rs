@@ -23,7 +23,7 @@ pub enum Kind {
     Reminder,
     Memory,
     Skill,
-    /// A slice of a document (daimon-rag knowledge plane): namespace = file path,
+    /// A slice of a document (knowledge-plane client): namespace = file path,
     /// title = section, body = text. Never authored by an agent; a sync worker writes it.
     Chunk,
     // Domain-entity kinds (the knowledge-graph layer): the "things" the records are about.
@@ -225,6 +225,13 @@ pub fn slug(s: &str) -> String {
         }
     }
     let trimmed = out.trim_matches('-');
+    // No ASCII letters or digits (CJK, Arabic, emoji): hash the title so distinct titles keep
+    // distinct URIs. Truncated long titles are left as they were, to keep their old URIs.
+    if trimmed.is_empty() && !s.trim().is_empty() {
+        use sha2::{Digest, Sha256};
+        let h = Sha256::digest(s.trim().to_lowercase().as_bytes());
+        return h[..8].iter().map(|b| format!("{b:02x}")).collect();
+    }
     trimmed.chars().take(60).collect()
 }
 
@@ -295,6 +302,15 @@ mod tests {
     fn slug_kebabs_and_caps() {
         assert_eq!(slug("Ride along on ma8e!"), "ride-along-on-ma8e");
         assert_eq!(slug("  weird __ spacing  "), "weird-spacing");
+    }
+
+    #[test]
+    fn slug_of_non_ascii_titles_is_distinct_and_stable() {
+        let (a, b, c) = (slug("\u{4eca}\u{65e5}\u{306e}\u{30e1}\u{30e2}"), slug("\u{645}\u{644}\u{627}\u{62d}\u{638}\u{629}"), slug("\u{1f600}"));
+        assert!(a.len() == 16 && a != b && b != c && a != c, "{a} {b} {c}");
+        assert_eq!(a, slug("\u{4eca}\u{65e5}\u{306e}\u{30e1}\u{30e2}"));
+        // Same rule as the ASCII path: case and outer spaces do not make a new record.
+        assert_eq!(slug("\u{41f}\u{440}\u{438}\u{432}\u{435}\u{442}"), slug("  \u{43f}\u{440}\u{438}\u{432}\u{435}\u{442} "));
     }
 
     #[test]

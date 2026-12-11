@@ -148,6 +148,8 @@ for f in Cargo.toml Cargo.lock CHANGELOG.md LICENSE NOTICE README.md THIRD-PARTY
     cp "$f" "$T/src/$f"
 done
 cp scripts/package-release.sh "$T/src/scripts/"
+# the fixture needs a dated heading; the repo's own may still say Unreleased
+sed -i 's/^## \([0-9][0-9.]*\) - Unreleased$/## \1 - 2026-10-06/' "$T/src/CHANGELOG.md"
 printf 'Third-party licences (fixture)\n' >"$T/src/THIRD_PARTY_LICENSES.md"
 cd "$T/src"
 git init -q -b main
@@ -303,6 +305,9 @@ expect_refusal "refuses a dirty tree (an untracked file)" "the git tree is dirty
 clone_edit nochangelog sed -i 's/^## [0-9][0-9.]* - /## 9.9.9 - /' CHANGELOG.md
 expect_refusal "refuses a version with no CHANGELOG section" "has no '## $VERSION - " tryin nochangelog "$T/o9"
 
+clone_edit undated sed -i 's/^\(## [0-9][0-9.]* - \)[0-9-]*$/\1Unreleased/' CHANGELOG.md
+expect_refusal "refuses an undated Unreleased heading" "has no '## $VERSION - " tryin undated "$T/o9b"
+
 clone_edit nonotice git rm -q THIRD_PARTY_LICENSES.md
 expect_refusal "refuses a notice that is not committed" "THIRD_PARTY_LICENSES.md is not committed" tryin nonotice "$T/o10"
 
@@ -323,6 +328,16 @@ expect_refusal "refuses a Cargo.lock that does not carry the version" "Cargo.loc
 clone_edit taggedelsewhere sh -c 'true'
 git -C "$T/taggedelsewhere" tag "v$VERSION" HEAD~1
 expect_refusal "refuses a tag on another commit" "points at another commit" tryin taggedelsewhere "$T/o16"
+
+# the build record that build-release-container.sh writes beside release/ (<out>/BUILD)
+mkdir -p "$T/bx/release"
+cp "$T/fx/good" "$T/bx/release/dmem"
+printf 'commit %s\nlib %s\n' 0000000000000000000000000000000000000000 "$(sha256sum "$L" | cut -d ' ' -f 1)" >"$T/bx/BUILD"
+expect_refusal "refuses a binary built at another commit" "was built at commit" \
+    bash -c 'cd "$1" && shift && "$@"' _ "$T/a/repo" "$SCRIPT" --binary "$T/bx/release/dmem" --lib "$L" --out "$T/o17"
+printf 'commit %s\nlib %s\n' "$(git -C "$T/a/repo" rev-parse HEAD)" "$(printf x | sha256sum | cut -d ' ' -f 1)" >"$T/bx/BUILD"
+expect_refusal "refuses a library that is not the one the binary was built with" "is not the library" \
+    bash -c 'cd "$1" && shift && "$@"' _ "$T/a/repo" "$SCRIPT" --binary "$T/bx/release/dmem" --lib "$L" --out "$T/o18"
 
 # --- the notice, on request ------------------------------------------------------------
 

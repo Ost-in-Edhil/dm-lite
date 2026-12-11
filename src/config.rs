@@ -44,14 +44,14 @@ static CONFIG: OnceLock<Config> = OnceLock::new();
 
 /// Path to the config file: `$DM_CONFIG`, else `<config-dir>/dmem/config.toml`.
 pub fn config_path() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("DM_CONFIG") {
+    if let Some(p) = std::env::var("DM_CONFIG").ok().filter(|s| !s.trim().is_empty()) {
         return Some(PathBuf::from(p));
     }
     dirs::config_dir().map(|d| d.join("dmem").join("config.toml"))
 }
 
-/// The loaded config (cached). An ABSENT/unreadable file is fine (the embedded fallback with
-/// defaults). A file that is PRESENT but invalid TOML is fatal: silently falling back to embedded
+/// The loaded config (cached). An ABSENT file is fine (the embedded fallback with
+/// defaults). A file that is PRESENT but unreadable or invalid TOML is fatal: silently falling back to embedded
 /// would route reads/writes to the wrong (local) store while the user believes they are connected
 /// to a server. We never echo the file body in the error (it may hold a bearer token); only the
 /// parse position is reported.
@@ -65,14 +65,22 @@ fn load_config() -> Config {
     };
     let raw = match std::fs::read_to_string(&path) {
         Ok(s) => s,
-        Err(_) => return Config::default(), // absent or unreadable -> embedded fallback
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Config::default(), // absent -> embedded fallback
+        Err(e) => {
+            eprintln!(
+                "dmem: cannot read config at {} ({:?}). Refusing to fall back to local storage.",
+                path.display(),
+                e.kind()
+            );
+            std::process::exit(1);
+        }
     };
     match toml::from_str::<Config>(&raw) {
         Ok(c) => c,
         Err(e) => {
             eprintln!(
                 "dmem: config at {} is present but not valid TOML (at {}). Refusing to fall back \
-                 to local storage; fix it or re-run `dmem login` / `dmem setup`.",
+                 to local storage; fix or delete it, then run `dmem login` / `dmem setup`.",
                 path.display(),
                 parse_position(&raw, &e)
             );
@@ -144,14 +152,20 @@ pub fn server_link() -> Option<&'static ServerLink> {
     SERVER_LINK
         .get_or_init(|| {
             resolve_server_link(
-                std::env::var("DM_ENDPOINT").ok().filter(|s| !s.trim().is_empty()),
-                std::env::var("DM_TOKEN").ok().filter(|s| !s.trim().is_empty()),
-                std::env::var("DM_CLIENT_CERT").ok().filter(|s| !s.trim().is_empty()),
-                std::env::var("DM_CLIENT_KEY").ok().filter(|s| !s.trim().is_empty()),
+                env_trimmed("DM_ENDPOINT"),
+                env_trimmed("DM_TOKEN"),
+                env_trimmed("DM_CLIENT_CERT"),
+                env_trimmed("DM_CLIENT_KEY"),
                 config().server.clone(),
             )
         })
         .as_ref()
+}
+
+/// An env var with surrounding whitespace removed (a CRLF env file or a pasted value); blank = unset.
+#[cfg_attr(not(feature = "client"), allow(dead_code))]
+fn env_trimmed(name: &str) -> Option<String> {
+    std::env::var(name).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 /// Pure precedence resolver for the server link (unit-tested). url = endpoint else config; token =
@@ -185,7 +199,7 @@ fn resolve_server_link(
 
 /// Base data dir: $DM_DATA_DIR, else config `data_dir`, else ~/.local/share/dm, else ~/.dm.
 pub fn data_dir() -> Result<PathBuf> {
-    if let Ok(d) = std::env::var("DM_DATA_DIR") {
+    if let Some(d) = std::env::var("DM_DATA_DIR").ok().filter(|s| !s.trim().is_empty()) {
         return Ok(PathBuf::from(d));
     }
     if let Some(d) = &config().data_dir {
@@ -263,6 +277,7 @@ pub fn vector_dir(tenant: &str) -> Result<PathBuf> {
 pub fn tenant() -> String {
     std::env::var("DM_TENANT")
         .ok()
+        .filter(|s| !s.trim().is_empty())
         .or_else(|| config().tenant.clone())
         .unwrap_or_else(|| "default".to_string())
 }
@@ -409,8 +424,14 @@ fn parse_write_scope(v: Option<String>) -> Option<String> {
 /// file's absolute path to the sha256 of its content at last import, so a re-import of an
 /// unchanged corpus skips the parse + network + embedding work per file. Lives CLIENT-SIDE
 /// under the data dir - import parses on the client, so the memo belongs where the work
-/// happens; it is an optimization only (a stale or missing manifest just falls back to the
-/// store's idempotent put), so per-machine state is fine.
+/// happens. The key names the target (server url, tenant) as well as the file, because a skip
+/// is only right for the store that already holds the record: a new server, a new tenant or a
+/// purged tenant needs `--force` or a different key, never a silent "unchanged".
+pub fn import_manifest_key(file: &str) -> String {
+    let target = server_link().map(|l| l.url.clone()).unwrap_or_default();
+    format!("{target}\t{}\t{file}", tenant())
+}
+
 pub fn import_manifest_load() -> std::collections::HashMap<String, String> {
     let Ok(dir) = data_dir() else { return Default::default() };
     std::fs::read_to_string(dir.join("import-manifest.json"))
@@ -532,7 +553,38 @@ pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(()
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn import_manifest_key_names_the_target() {
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let k = import_manifest_key("/n/a.md");
+        assert!(k.ends_with(&format!("\t{}\t/n/a.md", tenant())));
+    }
+
     use super::*;
+
+    #[test]
+    fn env_trimmed_strips_cr_and_spaces() {
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("DM_TEST_TRIMMED", " dmem_abc\r\n");
+        let v = env_trimmed("DM_TEST_TRIMMED");
+        std::env::set_var("DM_TEST_TRIMMED", "  ");
+        let blank = env_trimmed("DM_TEST_TRIMMED");
+        std::env::remove_var("DM_TEST_TRIMMED");
+        assert_eq!(v.as_deref(), Some("dmem_abc"));
+        assert_eq!(blank, None);
+    }
+
+    #[test]
+    fn empty_env_counts_as_unset() {
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("DM_TENANT", "");
+        std::env::set_var("DM_DATA_DIR", " ");
+        let (t, d) = (tenant(), data_dir());
+        std::env::remove_var("DM_TENANT");
+        std::env::remove_var("DM_DATA_DIR");
+        assert!(!t.is_empty(), "empty DM_TENANT must not win");
+        assert!(d.unwrap().is_absolute(), "empty DM_DATA_DIR must not give a relative dir");
+    }
 
     #[test]
     fn embed_concurrency_is_1_to_64_with_a_default() {

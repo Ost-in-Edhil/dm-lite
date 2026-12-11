@@ -27,6 +27,8 @@ lib_dir=$(cd "$lib_dir" && pwd)
 
 root=$(git rev-parse --show-toplevel)    # the checkout to build: the current directory's
 [ -z "$(git -C "$root" status --porcelain --untracked-files=all)" ] || { echo "build-release: the tree is not clean" >&2; exit 1; }
+# a cargo config in the checkout (even one a global ignore hides) would change the build
+[ ! -e "$root/.cargo" ] || { echo "build-release: $root/.cargo exists; remove it" >&2; exit 1; }
 
 if [ -z "$out" ]; then
     out=$(mktemp -d /var/tmp/dmem-build.XXXXXX)
@@ -49,6 +51,7 @@ if ! docker image inspect "$image" >/dev/null 2>&1; then
     docker build -q -t "$image" --build-arg UID="$(id -u)" --build-arg GID="$(id -g)" "$ctx" >/dev/null
 fi
 
+echo "build-release: image id $(docker image inspect -f '{{.Id}}' "$image")"
 echo "build-release: $(git -C "$root" rev-parse HEAD) in $image -> $out${CARGO_BUILD_JOBS:+ (jobs and CPUs: $CARGO_BUILD_JOBS)}"
 docker run --rm "${limit[@]}" \
     -v "$root:/dm-lite:ro" -v "$lib_dir:/zvec:ro" -v "$out:/target" \
@@ -59,7 +62,9 @@ docker run --rm "${limit[@]}" \
         export CFLAGS="-ffile-prefix-map=$PWD=/dm-lite -ffile-prefix-map=$CARGO_HOME=/cargo"
         export CXXFLAGS="$CFLAGS"
         export RUSTFLAGS="--remap-path-prefix=$PWD=/dm-lite --remap-path-prefix=$CARGO_HOME=/cargo --remap-path-prefix=$(rustc --print sysroot)=/rust-sysroot"
-        rustc -V; ldd --version | sed -n 1p; echo "jobs: ${CARGO_BUILD_JOBS:-all CPUs}"
+        rustc -V; gcc --version | sed -n 1p; ldd --version | sed -n 1p; echo "jobs: ${CARGO_BUILD_JOBS:-all CPUs}"
         cargo build --release --locked --features dist
     '
+# package-release.sh checks the binary against this: the commit built and the lib it linked
+printf 'commit %s\nlib %s\n' "$(git -C "$root" rev-parse HEAD)" "$(sha256sum "$lib_dir/libzvec_c_api.so" | cut -c1-64)" > "$out/BUILD"
 echo "build-release: $out/release/dmem sha256 $(sha256sum "$out/release/dmem" | cut -c1-64)"

@@ -15,6 +15,10 @@ pub const DIM: usize = 384;
 #[cfg(not(any(feature = "fastembed", feature = "candle")))]
 pub const DIM: usize = 256;
 
+/// The most windows (vectors) one record gets. The vector index clears and keys this many chunk
+/// PKs per record, so both sides use this one constant.
+pub const MAX_CHUNKS: usize = 64;
+
 pub trait Embedder: Send + Sync {
     fn dim(&self) -> usize;
     fn embed(&self, text: &str) -> Vec<f32>;
@@ -177,6 +181,13 @@ pub struct CandleEmbedder {
     custom_model: bool,
 }
 
+/// Whether a `DM_CANDLE_F16` value switches half precision on: only 1, true, yes or on, so `0`
+/// or `false` leave it off.
+#[cfg(feature = "candle")]
+fn f16_requested(v: Option<&str>) -> bool {
+    v.is_some_and(|v| ["1", "true", "yes", "on"].contains(&v.trim().to_ascii_lowercase().as_str()))
+}
+
 #[cfg(feature = "candle")]
 impl CandleEmbedder {
     pub fn new() -> anyhow::Result<Self> {
@@ -205,7 +216,7 @@ impl CandleEmbedder {
         let weights = get("model.safetensors")?;
         // DM_CANDLE_F16=1 loads weights as f16 (half the model RAM). from_mmaped keeps the file's
         // f32 bytes zero-copy, so we load buffered and convert to the target dtype instead.
-        let dtype = if std::env::var("DM_CANDLE_F16").is_ok() { candle_core::DType::F16 } else { DTYPE };
+        let dtype = if f16_requested(std::env::var("DM_CANDLE_F16").ok().as_deref()) { candle_core::DType::F16 } else { DTYPE };
         let vb = if dtype == DTYPE {
             unsafe { VarBuilder::from_mmaped_safetensors(&[weights], DTYPE, &device)? }
         } else {
@@ -228,6 +239,8 @@ impl CandleEmbedder {
         let type_ids = t_ids.zeros_like()?;
         let t_mask = Tensor::new(mask, &self.device)?.unsqueeze(0)?;
         let out = self.model.forward(&t_ids, &type_ids, Some(&t_mask))?; // [1, seq, hidden]
+        // F16 weights give an F16 output; to_vec* below read f32.
+        let out = out.to_dtype(candle_core::DType::F32)?;
         let v: Vec<f32> = if self.mean_pool {
             // Mask-weighted mean pooling on the CPU side: seq <= 512 x hidden 384 makes tensor
             // gymnastics pointless; a plain loop is exact and obvious.
@@ -277,7 +290,6 @@ impl CandleEmbedder {
     /// window - not just the leading one - so late windows keep their role marker too.
     fn embed_chunks_inner(&self, text: &str) -> anyhow::Result<Vec<Vec<f32>>> {
         const MAX_TOKENS: usize = 512;
-        const MAX_CHUNKS: usize = 64;
         let pids: Vec<u32> = if self.prefix_doc.is_empty() {
             Vec::new()
         } else {
@@ -444,6 +456,13 @@ pub fn active_embedder_diag() -> EmbedderDiag {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "candle")]
+    #[test]
+    fn only_an_explicit_yes_turns_f16_on() {
+        assert!(f16_requested(Some("1")) && f16_requested(Some(" True ")));
+        assert!(!f16_requested(Some("0")) && !f16_requested(Some("false")) && !f16_requested(Some("")) && !f16_requested(None));
+    }
 
     #[test]
     fn similar_text_closer_than_unrelated() {

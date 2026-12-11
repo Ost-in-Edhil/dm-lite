@@ -82,6 +82,9 @@ pub fn run(addr: &str, open: bool) -> Result<()> {
         let listener = tokio::net::TcpListener::bind(addr)
             .await
             .map_err(|e| anyhow::anyhow!("bind {addr}: {e}"))?;
+        if listener.local_addr().map(|a| !a.ip().is_loopback()).unwrap_or(false) {
+            eprintln!("dmem ui: WARNING {addr} is not a loopback address; the viewer has no auth, so anyone who can reach it can read this tenant's memory graph");
+        }
         eprintln!("dmem ui: graph viewer on http://{addr}  (Ctrl-C to stop)");
         if open {
             let _ = std::process::Command::new(open_cmd()).arg(format!("http://{addr}")).spawn();
@@ -109,6 +112,23 @@ fn open_cmd() -> &'static str {
 mod tests {
     use super::*;
     use crate::entry::Kind;
+
+    #[test]
+    fn host_allowed_accepts_only_localhost_and_ip_literals() {
+        let ok = |h: Option<&str>| {
+            let mut m = axum::http::HeaderMap::new();
+            if let Some(h) = h {
+                m.insert(axum::http::header::HOST, h.parse().unwrap());
+            }
+            host_allowed(&m)
+        };
+        for h in ["localhost:7777", "127.0.0.1:7777", "[::1]:7777"] {
+            assert!(ok(Some(h)), "{h}");
+        }
+        for h in [Some("localhost.evil.com:7777"), Some("evil.com"), None] {
+            assert!(!ok(h), "{h:?}");
+        }
+    }
 
     #[test]
     fn graph_json_shape_and_title_is_data_not_markup() {

@@ -134,15 +134,15 @@ A client without `--scope` works against either server version.
 3. Turn on the E6 policy for a tenant (`workspace`) only after every client that writes to it runs 0.3.7 and names its scope. Older clients can still read a policy tenant but can no longer write to it.
 4. Rollback: an older dmem writes scoped saves into the global vector slot again and does not see the per-scope slots, and nothing detects that afterwards. After running an older dmem on the same data, delete each `<tenant>.scope-slots` marker before starting 0.3.7 again, so the migration re-runs. The same step belongs in each server's rollback runbook.
 
-## daimon-hub partition tests against this build
+## the gateway partition tests against this build
 
-`tests/test_partition_integration.py` was run from `p1/memory-scope` with a PATH shim pointing at the 0.3.7 release binary (dist features). Nothing in daimon-hub was changed. Result: 16 passed, 2 failed, 1 xfailed.
+`tests/test_partition_integration.py` was run from `p1/memory-scope` with a PATH shim pointing at the 0.3.7 release binary (dist features). Nothing in the gateway was changed. Result: 16 passed, 2 failed, 1 xfailed.
 
 - `test_operator_forget_does_not_close_an_invisible_rooms_record` (strict xfail, E1) now XPASSes. Its strict mark turns that into a failure, which is the signal to remove the mark.
 - `test_room_save_does_not_hide_a_global_record_elsewhere` (strict xfail, E4) still XFAILs, and does so on 0.3.6 too. Its query, `zzh shared runbook`, is the record's title, but the body is `operator curated`. That query never clears the recall floor on either version (top cosine 0.525, below 0.62), not even before the room saves. With `DM_RECALL_FLOOR=0` the test passes on both versions, so as written it cannot tell them apart. In a scratch copy that queries the body (`operator curated`), it XFAILs on 0.3.6 and XPASSes on 0.3.7. On 0.3.6, the room's save overwrote the global vector and the global record fell below the floor. The E4 behaviour is correct; the test's query needs to change.
 - `test_m2_restricted_forget_never_reaches_a_global_record` fails on 0.3.7. Its precondition asserts that the room's `/history` page with limit 5 shows only room rows. That depends on the truncation E3 removed: the page now also shows the global row. The test's actual checks (403, and the global row stays live) still hold. The precondition needs updating.
 
-Consequences for the daimon-hub proxy (spec follow-up, once 0.3.7 runs on both upstreams):
+Consequences for the gateway proxy (spec follow-up, once 0.3.7 runs on both upstreams):
 
 - A capped adapter token can no longer promote with `X-DM-Write-Scope: ''`. Promotion needs an uncapped adapter token.
 - A read-restricted `''` writer is bounded to the global rows, and cannot use the E7 levers or the `agents/` tree. The relaxed proxy rules should expect these 400s.

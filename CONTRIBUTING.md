@@ -6,10 +6,10 @@ memory for AI agents, hybrid recall, client/server.
 ## Before you start
 
 1. Read the [README](README.md) and the
-   [wiki](https://github.com/wakbijok/dm-lite/wiki).
+   [wiki](https://github.com/Ost-in-Edhil/dm-lite/wiki).
 2. Search existing
-   [issues](https://github.com/wakbijok/dm-lite/issues) and
-   [PRs](https://github.com/wakbijok/dm-lite/pulls) first.
+   [issues](https://github.com/Ost-in-Edhil/dm-lite/issues) and
+   [PRs](https://github.com/Ost-in-Edhil/dm-lite/pulls) first.
 3. For a non-trivial change, open an issue first so we can agree scope.
 
 ## Development setup

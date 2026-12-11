@@ -491,7 +491,7 @@ enum HookCmd {
 
 fn main() {
     if let Err(e) = run() {
-        // A fenced `dmem upgrade` is a refusal, not a failure: exit 3, as `daimon-hub update` does.
+        // A fenced `dmem upgrade` is a refusal, not a failure: exit 3, as the installer's update command does.
         #[cfg(feature = "self-update")]
         if let Some(refused) = e.downcast_ref::<fence::Refused>() {
             eprintln!("dmem upgrade refused: {refused}");
@@ -754,7 +754,7 @@ fn run() -> Result<()> {
             // sha256 manifest : skip files unchanged since the last
             // import - saves the parse, the network round-trip, and the server-side embedding
             // per record. Purely an optimization: --force (or a lost manifest) falls back to
-            // the store's idempotent put.
+            // the store's idempotent put. The key holds server + tenant, so a new target re-imports.
             let mut manifest = config::import_manifest_load();
             let p = std::path::Path::new(&path);
             let (root, mut files) = if p.is_dir() {
@@ -775,7 +775,7 @@ fn run() -> Result<()> {
                     Ok(t) => t,
                     Err(_) => { skipped += 1; continue; }
                 };
-                let fkey = f.canonicalize().unwrap_or_else(|_| f.clone()).display().to_string();
+                let fkey = config::import_manifest_key(&f.canonicalize().unwrap_or_else(|_| f.clone()).display().to_string());
                 let fhash = config::sha256_hex_bytes(text.as_bytes());
                 if !force && manifest.get(&fkey) == Some(&fhash) {
                     unchanged += 1;

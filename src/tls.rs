@@ -22,8 +22,39 @@ pub fn http_builder() -> reqwest::blocking::ClientBuilder {
     reqwest::blocking::Client::builder().use_rustls_tls().http1_only()
 }
 
+/// Refuse a bearer-token call over plain HTTP unless the host is loopback (a local daemon).
+#[cfg(any(feature = "client", feature = "self-update"))]
+pub fn require_secure_url(url: &str) -> anyhow::Result<()> {
+    let u = reqwest::Url::parse(url).map_err(|e| anyhow::anyhow!("bad server url: {e}"))?;
+    if u.scheme() == "https" {
+        return Ok(());
+    }
+    let host = u.host_str().unwrap_or("").trim_matches(|c| c == '[' || c == ']');
+    let loopback = host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    if u.scheme() == "http" && loopback {
+        return Ok(());
+    }
+    anyhow::bail!("refusing to send the token over {}:// to a non-loopback host; use an https:// url", u.scheme())
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
+    #[cfg(any(feature = "client", feature = "self-update"))]
+    #[test]
+    fn plain_http_is_only_for_loopback() {
+        use super::require_secure_url as ok;
+        assert!(ok("https://dm.example.com").is_ok());
+        assert!(ok("http://127.0.0.1:7777").is_ok());
+        assert!(ok("http://localhost:7777").is_ok());
+        assert!(ok("http://[::1]:7777").is_ok());
+        assert!(ok("http://dm.example.com").is_err());
+        assert!(ok("http://10.0.0.5:7777").is_err());
+        assert!(ok("dm.example.com").is_err());
+        // look-alike hosts are not loopback: the host must equal localhost or parse as a loopback IP
+        assert!(ok("http://127.0.0.1.evil.example:7777").is_err());
+        assert!(ok("http://localhost.evil.example:7777").is_err());
+    }
+
     use rustls::NamedGroup;
 
     /// The key exchange groups a TLS client offers, in its order of preference: `connect` gets

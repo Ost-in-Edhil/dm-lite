@@ -3,7 +3,7 @@
 ## Supported versions
 
 Security fixes target the latest release on
-[GitHub Releases](https://github.com/wakbijok/dm-lite/releases). Older tags
+[GitHub Releases](https://github.com/Ost-in-Edhil/dm-lite/releases). Older tags
 may not receive backports.
 
 ## What to report
@@ -26,7 +26,7 @@ Out of scope for private security reports (use a normal issue instead):
 
 Prefer **GitHub Security Advisories** (private) for this repository:
 
-1. Open https://github.com/wakbijok/dm-lite/security/advisories/new
+1. Open https://github.com/Ost-in-Edhil/dm-lite/security/advisories/new
 2. Include version/tag, OS, feature set (`dist` vs custom), and a minimal PoC
 
 If advisories are unavailable, open a public issue that only asks for a private

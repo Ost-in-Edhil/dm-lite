@@ -20,7 +20,7 @@ Memory for Hermes, Codex, Claude Code, Claude Cowork, OpenCode, Devin, Grok CLI,
 
 ## Quickstart
 
-Grab the archive for your OS from the [latest release](https://github.com/wakbijok/dm-lite/releases). Each one holds `dmem` plus its native vector library; keep them together.
+Grab the archive for your OS from the [latest release](https://github.com/Ost-in-Edhil/dm-lite/releases). Each one holds `dmem` plus its native vector library; keep them together.
 
 ```bash
 install -m755 dmem ~/.local/bin/dmem
@@ -75,9 +75,9 @@ Figures below are **order-of-magnitude, once warm**, for a typical `dmem serve` 
 | No real embedder (hash placeholder) | tens of MB | Keyword/FTS only. Refused unless `DM_REQUIRE_MODEL=0`: tests and development only. |
 | Client-only against a remote `dmem serve` | negligible local model RAM | Embeddings run on the server; the client needs no model. |
 
-Disk: model cache is separate from the store (default bge weights ~130 MB on disk; multilingual checkpoints are often larger). After switching models, or after running on the placeholder embedder (`DM_REQUIRE_MODEL=0`, or a 0.3.7 host that logged `using placeholder embedder`), stop the server and run `dmem reindex-embeddings` (once per tenant, `DM_TENANT=<tenant>`) so old and new vectors share one space.
+Disk: model cache is separate from the store (default bge weights ~130 MB on disk; multilingual checkpoints are often larger). After switching models, or after running on the placeholder embedder (`DM_REQUIRE_MODEL=0`, or a 0.3.7 host that logged `using placeholder embedder`), stop the server and run `dmem reindex_embeddings` (once per tenant, `DM_TENANT=<tenant>`) so old and new vectors share one space.
 
-Details, offline cache, and env knobs: wiki [Embedding models](https://github.com/wakbijok/dm-lite/wiki/Embedding-models).
+Details, offline cache, and env knobs: wiki [Embedding models](https://github.com/Ost-in-Edhil/dm-lite/wiki/Embedding-models).
 
 ## Per-agent identity (shared memory, separate personas)
 
@@ -110,7 +110,7 @@ The first line needs only the dmem binary: with no config (`DM_CONFIG=/dev/null`
 
 The model cache is `HUGGINGFACE_HUB_CACHE` if set, else `$HF_HOME/hub`, else `~/.cache/huggingface/hub` (the standard HuggingFace layout, so a cache filled by the Python tools works as is). With `HF_HUB_OFFLINE=1` the model loads from that cache only and nothing is downloaded. `dmem serve` logs the cache dir and model on startup. `dmem doctor` prints the exact directory, whether the model is in it, and what dmem will do (`model_state`), so you know before an upgrade or a first run whether it starts. When the model does not load, the one error names the model, the cache it looked in and how to pre-install the model.
 
-`DM_REQUIRE_MODEL=0` (or `false`, `no`) lets dmem run without the model on a placeholder embedder (keyword overlap, not semantics), for tests and development only: it prints a warning that memory recall is degraded, and `GET /readyz` (its detail) and `dmem doctor` report `degraded: placeholder embedder`. Records saved meanwhile keep placeholder vectors, so run `dmem reindex-embeddings` before using that data dir with the model. Any other value, or none, requires the model; `DM_REQUIRE_MODEL=1` still works and changes nothing.
+`DM_REQUIRE_MODEL=0` (or `false`, `no`) lets dmem run without the model on a placeholder embedder (keyword overlap, not semantics), for tests and development only: it prints a warning that memory recall is degraded, and `GET /readyz` (its detail) and `dmem doctor` report `degraded: placeholder embedder`. Records saved meanwhile keep placeholder vectors, so run `dmem reindex_embeddings` before using that data dir with the model. Any other value, or none, requires the model; `DM_REQUIRE_MODEL=1` still works and changes nothing.
 
 When a tenant's vector index cannot open, recall falls back to keyword-only for that tenant. For a server that must not degrade silently, turn that into a failure with `DM_REQUIRE_VECTORS=1`: a tenant whose vector index cannot open fails its requests (500) instead of answering keyword-only. The open is retried (see below), so the tenant serves again once the cause is gone. Any value other than empty, `0`, `off`, `false` or `no` turns it on. Without it, `GET /readyz` still reports a tenant without a vector index as not ready.
 
@@ -150,7 +150,7 @@ The trust boundaries, plainly:
 
 ## Docs
 
-Full documentation is in the [project wiki](https://github.com/wakbijok/dm-lite/wiki): install and first run, wiring each agent, run as a server, run as a client, embedding models and footprint, multitenant admin, persona and governance, migrating from v1, upgrading, and building from source.
+Full documentation is in the [project wiki](https://github.com/Ost-in-Edhil/dm-lite/wiki): install and first run, wiring each agent, run as a server, run as a client, embedding models and footprint, multitenant admin, persona and governance, migrating from v1, upgrading, and building from source.
 
 For people who install or release dmem on a host: [managed installs](docs/managed-install.md), the file and variable that stop `dmem upgrade` on an installer-managed host, and [releasing](docs/releasing.md), how a release is built, packaged, signed and published.
 

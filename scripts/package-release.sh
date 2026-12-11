@@ -126,7 +126,7 @@ $dirty"
 SHA=$(git rev-parse HEAD)
 VERSION=$(sed -n '/^\[package\]/,/^\[/s/^version = "\([^"]*\)"$/\1/p' Cargo.toml)
 [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]] || fail "cannot read the version from Cargo.toml"
-grep -q "^## ${VERSION//./\\.} " CHANGELOG.md || fail "CHANGELOG.md has no '## $VERSION - <date>' section"
+grep -Eq "^## ${VERSION//./\\.} - [0-9]{4}-[0-9]{2}-[0-9]{2}\$" CHANGELOG.md || fail "CHANGELOG.md has no '## $VERSION - <date>' section"
 locked=$(awk '$0 == "name = \"dm-lite\"" { getline; print; exit }' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
 [[ $locked == "$VERSION" ]] || fail "Cargo.lock holds dm-lite '$locked', not $VERSION; refresh it and commit"
 if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
@@ -162,6 +162,19 @@ need_cargo_about
 notice "$work/THIRD_PARTY_LICENSES.md"
 cmp -s "$work/THIRD_PARTY_LICENSES.md" THIRD_PARTY_LICENSES.md ||
     fail "THIRD_PARTY_LICENSES.md is out of date: regenerate it with scripts/package-release.sh --write-notice, review it and commit it"
+
+# --- the binary against the build that made it ---------------------------------
+
+# build-release-container.sh writes BUILD (commit + lib hash) beside release/; the binary is <out>/release/dmem.
+build_file=$(dirname "$BINARY")/../BUILD
+if [[ -f $build_file ]]; then
+    [[ $(sed -n 's/^commit //p' "$build_file") == "$SHA" ]] ||
+        fail "$BINARY was built at commit $(sed -n 's/^commit //p' "$build_file"), not HEAD $SHA: rebuild it"
+    [[ $(sed -n 's/^lib //p' "$build_file") == "$(sha256sum "$LIB" | cut -d ' ' -f 1)" ]] ||
+        fail "--lib is not the library $BINARY was built with (hash differs from $build_file)"
+else
+    echo "package-release: WARNING: no BUILD file beside $BINARY; its commit and library are NOT verified (hand build)" >&2
+fi
 
 # --- stage ---------------------------------------------------------------------
 
@@ -208,7 +221,7 @@ for c in setup serve service upgrade login ui; do
     grep -q "^  $c\( \|\$\)" <<<"$usage_text" || fail "dmem has no '$c' command: it was not built with --features dist"
 done
 
-# A bin/ + lib/ layout, probed the way daimon-engine probes it: from /, with an empty environment,
+# A bin/ + lib/ layout, probed the way the installer probes it: from /, with an empty environment,
 # `--version` and `login --help`. It finds the library through $ORIGIN/../lib alone.
 layout=$work/layout
 mkdir -p "$layout/bin" "$layout/lib"

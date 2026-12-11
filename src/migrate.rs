@@ -144,6 +144,7 @@ pub fn import_jsonl(m: &Memory, text: &str) -> (usize, usize) {
 /// verified (the request carries the v1 admin token, so accepting any cert would expose it to a
 /// MITM); `ca_cert` trusts a specific PEM for a self-signed v1 server.
 fn fetch_export(url: &str, token: &str, ca_cert: Option<&str>) -> Result<String> {
+    crate::tls::require_secure_url(url)?;
     let base = url.trim_end_matches('/');
     let mut builder = crate::tls::http_builder().timeout(std::time::Duration::from_secs(180));
     if let Some(ca) = ca_cert {

@@ -252,6 +252,73 @@ fn serve_creates_only_owner_only_files() {
     }
 }
 
+// The fail-closed start-up guards run before anything is created: a cleartext bind off
+// loopback, and a half-configured TLS pair, each exit non-zero with a clear line.
+#[test]
+fn start_up_guards_refuse_cleartext_public_bind_and_half_tls() {
+    let root = scratch("guards");
+    let (st, _, err) = run_dmem(&root, &[], &["serve", "--addr", "0.0.0.0:0"], "");
+    assert!(!st.success(), "{err}");
+    assert!(err.contains("refusing to serve plain HTTP on non-loopback"), "{err}");
+    let (st, _, err) = run_dmem(&root, &[], &["serve", "--addr", "127.0.0.1:0", "--tls-cert", "/nonexistent/cert.pem"], "");
+    assert!(!st.success(), "{err}");
+    assert!(err.contains("--tls-cert and --tls-key must be given together"), "{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// A start on a taken port fails at the bind, before it writes a certificate or starts any
+// start-up work. The test holds the port itself, so nothing can race it.
+#[test]
+fn a_busy_port_fails_before_the_certificate_is_written() {
+    let root = scratch("busyport");
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = held.local_addr().unwrap().to_string();
+    let owned = model_unavailable_env(&root);
+    let mut env = as_refs(&owned);
+    env.push(("DM_REQUIRE_MODEL", "0"));
+    let (st, _, err) = run_dmem(&root, &env, &["serve", "--addr", &addr, "--tls-generate"], "");
+    assert!(!st.success(), "{err}");
+    assert!(err.contains("bind "), "{err}");
+    assert!(!root.join("data/tls").exists(), "no certificate before the bind: {err}");
+    drop(held);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// `--addr localhost:PORT` passes the loopback guard, so it must also bind (a name, not only an
+// IP literal). Port 0 lets the system pick, so no port is chosen and released.
+#[test]
+fn a_hostname_address_binds() {
+    let root = scratch("hostaddr");
+    let owned = model_unavailable_env(&root);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_dmem"));
+    cmd.args(["serve", "--addr", "localhost:0"])
+        .env("DM_DATA_DIR", root.join("data"))
+        .env("DM_CONFIG", root.join("no-config.toml"))
+        .env("DM_TOKEN_T", TENANT_TOKEN)
+        .env("DM_REQUIRE_MODEL", "0")
+        .env_remove("DM_ADMIN_TOKEN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    for (k, v) in &owned {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().expect("spawn dmem serve");
+    let mut log = String::new();
+    for line in BufReader::new(child.stderr.take().unwrap()).lines().map_while(Result::ok) {
+        log.push_str(&line);
+        log.push('\n');
+        if line.contains("serving plain HTTP on http://localhost:0") || line.contains("bad addr") {
+            break;
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(log.contains("serving plain HTTP on http://localhost:0"), "{log}");
+    assert!(!log.contains("bad addr"), "{log}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 // P0-6, over plain HTTP with a tenant write: the tenant database, its -wal/-shm and the vector
 // index are owner-only too.
 #[test]
@@ -883,4 +950,17 @@ fn hf_home_and_huggingface_hub_cache_locate_the_model() {
     s.kill();
     assert_eq!(canary.hits(), 0, "offline: loaded from the cache alone");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+// Fail closed: an iam.db that cannot be opened (here a directory) stops the server unless
+// --allow-env-only is given.
+#[test]
+fn an_unopenable_iam_db_refuses_to_start() {
+    let root = scratch("iam-dir");
+    let data = root.join("data");
+    std::fs::create_dir_all(data.join("iam.db")).unwrap();
+    let mut s = Serve::start_on(&root, &data, &[("DM_REQUIRE_MODEL", "0")], &[]);
+    assert!(s.wait_log("IAM database unavailable", 120), "{}", s.log());
+    let st = s.wait_exit(30);
+    assert!(!st.success(), "must exit non-zero");
 }

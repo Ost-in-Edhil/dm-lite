@@ -70,13 +70,22 @@ pub fn normalize_remote(url: &str) -> Option<String> {
     valid_id(&id).then_some(id)
 }
 
+/// Whether `DM_PROJECT` is set to an off value (off, 0, none, false).
+pub fn disabled() -> bool {
+    std::env::var(PROJECT_ENV).is_ok_and(|v| is_off(&v))
+}
+
+fn is_off(v: &str) -> bool {
+    ["off", "0", "none", "false"].iter().any(|o| v.trim().eq_ignore_ascii_case(o))
+}
+
 /// What `DM_PROJECT` says: Some(None) = disabled, Some(Some(id)) = named, None = not set.
 fn env_override(value: Option<String>) -> Option<Option<String>> {
     let v = value?.trim().to_string();
     if v.is_empty() {
         return None;
     }
-    if ["off", "0", "none", "false"].iter().any(|o| v.eq_ignore_ascii_case(o)) {
+    if is_off(&v) {
         return Some(None);
     }
     Some(valid_id(&v).then_some(v))
@@ -268,6 +277,20 @@ pub struct WorkState {
     pub dirty: usize,
 }
 
+/// Most local branches `work_state` checks for unpushed commits.
+const BRANCH_SCAN_MAX: usize = 50;
+
+/// `work_state` with a deadline: None when it is not done in `limit` (a huge repository or a
+/// hung mount). The worker thread is left behind; the hook process exits right after.
+pub fn work_state_within(dir: &Path, limit: std::time::Duration) -> Option<WorkState> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let dir = dir.to_path_buf();
+    std::thread::spawn(move || {
+        let _ = tx.send(work_state(&dir));
+    });
+    rx.recv_timeout(limit).ok().flatten()
+}
+
 /// The work state of the repository holding `dir`; None outside a git work tree.
 pub fn work_state(dir: &Path) -> Option<WorkState> {
     let git = |args: &[&str]| -> Option<String> {
@@ -295,7 +318,8 @@ pub fn work_state(dir: &Path) -> Option<WorkState> {
     // an option (`--output=<file>`); `refs/heads/...` never starts with `-`.
     let current = git(&["symbolic-ref", "-q", "HEAD"]).unwrap_or_default();
     let mut local_only = Vec::new();
-    for full in git(&["for-each-ref", "--format=%(refname)", "refs/heads"]).unwrap_or_default().lines() {
+    // shortcut: only the first BRANCH_SCAN_MAX branches are counted (one git process each), raise it if more matter.
+    for full in git(&["for-each-ref", "--format=%(refname)", "refs/heads"]).unwrap_or_default().lines().take(BRANCH_SCAN_MAX) {
         let Some(name) = full.strip_prefix("refs/heads/") else { continue };
         if full == current {
             continue;
@@ -324,14 +348,25 @@ pub fn work_state(dir: &Path) -> Option<WorkState> {
     // A git older than 2.31 ignores GIT_CONFIG_COUNT. Then a driver still reads back with its
     // command, and only the index is compared with HEAD (staged files), never the work tree.
     let neutralized = neutral.iter().all(|k| git_neutral(&["config", "--get", k]).is_some_and(|v| v.is_empty()));
-    let worktree: &[&str] = if neutralized { &["diff-index", "--name-only", "HEAD", "--"] } else { &["diff-index", "--cached", "--name-only", "HEAD", "--"] };
-    let mut changed = std::collections::BTreeSet::new();
-    let tracked = git_neutral(worktree).or_else(|| git(&["ls-files", "--cached"]));
-    let untracked = git(&["ls-files", "--others", "--exclude-standard"]);
-    for list in [tracked, untracked].into_iter().flatten() {
-        changed.extend(list.lines().filter(|l| !l.is_empty()).map(str::to_string));
-    }
-    let dirty = changed.len();
+    // `status` refreshes the index in memory, so a file that was only touched (same content) is
+    // not dirty; plumbing `diff-index` would list it. Renames off: one record per file.
+    let status = if neutralized {
+        git_neutral(&["status", "--porcelain", "-z", "--no-renames", "--untracked-files=normal"])
+    } else {
+        None
+    };
+    let dirty = match status {
+        Some(out) => out.split('\0').filter(|r| !r.is_empty()).count(),
+        None => {
+            let mut changed = std::collections::BTreeSet::new();
+            let tracked = git_neutral(&["diff-index", "--cached", "--name-only", "HEAD", "--"]).or_else(|| git(&["ls-files", "--cached"]));
+            let untracked = git(&["ls-files", "--others", "--exclude-standard"]);
+            for list in [tracked, untracked].into_iter().flatten() {
+                changed.extend(list.lines().filter(|l| !l.is_empty()).map(str::to_string));
+            }
+            changed.len()
+        }
+    };
     Some(WorkState { repo, branch, upstream, ahead, behind, local_only, dirty })
 }
 
@@ -426,6 +461,17 @@ mod tests {
         for url in ["/srv/git/repo.git", "./repo", "file:///srv/git/repo.git", "", "https://host", "https://host/", ":path", "host:"] {
             assert_eq!(normalize_remote(url), None, "{url:?}");
         }
+    }
+
+    #[test]
+    fn disabled_follows_the_same_off_list_as_env_override() {
+        let _g = crate::config::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (v, want) in [("off", true), (" FALSE ", true), ("none", true), ("my/project", false)] {
+            std::env::set_var(PROJECT_ENV, v);
+            assert_eq!(disabled(), want, "{v}");
+        }
+        std::env::remove_var(PROJECT_ENV);
+        assert!(!disabled());
     }
 
     #[test]
@@ -558,6 +604,29 @@ mod tests {
         assert!(!line.contains(['\u{202E}', '\u{00A0}', '\n']), "{line:?}");
         assert!(line.chars().all(|c| (' '..='~').contains(&c) || c == '…'), "{line:?}");
         assert_eq!(shown(&"a".repeat(64)), format!("`{}`", "a".repeat(64)), "64 characters are not cut");
+    }
+
+    #[test]
+    fn a_touched_but_unchanged_file_is_not_dirty() {
+        let base = std::env::temp_dir().join(format!("dmtouch-{}-{}", std::process::id(), crate::entry::now_ms()));
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let g = |args: &[&str]| Command::new("git").arg("-C").arg(&repo).args(args)
+            .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t")
+            .output().map(|o| o.status.success()).unwrap_or(false);
+        std::fs::write(repo.join("a.txt"), "same\n").unwrap();
+        if g(&["init", "-q", "-b", "main"]) && g(&["add", "."]) && g(&["commit", "-q", "-m", "one"]) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::fs::write(repo.join("a.txt"), "same\n").unwrap(); // new mtime, same content
+            assert_eq!(work_state(&repo).unwrap().dirty, 0);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn work_state_within_gives_up_at_the_deadline() {
+        let dir = std::env::current_dir().unwrap();
+        assert!(work_state_within(&dir, std::time::Duration::ZERO).is_none());
     }
 
     #[test]

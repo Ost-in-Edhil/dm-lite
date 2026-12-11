@@ -109,6 +109,7 @@ impl RemoteClient {
         if link.insecure {
             anyhow::bail!("{INSECURE_REFUSED}");
         }
+        crate::tls::require_secure_url(&link.url)?;
         if let Some(ca) = &link.ca_cert {
             let pem = std::fs::read(ca).map_err(|e| anyhow!("read ca_cert {ca}: {e}"))?;
             let cert = reqwest::Certificate::from_pem(&pem).map_err(|e| anyhow!("parse ca_cert: {e}"))?;
@@ -543,13 +544,24 @@ pub fn login(url: &str, token: &str, ca_cert: Option<String>, client_cert: Optio
     // Both or neither, before anything is written; the paths are stored, never the contents.
     crate::clientcert::pair(client_cert.as_deref(), client_key.as_deref())?;
     let path = crate::config::config_path().ok_or_else(|| anyhow!("could not resolve a config dir"))?;
+    login_at(&path, url, token, ca_cert, client_cert, client_key)
+}
+
+fn login_at(path: &std::path::Path, url: &str, token: &str, ca_cert: Option<String>, client_cert: Option<String>, client_key: Option<String>) -> Result<()> {
+    // Same rule the client applies on every call, so login cannot store a url it will refuse.
+    crate::tls::require_secure_url(url)?;
     if let Some(p) = path.parent() {
         std::fs::create_dir_all(p)?;
     }
-    let mut doc: toml::Table = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| s.parse::<toml::Table>().ok())
-        .unwrap_or_default();
+    // Only an absent file starts empty. A broken one is not overwritten: that would drop the
+    // other keys (data_dir, tenant) without a word.
+    let mut doc: toml::Table = match std::fs::read_to_string(path) {
+        Ok(s) => s
+            .parse::<toml::Table>()
+            .map_err(|_| anyhow!("{} is not valid TOML; fix or delete it, then run login again", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
+        Err(e) => return Err(anyhow!("read {}: {e}", path.display())),
+    };
     let mut server = toml::Table::new();
     server.insert("url".into(), toml::Value::String(url.trim_end_matches('/').to_string()));
     server.insert("token".into(), toml::Value::String(token.to_string()));
@@ -562,7 +574,7 @@ pub fn login(url: &str, token: &str, ca_cert: Option<String>, client_cert: Optio
     }
     doc.insert("server".into(), toml::Value::Table(server));
     // 0600 from creation (the config holds the bearer token); atomic temp+rename, no chmod window.
-    crate::config::write_secret(&path, &toml::to_string(&doc)?)?;
+    crate::config::write_secret(path, &toml::to_string(&doc)?)?;
     println!("logged in to {url}\nconfig: {}", path.display());
     Ok(())
 }
@@ -597,6 +609,28 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("no longer honoured"), "{msg}");
         assert!(msg.contains("--ca-cert"), "must point at the pinning fix: {msg}");
+    }
+
+    #[test]
+    fn login_refuses_to_overwrite_a_broken_config() {
+        let p = std::env::temp_dir().join(format!("dmem-login-bad-{}.toml", std::process::id()));
+        std::fs::write(&p, "tenant = \"keep\"\nthis is not toml\n").unwrap();
+        let r = login_at(&p, "https://x", "t", None, None, None);
+        let kept = std::fs::read_to_string(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+        assert!(r.is_err(), "a broken config must stop login");
+        assert!(kept.contains("tenant = \"keep\""), "file left untouched: {kept}");
+    }
+
+    #[test]
+    fn login_refuses_a_url_the_client_would_refuse_and_writes_nothing() {
+        let p = std::env::temp_dir().join(format!("dmem-login-http-{}.toml", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let r = login_at(&p, "http://10.0.0.5:7777", "t", None, None, None);
+        let wrote = p.exists();
+        let _ = std::fs::remove_file(&p);
+        assert!(r.is_err(), "a non-loopback http url must be refused");
+        assert!(!wrote, "nothing is written for a refused url");
     }
 
     #[test]

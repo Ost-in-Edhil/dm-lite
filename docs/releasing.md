@@ -57,11 +57,15 @@ On the release commit, with a clean tree:
 
 ```sh
 cargo test --features dist        # three consecutive runs
-cargo audit                       # no new vulnerabilities; document any accepted ones in the notes
+cargo audit                       # no new vulnerabilities; document any accepted ones in the notes (0.5.6: see the Security section of CHANGELOG.md)
 cargo clippy --features dist --all-targets
 scripts/test-package-release.sh   # the packaging script, on stand-in files
 python3 contrib/test_sign_release.py
 ```
+
+### Accepted advisories (0.5.6)
+
+`cargo audit` exits 1 on the six `zip` advisories (RUSTSEC-2026-0367, -0368, -0369, -0429, -0545, -0548; zip 1.1.4 via candle-core 0.8.4) and reports four unmaintained-crate warnings (number_prefix, paste, rustls-pemfile, unsafe-libyaml). They are accepted, as of 23-11-2026 for 0.5.6, because zip is reached only through the model files dm-lite loads itself (never a person's upload), no fix exists below zip 9 without replacing candle, and the count rose from 4 to 6 through advisory-db drift with `Cargo.lock` unchanged. Revisit when candle moves or by 31-01-2027. Any other advisory is new and blocks the release.
 
 `cargo test --features dist` is the gate, not default features: the default build leaves out
 the code (`dmem upgrade` and its fence among it) that a release ships.
@@ -101,6 +105,10 @@ licence files), then read the diff and commit it:
 scripts/package-release.sh --write-notice
 ```
 
+Before tagging, run `git diff --exit-code THIRD_PARTY_LICENSES.md` (after a `--write-notice`): the
+GitHub workflow lane (macOS, arm64, Windows) copies the file without checking it; only the hand
+lane's `package-release.sh` refuses a stale one.
+
 Its scope is stated at the top of the file and is not "every crate in `Cargo.lock`": it is the
 crates compiled into `dmem` built with `--features dist`, for the four release targets
 (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`,
@@ -136,7 +144,8 @@ job count does not change the binary.
 It builds the image in `contrib/release-builder` (Ubuntu 24.04 by digest, so glibc 2.39; Rust
 1.99.1 with `rust-src`) and runs the commands below in it, with the checkout mounted read-only
 at `/dm-lite`, `CARGO_HOME=/cargo` and a fresh target directory on the host (printed at the end,
-default `/var/tmp/dmem-build.XXXXXX`). Inside, the remapped directories already have the names
+default `/var/tmp/dmem-build.XXXXXX`) and writes `BUILD` there (the commit and the sha256 of the
+library); `package-release.sh` refuses a binary whose `BUILD` names another commit or library. Inside, the remapped directories already have the names
 the remapping gives them, so the host's own paths cannot reach the binary, and the binary does
 not depend on the host's glibc. Its build of 0.4.3 on a glibc 2.41 host gave the same bytes as
 the hand build on a 2.39 host, archive and signature included. To build a tag older than the
@@ -174,7 +183,7 @@ registry unless `CFLAGS` maps them too (the first 0.4.0 build had them and was r
 result and refuses a binary that still has either.
 
 The binary is `$CARGO_TARGET_DIR/release/dmem`. The same compiler, flags and dependencies give
-the same binary; a different toolchain does not promise it. What the script makes reproducible
+the same binary; a different toolchain does not promise it. The image's apt toolchain (gcc, binutils, cmake) is not pinned: the build prints the gcc version and the image id, so record them with the release. What the script makes reproducible
 is the archive, from a given binary.
 
 ## 4. Package
@@ -187,7 +196,7 @@ scripts/package-release.sh --binary $CARGO_TARGET_DIR/release/dmem \
 It refuses a dirty tree (untracked files included), a version with no changelog section, a tag
 on another commit, an existing archive, a binary that is not a 64-bit x86-64 ELF, whose RUNPATH
 is not exactly `$ORIGIN:$ORIGIN/../lib`, that does not run with an empty environment from a
-`bin/` + `lib/` layout (`--version` and `login --help` from `/`, as daimon-engine probes it), that embeds a path under `/home`, `/Users` or `/root`, that is not the
+`bin/` + `lib/` layout (`--version` and `login --help` from `/`, as the installer probes it), that embeds a path under `/home`, `/Users` or `/root`, that is not the
 `dist` build (it must need `libzvec_c_api.so` and have the `setup`, `serve`, `service`,
 `upgrade`, `login` and `ui` commands) or whose `--version` is not `dmem X.Y.Z`, an AWS-LC text
 or notice that is not current, and a library whose soname is not `libzvec_c_api.so`. It then
@@ -296,7 +305,7 @@ unset GITLAB_TOKEN
 Check that the release page lists the three files and that a download of the archive and the
 `.minisig` verifies as in step 6.
 
-`dmem upgrade` reads GitHub Releases (`wakbijok/dm-lite`), not GitLab, so a release uploaded
+`dmem upgrade` reads GitHub Releases (`Ost-in-Edhil/dm-lite`), not GitLab, so a release uploaded
 only to GitLab is not seen by it. On an installer-managed host `dmem upgrade` refuses anyway
 (see [managed-install.md](managed-install.md)); the installer takes the archive, the `.minisig`
 and `SHA256SUMS` from the GitLab release. Publishing to GitHub is a separate decision: if the maintainer
@@ -305,7 +314,7 @@ has finished, replace its x86_64 linux archive with this one (`gh release upload
 then the maintainer runs:
 
 ```sh
-contrib/sign-release.py vX.Y.Z --packaged DIR --remote https://github.com/wakbijok/dm-lite.git --clobber
+contrib/sign-release.py vX.Y.Z --packaged DIR --remote https://github.com/Ost-in-Edhil/dm-lite.git --clobber
 ```
 
 It checks each archive against its own lane: the x86_64 linux archive against `DIR`, whose
@@ -320,3 +329,25 @@ a signature for its own target, `dmem upgrade` on that platform refuses the rele
 Put the archive's sha256, the binary's sha256, the version and the key id in the installer's
 manifest and the rollout record. Keep the output directory until the release is deployed: it is
 the source for an offline install.
+
+## Dual publish: the org repo and the compatibility stub
+
+The home of the project is `Ost-in-Edhil/dm-lite` (0.5.5 and later read it). Copies built
+before 0.5.5 read `wakbijok/dm-lite`, a public repository that holds only a README and the
+signed releases. Until those copies are gone, **every release goes to both**:
+
+1. Sign once (`contrib/sign-release.py`). The same archives, `.minisig` files and
+   `SHA256SUMS` go to both repositories, byte for byte.
+2. Publish on `Ost-in-Edhil/dm-lite` as described above (tag, workflow run, replace the
+   x86_64 archive, sign, upload).
+3. Create the same release on the stub, with the same tag name, and upload the same files
+   (fetch them from the org release first: `gh release download vX.Y.Z --repo Ost-in-Edhil/dm-lite --dir DIR`):
+   `gh release create vX.Y.Z --repo wakbijok/dm-lite --target main --title vX.Y.Z --notes-file NOTES`,
+   then `gh release upload vX.Y.Z --repo wakbijok/dm-lite FILES...`. The stub has no source,
+   so there is no tag push and no workflow.
+4. Verify both anonymously (no token): list the releases with a cache-busting query
+   (`?per_page=30&x=$RANDOM`; the API caches for about a minute) and compare every asset's
+   sha256 with the signed set. An empty list right after a publish is the cache, not a failure.
+5. Never delete a stub asset: an old copy that is mid-upgrade would fail.
+
+To move or rename a repository later: make it private first, check it anonymously, then rename.

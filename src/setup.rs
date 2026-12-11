@@ -24,6 +24,10 @@ pub fn run() -> Result<()> {
         let url: String = Input::with_theme(&theme)
             .with_prompt("Server URL (e.g. https://memory.myhost.tld:8077)")
             .interact_text()?;
+        // The same rule the client applies on every call: do not store a token for a url it will refuse.
+        // shortcut: a wizard-only build (no client code) skips this; dist builds have both, upgrade when wizard implies client.
+        #[cfg(any(feature = "client", feature = "self-update"))]
+        crate::tls::require_secure_url(url.trim())?;
         let token: String = Password::with_theme(&theme).with_prompt("Bearer token").interact()?;
         let mut server = toml::Table::new();
         server.insert("url".into(), toml::Value::String(url.trim().to_string()));
@@ -63,8 +67,14 @@ pub fn run() -> Result<()> {
     }
 
     let path = crate::config::config_path().ok_or_else(|| anyhow!("could not resolve a config dir"))?;
+    // Merge into the existing file so data_dir, certs and the daemon token survive a re-run.
+    let existing = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(anyhow!("read {}: {e}", path.display())),
+    };
     // 0600 from creation (it may hold a token); atomic temp+rename, no write-then-chmod window.
-    crate::config::write_secret(&path, &toml::to_string(&doc)?)?;
+    crate::config::write_secret(&path, &merge_setup_config(&existing, doc)?)?;
     println!("\nwrote config to {}", path.display());
 
     // 2. name the AI and the user, then set up the default persona + governance (these are
@@ -242,4 +252,65 @@ pub fn run() -> Result<()> {
 
     println!("\nSetup complete. Try:  dmem status   |   dmem recall \"...\"");
     Ok(())
+}
+
+/// The link `dmem service install` writes: plain http to a loopback host with a port, and no userinfo
+/// (`http://localhost:x@evil.example/` has the prefix but not the host).
+fn is_local_daemon_url(u: &str) -> bool {
+    let Some(rest) = u.strip_prefix("http://") else { return false };
+    let authority = rest.split('/').next().unwrap_or("");
+    !authority.contains('@') && ["127.0.0.1:", "localhost:", "[::1]:"].iter().any(|p| authority.starts_with(p))
+}
+
+/// Put the wizard's answers (`tenant` and/or `[server]`) into the existing config text and keep
+/// every other key (data_dir, ...). A fresh `[server]` replaces the old one as a whole (its old
+/// ca_cert and client_* keys belong to the old server); local mode drops a remote `[server]` but
+/// keeps the local daemon link from `dmem service install`.
+/// Text that is not valid TOML is refused, not overwritten.
+fn merge_setup_config(existing: &str, answers: toml::Table) -> Result<String> {
+    let mut doc: toml::Table =
+        toml::from_str(existing).map_err(|e| anyhow!("config.toml is not valid TOML, nothing changed: {e}"))?;
+    // Local mode must not keep a remote [server]; only the local daemon link survives.
+    if !answers.contains_key("server") {
+        let local = doc.get("server").and_then(|s| s.get("url")).and_then(|u| u.as_str()).is_some_and(is_local_daemon_url);
+        if !local && doc.remove("server").is_some() {
+            eprintln!("setup: removed the remote [server] link from the config; `dmem login <url> <token>` restores one");
+        }
+    }
+    for (k, v) in answers {
+        doc.insert(k, v);
+    }
+    Ok(toml::to_string(&doc)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setup_keeps_other_keys_and_refuses_bad_toml() {
+        let old = "data_dir = \"/srv/dm\"\n[server]\nurl = \"http://127.0.0.1:7777\"\nca_cert = \"/c.pem\"\n";
+        let mut a = toml::Table::new();
+        a.insert("tenant".into(), toml::Value::String("t".into()));
+        let out: toml::Table = toml::from_str(&merge_setup_config(old, a.clone()).unwrap()).unwrap();
+        assert_eq!(out["data_dir"].as_str(), Some("/srv/dm"));
+        assert_eq!(out["tenant"].as_str(), Some("t"));
+        assert_eq!(out["server"]["url"].as_str(), Some("http://127.0.0.1:7777"), "local mode keeps the existing [server] link");
+        // remote mode replaces [server] as a whole, so the old server's ca_cert does not stay
+        let mut srv = toml::Table::new();
+        srv.insert("url".into(), toml::Value::String("https://new".into()));
+        let mut b = toml::Table::new();
+        b.insert("server".into(), toml::Value::Table(srv));
+        let out: toml::Table = toml::from_str(&merge_setup_config(old, b).unwrap()).unwrap();
+        assert_eq!(out["server"]["url"].as_str(), Some("https://new"));
+        assert!(out["server"].get("ca_cert").is_none());
+        assert_eq!(out["data_dir"].as_str(), Some("/srv/dm"));
+        let remote = "[server]\nurl = \"https://remote\"\ntoken = \"x\"\n";
+        let out: toml::Table = toml::from_str(&merge_setup_config(remote, a.clone()).unwrap()).unwrap();
+        assert!(out.get("server").is_none(), "local mode drops a remote [server]");
+        let trick = "[server]\nurl = \"http://localhost:x@evil.example/\"\ntoken = \"x\"\n";
+        let out: toml::Table = toml::from_str(&merge_setup_config(trick, a.clone()).unwrap()).unwrap();
+        assert!(out.get("server").is_none(), "a userinfo look-alike of localhost is a remote link");
+        assert!(merge_setup_config("not = = toml", a).is_err());
+    }
 }

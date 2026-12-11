@@ -8,7 +8,7 @@ on:
     tags: ['v*']
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -31,19 +31,20 @@ jobs:
             target: x86_64-pc-windows-msvc
             archive: zip
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ matrix.target }}
 
       # full distribution binary: vector store + embeddings + server + wizard + self-update
       - name: Build (dist)
-        run: cargo build --release --features dist --target ${{ matrix.target }}
+        run: cargo build --release --locked --features dist --target ${{ matrix.target }}
 
       - name: Stage artifact (binary + native libs)
         shell: bash
@@ -64,6 +65,17 @@ jobs:
             f=$(find "$bindir/build" -name "$pat" 2>/dev/null | head -1 || true)
             [ -n "$f" ] && cp "$f" "$out/" || true
           done
+          # the zvec library is not optional: without it the binary cannot start
+          case "${{ runner.os }}" in
+            macOS) req=libzvec_c_api.dylib ;;
+            Windows) req=zvec_c_api.dll ;;
+            *) req=libzvec_c_api.so ;;
+          esac
+          [ -f "$out/$req" ] || { echo "missing $req"; exit 1; }
+          # the staged binary must start (all targets build on native runners)
+          "$out/dmem" --version
+          # the binary must report the tag's version, or `dmem upgrade` loops on this release
+          [ "$("$out/dmem" --version)" = "dmem ${GITHUB_REF_NAME#v}" ] || { echo "version/tag mismatch"; exit 1; }
           cp README.md "$out/" 2>/dev/null || true
           cp LICENSE* "$out/" 2>/dev/null || true
           # Apache-2.0 4(d): NOTICE travels with every archive (it also carries the
@@ -73,8 +85,10 @@ jobs:
           # in on every target). No `|| true`: a missing file must fail the build.
           cp THIRD-PARTY-aws-lc.txt "$out/"
           # The licence text of every Rust crate compiled in, made by `cargo about` from
-          # about.toml (scripts/package-release.sh --write-notice) and committed; the
-          # packaging script refuses a stale one. Same rule: a missing file fails the build.
+          # about.toml (scripts/package-release.sh --write-notice) and committed. Same rule:
+          # a missing file fails the build. This workflow does NOT check it is fresh (only the
+          # hand lane's package-release.sh does): before tagging, run --write-notice and
+          # `git diff --exit-code THIRD_PARTY_LICENSES.md` (docs/releasing.md).
           cp THIRD_PARTY_LICENSES.md "$out/"
           ls -la "$out"
 
@@ -93,7 +107,7 @@ jobs:
             tar czf "../${name}.tar.gz" *
           fi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: dmem-${{ matrix.target }}
           path: dist/*.${{ matrix.archive }}
@@ -102,13 +116,15 @@ jobs:
     name: publish release
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: artifacts
           merge-multiple: true
 
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           # rc / beta tags publish as a pre-release
           prerelease: ${{ contains(github.ref_name, '-rc') || contains(github.ref_name, '-beta') }}

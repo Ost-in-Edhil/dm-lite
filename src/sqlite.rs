@@ -149,16 +149,22 @@ impl SqliteStore {
         if v >= 1 {
             return Ok(());
         }
-        let cols: Vec<String> = {
-            let mut stmt = self.conn.prepare("PRAGMA table_info(entries)")?;
-            let r = stmt.query_map([], |row| row.get::<_, String>(1))?;
-            r.filter_map(|x| x.ok()).collect()
-        };
-        let missing = |c: &str| !cols.iter().any(|x| x == c);
         // BEGIN IMMEDIATE takes the write lock up front (with busy_timeout, a concurrent
         // open waits rather than failing with SQLITE_BUSY mid-migration).
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
-        let res = (|| -> Result<()> {
+        let res = (|| -> Result<bool> {
+            // Re-read under the lock: another opener may have migrated while we waited, and
+            // a stale column list would make the ALTERs fail with "duplicate column name".
+            let v: i64 = self.conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if v >= 1 {
+                return Ok(false);
+            }
+            let cols: Vec<String> = {
+                let mut stmt = self.conn.prepare("PRAGMA table_info(entries)")?;
+                let r = stmt.query_map([], |row| row.get::<_, String>(1))?;
+                r.filter_map(|x| x.ok()).collect()
+            };
+            let missing = |c: &str| !cols.iter().any(|x| x == c);
             if missing("valid_from_ms") {
                 self.conn.execute_batch("ALTER TABLE entries ADD COLUMN valid_from_ms INTEGER")?;
             }
@@ -185,11 +191,11 @@ impl SqliteStore {
                  CREATE INDEX IF NOT EXISTS idx_entries_syscur  ON entries(system_to_ms);
                  CREATE INDEX IF NOT EXISTS idx_entries_sysfrom ON entries(system_from_ms);",
             )?;
-            Ok(())
+            Ok(true)
         })();
         match res {
-            Ok(()) => {
-                self.conn.execute_batch("PRAGMA user_version = 1; COMMIT")?;
+            Ok(migrated) => {
+                self.conn.execute_batch(if migrated { "PRAGMA user_version = 1; COMMIT" } else { "COMMIT" })?;
                 Ok(())
             }
             Err(e) => {
@@ -543,13 +549,19 @@ fn warn_unknown_kind_once(kind: &str) {
     }
 }
 
+/// Lowercased search terms: runs of Unicode letters or digits, at least 2 chars long.
+/// One tokenizer for the keyword and as-of recall paths.
+fn query_terms(query: &str) -> Vec<String> {
+    query
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| t.chars().count() >= 2)
+        .map(|t| t.to_lowercase())
+        .collect()
+}
+
 /// Build a safe FTS5 query: quote each alphanumeric term, OR them together.
 fn fts_query(query: &str) -> Option<String> {
-    let terms: Vec<String> = query
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|t| t.len() >= 2)
-        .map(|t| format!("\"{}\"", t.to_lowercase()))
-        .collect();
+    let terms: Vec<String> = query_terms(query).into_iter().map(|t| format!("\"{t}\"")).collect();
     if terms.is_empty() {
         None
     } else {
@@ -579,8 +591,7 @@ impl SqliteStore {
         ))?;
         let rows = stmt
             .query_map(params![dedup_key, scope], |row| Ok((row.get::<_, i64>("id")?, Self::row_to_entry(row)?)))?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
@@ -592,8 +603,7 @@ impl SqliteStore {
         ))?;
         let rows = stmt
             .query_map(params![uri, scope], |row| Ok((row.get::<_, i64>("id")?, Self::row_to_entry(row)?)))?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
@@ -651,11 +661,11 @@ impl SqliteStore {
     pub fn purge_namespaces(&self, prefixes: &[String]) -> Result<Purged> {
         let prefixes = prefixes.iter().map(|p| purge_prefix(p)).collect::<Result<Vec<_>>>()?;
         let mut sel = self.conn.prepare(
-            "SELECT id, uri FROM entries WHERE namespace=?1 OR substr(namespace, 1, length(?1) + 1) = ?1 || '/'",
+            "SELECT id, uri, scope FROM entries WHERE namespace=?1 OR substr(namespace, 1, length(?1) + 1) = ?1 || '/'",
         )?;
         let mut rows = Vec::new();
         for p in &prefixes {
-            for row in sel.query_map(params![p], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
+            for row in sel.query_map(params![p], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))? {
                 rows.push(row?);
             }
         }
@@ -669,21 +679,23 @@ impl SqliteStore {
     /// refused: it is not one audience's memory.
     pub fn purge_scope(&self, scope: &str) -> Result<Purged> {
         anyhow::ensure!(!scope.is_empty(), "the global scope cannot be purged by scope");
-        let mut sel = self.conn.prepare("SELECT id, uri FROM entries WHERE scope=?1")?;
+        let mut sel = self.conn.prepare("SELECT id, uri, scope FROM entries WHERE scope=?1")?;
         let rows = sel
-            .query_map(params![scope], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+            .query_map(params![scope], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(sel);
         self.erase_rows(rows)
     }
 
-    /// The erase behind both purges: delete the rows (id, uri), then rewrite the file.
-    fn erase_rows(&self, rows: Vec<(i64, String)>) -> Result<Purged> {
+    /// The erase behind both purges: delete the rows (id, uri, scope), then rewrite the file.
+    fn erase_rows(&self, rows: Vec<(i64, String, String)>) -> Result<Purged> {
         let pending = self.conn.path().filter(|p| !p.is_empty()).map(|p| std::path::PathBuf::from(format!("{p}.purge-pending")));
         let mut ids = std::collections::BTreeSet::new();
         let mut uris = std::collections::BTreeSet::new();
-        for (id, uri) in rows {
+        let mut slots = std::collections::BTreeSet::new();
+        for (id, uri, scope) in rows {
             ids.insert(id);
+            slots.insert((uri.clone(), scope));
             uris.insert(uri);
         }
         let resume = pending.as_ref().is_some_and(|p| p.exists());
@@ -700,6 +712,11 @@ impl SqliteStore {
             let id_list = serde_json::to_string(&ids)?;
             tx.execute("DELETE FROM entries_fts WHERE idref IN (SELECT value FROM json_each(?1))", params![id_list])?;
             tx.execute("DELETE FROM entries WHERE id IN (SELECT value FROM json_each(?1))", params![id_list])?;
+            // A signal is keyed per (uri, scope); this pair's record is gone, so its signal goes
+            // even when the uri still lives in another scope.
+            for (uri, scope) in &slots {
+                tx.execute("DELETE FROM signals WHERE uri=?1", params![signal_key(uri, scope)])?;
+            }
             for uri in &uris {
                 // A uri still held elsewhere (another scope, or a namespace it once had) is
                 // still a node: its edges and signals stay.
@@ -789,10 +806,13 @@ impl MemoryStore for SqliteStore {
         let now = crate::entry::now_ms();
         let tx = self.conn.unchecked_transaction()?;
         let current = Self::current_rows(&tx, &e.dedup_key, &e.scope)?;
-        // Idempotent: a current segment with the SAME body that already covers the new interval
-        // means we already believe this -> nothing to record.
+        // Idempotent: a current segment with the SAME body, tags and importance that already
+        // covers the new interval means we already believe this -> nothing to record.
         let already = current.iter().any(|(_, r)| {
-            r.body == e.body && r.valid_from_ms <= e.valid_from_ms && vto(r.valid_to_ms) >= vto(e.valid_to_ms)
+            r.body == e.body
+                && r.tags == e.tags
+                && r.importance == e.importance
+                && r.valid_from_ms <= e.valid_from_ms && vto(r.valid_to_ms) >= vto(e.valid_to_ms)
         });
         if already {
             tx.commit()?;
@@ -962,11 +982,7 @@ impl MemoryStore for SqliteStore {
             .filter(|e| self.row_ok(e))
             .take(MAX_AS_OF_SCAN)
             .collect();
-        let terms: Vec<String> = query
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .filter(|t| t.len() >= 2)
-            .map(|t| t.to_lowercase())
-            .collect();
+        let terms = query_terms(query);
         if terms.is_empty() {
             return Ok(all.into_iter().take(limit).collect());
         }
@@ -1354,6 +1370,18 @@ mod tests {
     }
 
     #[test]
+    fn non_ascii_queries_match_whole_words_and_never_fall_back_to_recent() {
+        let s = mem_store();
+        s.put(&mk(Kind::Memory, "a", "cafe note", "we met at the caf\u{e9} downtown")).unwrap();
+        s.put(&mk(Kind::Memory, "a", "other", "unrelated recent record")).unwrap();
+        let hits = s.recall_scored_in("caf\u{e9}", 5, &[]).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].0.body.contains("caf\u{e9}") && hits[0].1.is_finite());
+        // two CJK chars form a term: no match means no rows, not the recent slice
+        assert!(s.recall_scored_in("\u{6570}\u{636e}", 5, &[]).unwrap().is_empty());
+    }
+
+    #[test]
     fn put_and_recall_roundtrip() {
         let s = mem_store();
         s.put(&mk(Kind::Decision, "resources/x", "Lock LanceDB substrate", "we chose LanceDB for v2 vector storage")).unwrap();
@@ -1539,6 +1567,21 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM entries WHERE uri=?1", params![e.uri], |r| r.get(0))
             .unwrap();
         assert_eq!(physical, 2, "old version must be retained, not deleted");
+    }
+
+    #[test]
+    fn resave_with_new_tags_and_importance_is_recorded() {
+        let s = mem_store();
+        let mut e = mk(Kind::Decision, "resources/x", "Meta Title", "same body");
+        s.put(&e).unwrap();
+        e.tags = vec!["prod".into()];
+        e.importance = 90;
+        s.put(&e).unwrap();
+        let live: Vec<_> = s.recent(10).unwrap().into_iter().filter(|x| x.uri == e.uri).collect();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].tags, vec!["prod".to_string()]);
+        assert_eq!(live[0].importance, 90);
+        assert!(s.recall("prod", 5).unwrap().iter().any(|x| x.uri == e.uri), "the new tag is searchable");
     }
 
     #[test]
@@ -1964,6 +2007,18 @@ mod tests {
         assert_eq!(s.purge_namespaces(&["nothing/here".into()]).unwrap(), Purged::default());
         assert!(!std::path::Path::new(&marker).exists(), "the rewrite ran and the marker went");
         assert_eq!(s.history(&make_uri("a", Kind::Memory, "x"), 5).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn purge_scope_removes_the_scoped_signal_rows() {
+        let s = mem_store();
+        let mut e = mk(Kind::Memory, "notes", "zq11secrettitle", "body");
+        e.scope = "room:a".into();
+        s.put(&e).unwrap();
+        s.bump_signal(&signal_key(&e.uri, "room:a"), 1).unwrap();
+        s.purge_scope("room:a").unwrap();
+        let n: i64 = s.conn.query_row("SELECT COUNT(*) FROM signals WHERE uri LIKE '%zq11secrettitle%'", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
     }
 
     #[test]

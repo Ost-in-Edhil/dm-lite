@@ -1,7 +1,125 @@
 # Changelog
 
 Notable changes to dm-lite (`dmem`). Releases up to and including 0.3.6 are
-described on [GitHub Releases](https://github.com/wakbijok/dm-lite/releases).
+described on [GitHub Releases](https://github.com/Ost-in-Edhil/dm-lite/releases).
+
+## 0.5.6 - 2026-11-24
+
+### Security
+
+- Open advisories accepted for this release (23-11-2026): the six `zip` advisories (RUSTSEC-2026-0367, -0368, -0369, -0429, -0545, -0548; zip 1.1.4, reached through candle-core 0.8.4) and the four unmaintained-crate warnings (number_prefix, paste, rustls-pemfile, unsafe-libyaml). They are accepted because zip is reached only through the model files dm-lite loads itself (never a person's upload), no fix exists below zip 9 without replacing candle, and the count rose from 4 to 6 through advisory-db drift with `Cargo.lock` unchanged. Revisit when candle moves or by 31-01-2027.
+
+### Fixed
+
+- A record whose vector is refused (empty, wrong size or zero) no longer stops the vector backfill, slot migration or resync: it is logged and skipped, and the run carries on and writes its marker. Any other error (a closed index, an I/O fault) still fails the run, so the server heal retries it.
+- A record purge now also erases the tenant's quarantined `*.corrupt-*` index copies when the vector index could not be opened, also on a retry after a failed removal (erased text no longer stays on disk).
+- `dmem setup`: picking local mode drops a remote `[server]` link again (a loopback daemon link is kept), and a config file that cannot be read or parsed stops setup.
+- `dmem service install` writes a fresh `[server]` block, so an old remote's `ca_cert`, `client_cert`, `client_key` and `insecure` no longer stay.
+- `dmem login` refuses a non-loopback `http://` url before it writes any config.
+- Hermes config: keys after a multi-line string inside a list item are quoted again, so values like `off` and `22:00` stay strings for PyYAML.
+- The README names the right subcommand, `dmem reindex_embeddings`.
+- A namespace starting with '/' can no longer bypass the agents/ guard or escape purge.
+- Server vector backfill keeps its marker when it failed or only partly finished, so the next start retries.
+- Server vector backfill now resumes from its checkpoint after a restart.
+- dmem setup now keeps your existing config.toml keys (data_dir, certs, daemon token) instead of overwriting the file.
+- DM_ADMIN_TOKEN is trimmed and must be at least 16 characters, like DM_TOKEN_* (which is trimmed too).
+- dmem serve refuses to start when DM_ADMIN_TOKEN is shorter than 16 characters (before, a rotation to a weak value left the old admin token valid).
+- Release workflow now fails when the tag and the binary version differ.
+- Record-level purge and purge_scope now also erase the tenant's quarantined *.corrupt-* vector directories.
+- A failed IAM tenant-status read while serving an env token is now counted and logged (count only, no tenant or token).
+- admin rm and admin revoke now say so when a tenant is served from DM_TOKEN_* env vars instead of reporting false success.
+- Packaging now checks the binary and library match the commit and library recorded at build time.
+- Packaging refuses a CHANGELOG heading that is not dated YYYY-MM-DD.
+- Recalled record uris are now defanged and capped before they enter the prompt fence.
+- A failed embedding no longer replaces a record's good vector with a zero or empty one.
+- Disk-full and database faults on write routes now answer 500 instead of 400 invalid request.
+- On Linux, dmem service install now restarts a running daemon so a new address or token takes effect.
+- A prompt hook that talks to a remote memory server now stops waiting after 5 seconds and injects nothing; an unreachable server is not called a second time. Local (embedded) recall is not limited.
+- Bootstrap now writes SOUL.md, IDENTITY.md, USER.md, the OpenCode plugin and WorkBuddy files atomically, so a killed run cannot leave a truncated file.
+- Hermes bootstrap keeps string values like 22:00 and 1_000 as strings for PyYAML, and now says comments in config.yaml are not kept.
+- dmem import now re-imports after you switch server or tenant, instead of reporting every file unchanged.
+- Bootstrap's atomic file writer creates its temp file new, with the target's mode (0600 for a new file), instead of writing first and changing the mode after.
+- Purge now checks for a running vector backfill after opening the tenant, so a backfill started by that open cannot race the erase.
+- A tenant's vector backfill after a heal no longer delays the vector retry of other tenants.
+- A local save made while the vector index is held by a running server now warns that the record has no vector.
+- A local purge now refuses to run while the vector index is held by another process, instead of leaving erased text in the vectors.
+- Saving a record again with the same body but new tags or importance now updates it instead of being silently ignored.
+- Purging a scope or namespace now also removes the per-scope access signal rows of erased records, so their titles no longer stay in the database file.
+- Recall now handles accented and non-Latin words instead of returning unrelated recent records for them.
+- A CLI or hook open no longer deletes or steals the vector rebuild a running purge is doing.
+- A failed purge rebuild swap no longer leaves a tenant's vector index closed until restart.
+- DM_CANDLE_F16=0 no longer turns half precision on, and half precision embeddings no longer come back as zero vectors.
+- Vector index fsync and purge rebuild now work on Windows.
+- dmem serve --tls-generate now keeps its certificate across restarts (it is regenerated only when the SAN list changes), and a failed certificate write stops start-up.
+- Recalled memory text can no longer close the daimon-memory fence early.
+- Session start no longer hangs or loses the persona on huge repositories: the work-state line has a 3 second deadline and checks at most 50 local branches.
+- The session-start work-state line no longer reports touched-but-unchanged files as uncommitted.
+- Bootstrap no longer wipes a SOUL.md or identity file that is not valid UTF-8; it stops with an error and keeps a .dmbak backup.
+- dmem service install keeps data_dir, certificates and other config keys, no longer reuses a remote token for the local daemon, and rejects tokens under 16 characters.
+- On Linux, dmem service install now refuses tenant names with '-' or '__' that systemd cannot use in an environment variable name.
+- Bootstrap leaves a malformed Hermes shell-hooks allowlist as it is and reports it, instead of replacing it and dropping the user's approvals.
+- Hermes wiring no longer rewrites yes/no/on/off text inside multi-line string values of config.yaml.
+- Bootstrap keeps the first .dmbak backup of each agent config instead of overwriting it on every re-run.
+- Hermes wiring now handles empty mcp_servers, hooks and plugins keys and errors on wrongly typed ones instead of reporting success while doing nothing.
+- Codex wiring keeps MCP servers and plugins declared as inline tables in config.toml.
+- The release workflow now fails when the zvec library is missing from an archive, smoke-runs the staged binary, and builds with --locked.
+- A request racing /admin/purge_tenant can no longer reopen the tenant's files while they are erased.
+- dmem serve now binds its port before writing a certificate or starting background start-up work, so a start on a taken port changes nothing.
+- dmem serve --addr localhost:PORT now starts instead of failing with 'bad addr'.
+- Folder-scoped recall no longer repeats per-uri scope lookups on each widening pass.
+- Two processes opening an old database at once no longer fail with a duplicate column error.
+- Re-running bootstrap from a different dmem binary path replaces the old hooks instead of adding duplicates.
+- Agent config files are now written atomically, so a crash cannot leave a truncated settings file.
+- dmem service install now fails instead of using an all-zero token when no secure random bytes are available.
+- dmem ui warns when it is bound to a non-loopback address, since the viewer has no authentication.
+- A slow or OOM-killed vector index probe is retried once before the index is quarantined.
+- An unreadable config file no longer silently falls back to the local store; dmem exits with the path and error kind.
+- dmem login no longer overwrites a broken config.toml and drops its other keys.
+- The client and migrate --url refuse to send the token over plain http to a non-loopback host.
+- Blank DM_DATA_DIR, DM_TENANT and DM_CONFIG are treated as unset.
+- Removing a tenant now revokes its tokens and suspends it in one transaction.
+- Scoped and adapter tokens minted for a suspended tenant now work.
+- DM_TOKEN, DM_ENDPOINT and client cert env values are trimmed.
+- dmem upgrade now reports a failed native vector lib refresh instead of printing success.
+
+### Known behaviour
+
+- The Hermes config quoter still mis-quotes sibling keys of a list inside a list (`- - key: |`); the usual `- key: |` shape is handled.
+- A refused vector keeps the record's previous vector, so the record can still be found by its older text until its next successful save.
+- A second open of the same index right after a drop can fail for a moment under load (cause not proven). Seen once in about 16 full-suite gate runs; the test `a_healthy_empty_index_is_not_moved_aside` retries the reopen for up to 2 s.
+- `write_atomic` (the writer for agent config files) creates its temp file with the target's mode, but not its owner: run with `sudo`, it leaves a user's config root-owned. The fix is `fchown` on the open file descriptor with the owner read before the temp file is made (a fix by path would be open to a symlink race). Not in this release.
+- The BUILD record that `build-release-container.sh` writes is read from the checkout after the build ends, holds no hash of the binary, and a missing BUILD file only warns in `package-release.sh`.
+- Missing tests: the hook deadline and unreachable-server logic, the server backfill resume and marker retention, the refusal of `admin revoke` for an env-only tenant, and the zero-vector check in a build the gate runs.
+- A record whose body has no ASCII words (for example Chinese only) gets no vector when the hash embedder is in use: the zero vector it would have is refused, so a good vector is never replaced by one that cannot match. The save succeeds, the failure is logged, and keyword recall still finds the record. The neural embedder of the release build is not affected.
+- Audit findings that are not fixed in this release are listed in docs/design/deferred-audit-findings-0.5.6.md.
+
+### Internal (no user-visible change)
+
+- env tokens and stored tokens now share one SHA-256 helper.
+- service install and the server use one token generator.
+- tower is now a dev-dependency only.
+- Added tests for the start-up secret guards (short tenant token, unopenable IAM db).
+- Added tests that every /admin route refuses member and anonymous callers.
+- a test now covers finishing the vector rebuild of a crashed purge.
+- a test now pins the dmem ui DNS-rebinding Host check.
+
+## 0.5.5 - not released separately (its changes ship in 0.5.6)
+
+0.5.5 was reviewed and gated but never published on its own: 0.5.6 contains it, and installs that were waiting for 0.5.5 go straight to 0.5.6.
+
+### Fixed
+
+- Titles with no ASCII letters or digits (for example Chinese, Arabic or emoji) no longer share one URI, so saving one no longer replaces the last.
+- Write-restricted identities can no longer import persona or protocol records.
+- `dmem upgrade` now unpacks into a private, freshly created temp directory and always cleans it up.
+- A suspended or purged tenant's `DM_TOKEN_*` env token is now refused, like its IAM tokens. (An env-only tenant with no IAM row still gets 404 from `/admin/purge_tenant`.)
+- A rebuilt vector index no longer skips records because of a stale backfill checkpoint.
+- A vector directory left half made by an interrupted first creation is now moved aside and rebuilt instead of leaving the tenant keyword-only.
+
+### Changed
+
+- The project moved to `Ost-in-Edhil/dm-lite`. `dmem upgrade` reads releases from there; copies built before 0.5.5 keep updating from a releases-only stub at `wakbijok/dm-lite`.
+- Docs, comments and test fixtures use generic host and product names.
 
 ## 0.5.4 - 2026-11-13
 

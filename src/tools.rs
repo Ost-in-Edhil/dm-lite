@@ -78,6 +78,11 @@ pub struct LocalMemory {
     /// one ran while the tenant lock was held.
     #[cfg(feature = "zvec")]
     engine_embeds: std::sync::atomic::AtomicU64,
+    /// The tenant's vector directory when this handle has no index: it exists but could not be
+    /// opened (usually a running `dmem serve` holds its lock), or a fresh one failed to open
+    /// after a quarantine. Writes made now get no vector from this handle.
+    #[cfg(feature = "zvec")]
+    unopened_vdir: Option<std::path::PathBuf>,
 }
 
 /// The texts a request will embed, known before it takes the tenant lock: record bodies it
@@ -374,6 +379,9 @@ pub const EXPLICIT_WRITE_SCOPE_REQUIRED: &str = "this tenant requires an explici
 /// The refusal of an import by a write-restricted identity that sets `importance` above the
 /// kind's default (a ranking lever in the persona boot layer and recall).
 pub const IMPORTANCE_IS_SET_BY_THE_OPERATOR: &str = "importance is set by the operator";
+
+/// The refusal of an import of a governance kind (persona, protocol) by a write-restricted identity.
+pub const GOVERNANCE_KINDS_ARE_SET_BY_THE_OPERATOR: &str = "persona and protocol records are set by the operator";
 
 /// The refusal of an import by a write-restricted identity that sets `created_ms`
 /// (backdating is a migration capability of full-tenant writers only).
@@ -680,7 +688,7 @@ pub(crate) fn backfill_marker(vdir: &std::path::Path) -> std::path::PathBuf {
 }
 
 #[cfg(feature = "zvec")]
-fn backfill_progress(vdir: &std::path::Path) -> std::path::PathBuf {
+pub(crate) fn backfill_progress(vdir: &std::path::Path) -> std::path::PathBuf {
     let name = vdir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     vdir.with_file_name(format!("{name}.backfill.progress"))
 }
@@ -828,8 +836,29 @@ fn open_vector_index(
             }
         }
     }
-    let fresh = !vdir.exists();
-    let vindex = match crate::zvec_index::ZvecIndex::open(vdir) {
+    let mut fresh = !vdir.exists();
+    let mut opened = crate::zvec_index::ZvecIndex::open(vdir);
+    // A creation that was killed half way leaves a directory with no segment `0` that cannot
+    // reopen. The failed open is the evidence (a lock error means another process holds a
+    // healthy index, and a creation in progress elsewhere must not be moved), so move it
+    // aside (nothing is deleted) and start a fresh index, which the backfill below fills.
+    let unfinished = matches!(&opened, Err(e) if vdir.is_dir() && matches!(std::fs::metadata(vdir.join("0")), Err(m) if m.kind() == std::io::ErrorKind::NotFound) && !crate::zvec_index::is_lock_error(e));
+    if unfinished {
+        match crate::zvec_index::quarantine(vdir) {
+            Ok(to) => {
+                eprintln!(
+                    "dmem: vector index {} was never finished (no segment 0, as a killed first creation leaves it); moved it to {} and starting a fresh index, rebuilt from the database",
+                    vdir.display(),
+                    to.display()
+                );
+                let _ = std::fs::remove_file(backfill_progress(vdir)); // a checkpoint of the old index
+                fresh = true;
+                opened = crate::zvec_index::ZvecIndex::open(vdir);
+            }
+            Err(e) => eprintln!("dmem: vector index {} was never finished and could not be moved aside ({e:#})", vdir.display()),
+        }
+    }
+    let vindex = match opened {
         Ok(v) => v,
         Err(e) if require_vectors => {
             crate::metrics::zvec_failure(crate::metrics::ZvecOp::Open);
@@ -866,6 +895,10 @@ fn open_vector_index(
     // A fresh index next to a store that already has records: mark it for the backfill
     // (0.3.8 left such an index empty for good, so those records dropped out of recall).
     let marker = backfill_marker(vdir);
+    if fresh {
+        // A checkpoint of an interrupted backfill belongs to the old index; the new one is empty.
+        let _ = std::fs::remove_file(backfill_progress(vdir));
+    }
     if fresh && !store.uris_changed_since(i64::MIN / 2).map(|u| u.is_empty()).unwrap_or(true) {
         if let Err(e) = std::fs::write(&marker, "this index was created while the database had records: their vectors are being rebuilt; delete to skip\n") {
             eprintln!("dmem: could not write {} ({e}); the records already saved get no vector until `dmem reindex_embeddings`", marker.display());
@@ -884,7 +917,7 @@ fn open_vector_index(
 /// never leaves a torn checkpoint). Best-effort: a checkpoint that cannot be written only
 /// means a resumed run redoes more work.
 #[cfg(feature = "zvec")]
-fn write_slot_checkpoint(progress: &std::path::Path, uri: &str) {
+pub(crate) fn write_slot_checkpoint(progress: &std::path::Path, uri: &str) {
     let tmp = progress.with_extension("progress.tmp");
     if std::fs::write(&tmp, uri).and_then(|_| std::fs::rename(&tmp, progress)).is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -958,17 +991,23 @@ fn migrate_uri_slots(
     uri: &str,
 ) -> Result<usize> {
     let mut rebuilt = 0usize;
-    match store.newest_live(uri, Some(""))? {
-        Some(g) => {
-            vindex.upsert_chunks(uri, "", &embedder.embed_chunks(&g.body))?;
-            rebuilt += 1;
+    // A refused (empty or zero) vector is logged and skipped so the run passes the record and the
+    // checkpoint moves on; any other error (closed index, I/O) still fails the run.
+    let mut put = |scope: &str, body: &str| -> Result<()> {
+        match vindex.upsert_chunks(uri, scope, &embedder.embed_chunks(body)) {
+            Ok(()) => rebuilt += 1,
+            Err(e) if crate::zvec_index::is_vector_refusal(&e) => eprintln!("dmem: no vector for {uri} scope '{scope}' ({e:#})"),
+            Err(e) => return Err(e),
         }
+        Ok(())
+    };
+    match store.newest_live(uri, Some(""))? {
+        Some(g) => put("", &g.body)?,
         None => vindex.remove(uri, "")?,
     }
     for scope in store.live_scopes_of(uri)?.into_iter().filter(|s| !s.is_empty()) {
         if let Some(e) = store.newest_live(uri, Some(&scope))? {
-            vindex.upsert_chunks(uri, &scope, &embedder.embed_chunks(&e.body))?;
-            rebuilt += 1;
+            put(&scope, &e.body)?;
         }
     }
     Ok(rebuilt)
@@ -1066,6 +1105,7 @@ impl LocalMemory {
         let m = {
             let vdir = config::vector_dir(tenant)?;
             let vindex = open_vector_index(&store, &vdir, &*embedder, config::require_vectors(), defer_backfill)?.map(std::sync::Arc::new);
+            let unopened_vdir = vindex.is_none().then_some(vdir);
             Self {
                 store,
                 write_scope,
@@ -1077,6 +1117,7 @@ impl LocalMemory {
                 embedder,
                 pre: PreEmbedded::default(),
                 engine_embeds: Default::default(),
+                unopened_vdir,
             }
         };
         #[cfg(not(feature = "zvec"))]
@@ -1185,6 +1226,7 @@ impl LocalMemory {
     #[cfg(feature = "zvec")]
     pub fn finish_backfill(tenant: &str) {
         if let Ok(d) = config::vector_dir(tenant) {
+            let _ = std::fs::remove_file(backfill_progress(&d));
             let _ = std::fs::remove_file(backfill_marker(&d));
         }
     }
@@ -1378,6 +1420,8 @@ impl LocalMemory {
     fn save_valid(&self, kind: Kind, namespace: &str, title: &str, body: String, importance: i64, mut tags: Vec<String>, valid_from: Option<i64>, valid_to: Option<i64>, author: Option<&str>) -> Result<String> {
         // Persona-tree protection (audit High #1): an agent identity may not write into
         // another agent's agents/<b>/... namespace - attribution is a tag, this is the authz.
+        // A leading '/' would dodge the guard and purge_prefix (make_uri trims it): normalise first.
+        let namespace = namespace.trim_matches('/');
         self.guard_agent_namespace(namespace)?;
         stamp_author(&mut tags, author);
         crate::project::stamp(&mut tags, self.project.as_deref());
@@ -1418,6 +1462,9 @@ impl LocalMemory {
                 crate::metrics::zvec_failure(crate::metrics::ZvecOp::Upsert);
                 eprintln!("dmem: vector index upsert failed for {} ({err:#}); keyword recall unaffected", e.uri);
             }
+        } else if self.unopened_vdir.is_some() {
+            // No vector from this handle; hybrid recall skips the record until `dmem reindex_embeddings` (server stopped).
+            eprintln!("dmem: saved {} without a vector: the vector index is unavailable (in use by another process such as a running server, or it failed to open). It is found by keyword recall only until `dmem reindex_embeddings` runs", e.uri);
         }
         Ok(())
     }
@@ -1441,7 +1488,10 @@ impl LocalMemory {
                 long += 1;
             }
             let chunks = self.embedder.embed_chunks(&e.body);
-            vindex.upsert_chunks(&e.uri, &e.scope, &chunks)?;
+            // A refused (zero/bad) vector keeps the old one; do not abort the whole reindex.
+            if let Err(err) = vindex.upsert_chunks(&e.uri, &e.scope, &chunks) {
+                eprintln!("dmem: reindex skipped {} ({err:#})", e.uri);
+            }
         }
         Ok((all.len(), long))
     }
@@ -1449,6 +1499,15 @@ impl LocalMemory {
     /// Import a record preserving its ORIGINAL creation/valid time (for v1->v2 migration).
     /// System time stays "now" (when we recorded it); valid/created time is the original.
     ///
+    /// A write-restricted identity (that is not scope-unbound) may not import persona or
+    /// protocol records, by either import path.
+    fn refuse_governance_kind(&self, kind: Kind) -> Result<()> {
+        if self.write_restricted() && !self.scope_unbound && matches!(kind, Kind::Persona | Kind::Protocol) {
+            return refuse(GOVERNANCE_KINDS_ARE_SET_BY_THE_OPERATOR);
+        }
+        Ok(())
+    }
+
     /// The same guards as every other write: the `agents/` tree guard, and the scope stamped
     /// from the identity (a write-denied identity is refused). The two migration levers stay
     /// the operator's: a write-restricted identity may neither backdate (`created_ms`) nor
@@ -1458,6 +1517,7 @@ impl LocalMemory {
     /// which reaches further, and the record still lands in the room it named.
     pub fn import_record_at(&self, kind: Kind, namespace: &str, title: &str, body: &str, created_ms: i64, importance: Option<i64>) -> Result<String> {
         require(title, "title")?;
+        let namespace = namespace.trim_matches('/');
         self.guard_agent_namespace(namespace)?;
         let scope = self.effective_write_scope()?.to_string();
         if self.write_restricted() && !self.scope_unbound {
@@ -1468,6 +1528,7 @@ impl LocalMemory {
                 return refuse(CREATED_MS_IS_SET_BY_THE_OPERATOR);
             }
         }
+        self.refuse_governance_kind(kind)?;
         let uri = make_uri(namespace, kind, title);
         let mut e = Entry::new_now(
             uri.clone(),
@@ -1556,6 +1617,9 @@ impl LocalMemory {
     /// No attribution here: imports are migration/seeding, preserving the original record as-is.
     pub fn import_record(&self, kind: Kind, namespace: &str, title: &str, body: &str) -> Result<String> {
         require(title, "title")?;
+        self.guard_agent_namespace(namespace)?;
+        self.effective_write_scope()?;
+        self.refuse_governance_kind(kind)?;
         self.save(kind, namespace, title, body.to_string(), crate::entry::default_importance(kind), vec![], None)
     }
 
@@ -1760,6 +1824,8 @@ impl LocalMemory {
         const MAX_SCOPED_VECTOR_SLOTS: usize = 4096;
         let max_slots = if prefixes.is_empty() { MAX_VECTOR_SLOTS } else { MAX_SCOPED_VECTOR_SLOTS };
         let mut k = pool;
+        // Shared across the widening passes, so each uri's live scopes are looked up once.
+        let mut live_scopes = std::collections::HashMap::new();
         loop {
             let hits = match vindex.search(qv, k) {
                 Ok(v) => v,
@@ -1770,7 +1836,7 @@ impl LocalMemory {
                 }
             };
             let exhausted = hits.len() < k;
-            let mut vec = self.resolve_vector_hits(hits, entries)?;
+            let mut vec = self.resolve_vector_hits(hits, entries, &mut live_scopes)?;
             if !prefixes.is_empty() {
                 vec.retain(|(key, _)| entries.get(key).is_some_and(|e| prefixes.iter().any(|p| e.namespace.starts_with(p.as_str()))));
             }
@@ -1795,9 +1861,9 @@ impl LocalMemory {
         &self,
         hits: Vec<crate::zvec_index::VectorHit>,
         entries: &mut std::collections::HashMap<String, Entry>,
+        live_scopes: &mut std::collections::HashMap<String, Vec<String>>,
     ) -> Result<Vec<(String, f32)>> {
         let mut vec: Vec<(String, f32)> = Vec::with_capacity(hits.len());
-        let mut live_scopes: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
         for h in hits {
             if !live_scopes.contains_key(&h.uri) {
                 let scopes = self.store.live_scopes_of(&h.uri)?;
@@ -1916,6 +1982,11 @@ impl LocalMemory {
 
     /// Run a store purge between the vector index's pending marker and its rebuild.
     fn purge_with(&self, erase: impl FnOnce(&SqliteStore) -> Result<crate::sqlite::Purged>) -> Result<crate::sqlite::Purged> {
+        // An index this handle could not open keeps the erased text's vectors: refuse before erasing.
+        #[cfg(feature = "zvec")]
+        if let (None, Some(d)) = (&self.vindex, self.unopened_vdir.as_ref().filter(|d| d.exists())) {
+            anyhow::bail!("the vector index {} is in use or unavailable, so a purge could not erase its vectors; stop the server or purge through the server (/purge, /admin/purge_scope)", d.display());
+        }
         #[cfg(feature = "zvec")]
         let marker = self.vindex.as_ref().and_then(|v| v.dir()).map(|d| {
             let name = d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1933,8 +2004,18 @@ impl LocalMemory {
         if let (Some(vindex), Some(m)) = (&self.vindex, &marker) {
             if out.versions > 0 || resume {
                 vindex.rebuild_keeping(&self.store.record_slots()?)?;
+                // Quarantined copies of the index still hold the erased vectors and text.
+                if let Some(d) = vindex.dir() {
+                    crate::zvec_index::remove_quarantined(d)?;
+                }
             }
             std::fs::remove_file(m).map_err(|e| anyhow!("remove {}: {e}", m.display()))?;
+        }
+        // No open index (a quarantine whose fresh open failed): its `.corrupt-*` copies still hold the erased text.
+        // Not gated on `out.versions`: a retry after a failed removal finds no rows left and must still remove them.
+        #[cfg(feature = "zvec")]
+        if let (None, Some(d)) = (&self.vindex, &self.unopened_vdir) {
+            crate::zvec_index::remove_quarantined(d)?;
         }
         Ok(out)
     }
@@ -2256,6 +2337,7 @@ impl LocalMemory {
                 embedder: std::sync::Arc::new(crate::embedder::HashEmbedder::new()),
                 pre: PreEmbedded::default(),
                 engine_embeds: Default::default(),
+                unopened_vdir: None,
             }
         }
         #[cfg(not(feature = "zvec"))]
@@ -2579,7 +2661,7 @@ impl Memory {
             Memory::Local(l) => l.reindex_embeddings(),
             #[cfg(feature = "client")]
             Memory::Remote(_) => anyhow::bail!(
-                "reindex-embeddings runs in embedded mode against the local store, not over a remote client"
+                "reindex_embeddings runs in embedded mode against the local store, not over a remote client"
             ),
         }
     }
@@ -2832,6 +2914,9 @@ mod tests {
         assert!(m.recent(50).unwrap().iter().any(|e| e.uri == shared));
         // writes into the foreign tree are rejected; own tree + shared are fine
         assert!(m.import_record(Kind::Persona, "agents/analyst", "Fake", "overwrite attempt").is_err());
+        // a leading '/' must not dodge the guard
+        assert!(m.import_record(Kind::Persona, "/agents/analyst", "Fake", "slash bypass").is_err());
+        assert!(m.remember("slash bypass", "/agents/analyst/notes", None, None, None).is_err());
         assert!(m.import_record(Kind::Persona, "agents/assistant", "Assistant persona", "own tree ok").is_ok());
         assert!(m.remember("shared write ok", "resources/notes", None, None, None).is_ok());
         // retractions of the foreign record are rejected (reads as not-found)
@@ -3016,6 +3101,94 @@ mod tests {
         std::env::temp_dir().join(format!("dmtools-vec-{}-{}-{}", std::process::id(), now_ms(), n))
     }
 
+    /// A purge that died after the database erase leaves the marker and the erased text's vectors;
+    /// the next purge, even one matching nothing, must rebuild the index (the `|| resume` branch).
+    #[cfg(feature = "zvec")]
+    #[test]
+    fn purge_that_matches_nothing_finishes_a_crashed_purges_vector_rebuild() {
+        fn holds(dir: &std::path::Path, needle: &str) -> bool {
+            std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
+                let p = e.path();
+                if p.is_dir() { holds(&p, needle) } else { std::fs::read(&p).is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle.as_bytes())) }
+            })
+        }
+        let vdir = tmp_vdir();
+        let mut m = LocalMemory::for_test_vec(tmp_store(), &vdir);
+        let uri = save_as(&mut m, "", "storage pool curated operator procedure");
+        assert!(holds(&vdir, &uri), "control: the record's uri is in the vector index");
+        // the crash: the database erase ran, the vector rebuild and marker removal did not
+        m.store.purge_namespaces(&[SHARED_NS.to_string()]).unwrap();
+        let name = vdir.file_name().unwrap().to_string_lossy().into_owned();
+        let marker = vdir.with_file_name(format!("{name}.purge-pending"));
+        std::fs::write(&marker, "x").unwrap();
+        assert_eq!(m.purge(&["zzz/".to_string()]).unwrap().versions, 0);
+        assert!(!marker.exists(), "the marker is removed once the rebuild is done");
+        assert!(!holds(&vdir, &uri), "the erased record is in no vector file");
+    }
+
+    /// A torn index that was quarantined earlier still holds erased records' vectors and text; a
+    /// record-level purge removes this index's `.corrupt-*` dirs, and only its own.
+    #[cfg(feature = "zvec")]
+    #[test]
+    fn a_record_purge_also_erases_this_indexs_quarantined_copies() {
+        let vdir = tmp_vdir();
+        let mut m = LocalMemory::for_test_vec(tmp_store(), &vdir);
+        save_as(&mut m, "", "storage pool curated operator procedure");
+        let name = vdir.file_name().unwrap().to_string_lossy().into_owned();
+        let mine = vdir.with_file_name(format!("{name}.corrupt-20261101"));
+        let other = vdir.with_file_name(format!("{name}x.corrupt-20261101"));
+        for d in [&mine, &other] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("segment"), "erased text").unwrap();
+        }
+        assert!(m.purge(&[SHARED_NS.to_string()]).unwrap().versions > 0);
+        assert!(!mine.exists(), "the quarantined copy of this index is erased");
+        assert!(other.exists(), "another index's quarantine is untouched");
+        let _ = std::fs::remove_dir_all(&other);
+    }
+
+    #[cfg(feature = "zvec")]
+    #[test]
+    fn a_purge_erases_quarantined_copies_even_when_the_index_is_closed() {
+        let vdir = tmp_vdir(); // never created: the quarantine moved it and the fresh open failed
+        let mut m = LocalMemory::for_test(tmp_store());
+        save_as(&mut m, "", "storage pool curated operator procedure");
+        m.unopened_vdir = Some(vdir.clone());
+        let name = vdir.file_name().unwrap().to_string_lossy().into_owned();
+        let mine = vdir.with_file_name(format!("{name}.corrupt-20261101"));
+        std::fs::create_dir_all(&mine).unwrap();
+        std::fs::write(mine.join("segment"), "erased text").unwrap();
+        assert!(m.purge(&[SHARED_NS.to_string()]).unwrap().versions > 0);
+        assert!(!mine.exists(), "the quarantined copy is erased");
+    }
+
+    #[cfg(all(feature = "zvec", unix))]
+    #[test]
+    fn a_retried_purge_erases_quarantined_copies_the_first_one_could_not_remove() {
+        use std::os::unix::fs::PermissionsExt;
+        let vdir = tmp_vdir();
+        let mut m = LocalMemory::for_test(tmp_store());
+        save_as(&mut m, "", "storage pool curated operator procedure");
+        m.unopened_vdir = Some(vdir.clone());
+        let name = vdir.file_name().unwrap().to_string_lossy().into_owned();
+        let mine = vdir.with_file_name(format!("{name}.corrupt-20261102"));
+        let locked = mine.join("seg");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("f"), "erased text").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let first = m.purge(&[SHARED_NS.to_string()]);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if first.is_ok() {
+            // root ignores the mode: nothing to prove here
+            let _ = std::fs::remove_dir_all(&mine);
+            return;
+        }
+        assert!(mine.exists(), "the first removal failed on purpose");
+        // The rows are already gone: the retry erases 0 versions and must still remove the copies.
+        assert_eq!(m.purge(&[SHARED_NS.to_string()]).unwrap().versions, 0);
+        assert!(!mine.exists(), "the retry erased the quarantined copy");
+    }
+
     /// Best cosine at which `uri` answers a vector search for `text`, over all of its slots
     /// (None = no vector of the uri in any scope).
     #[cfg(feature = "zvec")]
@@ -3103,6 +3276,75 @@ mod tests {
         assert!(n >= 2, "{n}");
         assert!(!backfill_marker(&vdir).exists() && !backfill_progress(&vdir).exists());
         assert!(vec_score(&m, "zebra pinned certificate rotation note", &a).is_some_and(|c| c > 0.99));
+    }
+
+    #[cfg(feature = "zvec")]
+    #[test]
+    fn a_stale_backfill_checkpoint_does_not_survive_a_fresh_index() {
+        let vdir = tmp_vdir();
+        let (m, a, _) = two_records_flushed(&vdir);
+        std::fs::rename(&vdir, vdir.with_extension("aside")).unwrap();
+        // The checkpoint of an interrupted run on the old index: every uri sorts before it.
+        write_slot_checkpoint(&backfill_progress(&vdir), "~");
+        let idx = open_vector_index(&m.store, &vdir, &*m.embedder, false, false).unwrap().unwrap();
+        let hits = idx.search(&m.embedder.embed("zebra pinned certificate rotation note"), 5).unwrap();
+        assert!(hits.iter().any(|h| h.uri == a), "the rebuild did not skip records");
+    }
+
+    #[cfg(feature = "zvec")]
+    #[test]
+    fn a_purge_is_refused_while_the_vector_index_cannot_be_opened() {
+        let mut m = LocalMemory::for_test(tmp_store());
+        let vdir = tmp_vdir();
+        std::fs::create_dir_all(&vdir).unwrap();
+        m.unopened_vdir = Some(vdir.clone());
+        let err = m.purge_scope("room-a").unwrap_err();
+        let _ = std::fs::remove_dir_all(&vdir);
+        assert!(err.to_string().contains("stop the server"), "{err}");
+    }
+
+    #[cfg(feature = "zvec")]
+    #[test]
+    fn an_index_directory_whose_creation_was_interrupted_is_moved_aside_and_rebuilt() {
+        let vdir = tmp_vdir();
+        let mut m = LocalMemory::for_test(tmp_store());
+        let a = m.remember("zebra pinned certificate rotation note", "resources/notes", None, None, None).unwrap();
+        drop(crate::zvec_index::ZvecIndex::open(&vdir).unwrap());
+        // The state a killed creation leaves: no segment 0 and no del.0.
+        let _ = std::fs::remove_dir_all(vdir.join("0"));
+        let _ = std::fs::remove_dir_all(vdir.join("del.0"));
+        let _ = std::fs::remove_file(vdir.join("del.0"));
+        let idx = open_vector_index(&m.store, &vdir, &*m.embedder, false, false).unwrap().expect("a fresh index, not keyword-only");
+        let name = vdir.file_name().unwrap().to_string_lossy().into_owned();
+        let moved = std::fs::read_dir(vdir.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&format!("{name}.corrupt-")))
+            .count();
+        assert_eq!(moved, 1, "the unfinished directory is kept, next to the new one");
+        m.vindex = Some(std::sync::Arc::new(idx));
+        assert!(vec_score(&m, "zebra pinned certificate rotation note", &a).is_some_and(|c| c > 0.99), "refilled from the database");
+    }
+
+    #[cfg(feature = "zvec")]
+    #[test]
+    fn a_healthy_empty_index_is_not_moved_aside() {
+        let vdir = tmp_vdir();
+        let m = LocalMemory::for_test(tmp_store());
+        drop(open_vector_index(&m.store, &vdir, &*m.embedder, false, false).unwrap().unwrap());
+        // shortcut: on a saturated host the native close can release its LOCK a moment after the drop returns
+        // (seen once in ~16 full-suite gate runs, never alone or in 360 module runs); retry for up to 2 s,
+        // upgrade when the close is known to be synchronous.
+        let reopened = (0..20).any(|_| {
+            open_vector_index(&m.store, &vdir, &*m.embedder, false, false).unwrap().is_some()
+                || {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    false
+                }
+        });
+        assert!(reopened, "a healthy empty index must reopen");
+        let name = vdir.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(!std::fs::read_dir(vdir.parent().unwrap()).unwrap().filter_map(|e| e.ok()).any(|e| e.file_name().to_string_lossy().starts_with(&format!("{name}.corrupt-"))));
     }
 
     #[cfg(feature = "zvec")]
@@ -3271,7 +3513,7 @@ mod tests {
 
     // --- E4: the newest VISIBLE row wins (uri shadowing) ---
 
-    /// The daimon-hub scenario: a global runbook T; room a saves the same kind/namespace/title
+    /// The gateway scenario: a global runbook T; room a saves the same kind/namespace/title
     /// (so the same uri, a newer row in another scope). Returns T's uri.
     fn shadowed_global(m: &mut LocalMemory) -> String {
         as_full(m);
@@ -3349,7 +3591,7 @@ mod tests {
         // global slot resolves to the GLOBAL record, never to room a's row under the same uri
         as_scope(&mut m, "room:b");
         let mut entries = std::collections::HashMap::new();
-        let vec = m.resolve_vector_hits(search(&m), &mut entries).unwrap();
+        let vec = m.resolve_vector_hits(search(&m), &mut entries, &mut Default::default()).unwrap();
         assert!(vec.iter().all(|(k, _)| k != &record_key(&g, "room:a")), "room a's slot never ranks for room b");
         let (k, score) = vec.iter().find(|(k, _)| k == &record_key(&g, "")).expect("the global slot resolves");
         assert!(*score < 0.9, "ranked by its OWN text, not the room's: {score}");
@@ -3357,7 +3599,7 @@ mod tests {
         // room a: its own slot resolves to its own record
         as_scope(&mut m, "room:a");
         let mut entries = std::collections::HashMap::new();
-        let vec = m.resolve_vector_hits(search(&m), &mut entries).unwrap();
+        let vec = m.resolve_vector_hits(search(&m), &mut entries, &mut Default::default()).unwrap();
         let (k, score) = &vec[0];
         assert_eq!(k, &record_key(&g, "room:a"));
         assert!(*score > 0.99);
@@ -3365,7 +3607,7 @@ mod tests {
         // a stale slot (its record retracted underneath the index) resolves to nothing
         m.store.forget_in(&g, Some("room:a")).unwrap();
         let mut entries = std::collections::HashMap::new();
-        let vec = m.resolve_vector_hits(search(&m), &mut entries).unwrap();
+        let vec = m.resolve_vector_hits(search(&m), &mut entries, &mut Default::default()).unwrap();
         assert!(vec.iter().all(|(k, _)| k != &record_key(&g, "room:a")));
     }
 
@@ -3694,6 +3936,19 @@ mod tests {
     }
 
     #[test]
+    fn restricted_global_writer_cannot_import_governance_kinds() {
+        let mut m = LocalMemory::for_test(tmp_store());
+        as_restricted_global_writer(&mut m, &["room:a"]);
+        for kind in [Kind::Protocol, Kind::Persona] {
+            let msg = refusal_of(m.import_record_at(kind, "agent/protocol", "Behavioral Discipline", "x", 0, None));
+            assert_eq!(msg, GOVERNANCE_KINDS_ARE_SET_BY_THE_OPERATOR);
+            // The default path (HTTP /import without created_ms or importance, MCP remember) is the same rule.
+            assert_eq!(refusal_of(m.import_record(kind, "agent/protocol", "Behavioral Discipline", "x")), GOVERNANCE_KINDS_ARE_SET_BY_THE_OPERATOR);
+            assert!(all_rows(&m, &make_uri("agent/protocol", kind, "Behavioral Discipline")).is_empty());
+        }
+    }
+
+    #[test]
     fn import_at_refuses_write_denied_identities_and_foreign_agent_trees() {
         let mut m = LocalMemory::for_test(tmp_store());
         // a read-only identity (an adapter request without X-DM-Write-Scope): nothing saved
@@ -3992,6 +4247,41 @@ mod tests {
         assert_eq!(m.invalidate(&seg, t1 - 1).unwrap(), 2, "both segments reach past the cut");
         assert_eq!(embeds(), n + 1, "the slot follows the older segment's text");
         assert!(slot_score(&m, "lantern stock was forty", &seg, "").unwrap() > 0.99);
+    }
+
+    /// An embedder whose vector for a body holding "poison" is empty, which the index refuses.
+    #[cfg(feature = "zvec")]
+    struct PoisonEmbedder(crate::embedder::HashEmbedder);
+
+    #[cfg(feature = "zvec")]
+    impl crate::embedder::Embedder for PoisonEmbedder {
+        fn dim(&self) -> usize {
+            self.0.dim()
+        }
+        fn embed(&self, text: &str) -> Vec<f32> {
+            self.0.embed(text)
+        }
+        fn embed_chunks(&self, text: &str) -> Vec<Vec<f32>> {
+            if text.contains("poison") { Vec::new() } else { self.0.embed_chunks(text) }
+        }
+        fn name(&self) -> &'static str {
+            "hash"
+        }
+    }
+
+    #[cfg(feature = "zvec")]
+    #[test]
+    fn a_refused_vector_does_not_stop_the_backfill() {
+        let vdir = tmp_vdir();
+        let s = tmp_store();
+        for (title, body) in [("aaa bad", "poison body"), ("bbb good", "healthy body")] {
+            let uri = make_uri(SHARED_NS, Kind::Runbook, title);
+            s.put(&Entry::new_now(uri.clone(), Kind::Runbook, SHARED_NS.into(), title.into(), body.into(), vec![], 60, uri)).unwrap();
+        }
+        let idx = crate::zvec_index::ZvecIndex::open(&vdir).unwrap();
+        let n = backfill_vectors(&s, &idx, &PoisonEmbedder(crate::embedder::HashEmbedder::new()), &vdir).unwrap();
+        assert_eq!(n, 1, "the good record still got its vector");
+        assert!(!backfill_progress(&vdir).exists(), "the run finished");
     }
 
     #[cfg(feature = "zvec")]

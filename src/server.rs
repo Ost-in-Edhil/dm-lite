@@ -9,6 +9,7 @@
 //! SQLite, whose writes serialize anyway) that is correct and simple. A per-tenant Memory
 //! cache is a deliberate follow-on, not needed for correctness.
 
+use crate::iam::sha256_hex;
 use crate::tools::{EmbedPlan, LocalMemory, Memory};
 use anyhow::Result;
 use axum::{
@@ -25,18 +26,6 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-
-/// Hex SHA-256, used to key the env-token map by digest rather than by the raw secret. Looking a
-/// token up by its (fixed-length, high-entropy) hash avoids leaking secret bytes through the
-/// timing of a raw-string comparison.
-fn sha256_hex(s: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let mut out = String::with_capacity(64);
-    for b in Sha256::digest(s.as_bytes()) {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
-}
 
 type ApiResp = (StatusCode, Json<Value>);
 
@@ -91,6 +80,8 @@ impl BearerAuth {
                     Some((t, a)) => (t, Some(a)),
                     None => (rest, None),
                 };
+                // Trim like parse_bearer does: a Secret file mounted with a trailing newline.
+                let v = v.trim().to_string();
                 if tenant_raw.is_empty() || v.is_empty() {
                     continue;
                 }
@@ -434,6 +425,12 @@ impl AppState {
         if let Some(h) = slot.as_ref() {
             return Ok(h.clone());
         }
+        // A purged tenant is not reopened (that would recreate the files the purge erased).
+        // Creating the tenant again sets it active.
+        let purged = self.iam.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|iam| matches!(iam.tenant_status(tenant), Ok(Some(s)) if s == "purged"));
+        if purged {
+            anyhow::bail!("tenant {tenant} was purged");
+        }
         #[cfg(feature = "zvec")]
         let opened = LocalMemory::open_tenant_with_embedder(tenant, self.embedder.clone());
         #[cfg(not(feature = "zvec"))]
@@ -484,15 +481,20 @@ impl AppState {
     /// The backfill itself, on the calling thread: every record of `tenant` gets its vectors
     /// (one per save permit; it stops at the next record once the server drains), then the
     /// marker goes. The caller has put `tenant` in `BACKFILLS`; this takes it out at the end.
-    /// `start_backfill` runs it on a thread of its own; a heal on the retry thread runs it there.
+    /// `start_backfill` and a heal on the retry thread each run it on a thread of their own.
     #[cfg(feature = "zvec")]
     fn run_backfill(&self, tenant: &str, old: Option<TenantHandle>, index: &crate::zvec_index::ZvecIndex) {
         // `old`: a heal's replaced keyword-only handle, whose in-flight saves are waited for first.
-        self.reembed(tenant, old, index, i64::MIN / 2, "in the database (closed ones have no vector)");
+        let ok = self.reembed(tenant, old, index, i64::MIN / 2, "in the database (closed ones have no vector)", true);
         if !self.draining.load(Ordering::SeqCst) && !self.closing.load(Ordering::SeqCst) {
             let _ = index.flush();
-            LocalMemory::finish_backfill(tenant);
-            eprintln!("dmem serve: tenant '{tenant}': vector backfill complete");
+            // keep the marker when anything failed, so the next start retries
+            if ok {
+                LocalMemory::finish_backfill(tenant);
+                eprintln!("dmem serve: tenant '{tenant}': vector backfill complete");
+            } else {
+                eprintln!("dmem serve: tenant '{tenant}': vector backfill incomplete, will retry at next start");
+            }
         }
         backfills().lock().unwrap_or_else(|p| p.into_inner()).remove(tenant);
     }
@@ -515,20 +517,20 @@ impl AppState {
         if backfills().lock().unwrap_or_else(|p| p.into_inner()).contains(&t) {
             return Ok(PurgeTenant::Busy("its vector backfill is still running"));
         }
-        // Close the tenant: its cached handle goes, unless a request still holds a copy.
-        let slot = self.mem.lock().unwrap_or_else(|p| p.into_inner()).get(&t).cloned();
-        if let Some(slot) = slot {
-            let mut slot = slot.lock().unwrap_or_else(|p| p.into_inner());
-            if slot.as_ref().is_some_and(|h| Arc::strong_count(h) > 1) {
-                return Ok(PurgeTenant::Busy("a request still has it open"));
-            }
-            drop(slot.take());
+        // Close the tenant: its cached handle goes, unless a request still holds a copy. The slot
+        // lock is kept until the files are gone and the tenant is marked purged, so a request
+        // racing the purge waits, then finds `purged` in `memory_for` and does not reopen it.
+        let slot = self.slot_for(&t);
+        let mut slot = slot.lock().unwrap_or_else(|p| p.into_inner());
+        if slot.as_ref().is_some_and(|h| Arc::strong_count(h) > 1) {
+            return Ok(PurgeTenant::Busy("a request still has it open"));
         }
+        drop(slot.take());
+        erase_tenant_files(&t)?;
+        iam.mark_purged(&t)?;
         self.mem.lock().unwrap_or_else(|p| p.into_inner()).remove(&t);
         self.vectors.lock().unwrap_or_else(|p| p.into_inner()).remove(&t);
         self.vector_retry.lock().unwrap_or_else(|p| p.into_inner()).remove(&t);
-        erase_tenant_files(&t)?;
-        iam.mark_purged(&t)?;
         Ok(if already { PurgeTenant::Already } else { PurgeTenant::Purged })
     }
 
@@ -545,11 +547,12 @@ impl AppState {
         if !tenant_db_exists(&t) {
             return Ok(Some(crate::sqlite::Purged::default()));
         }
+        // Open first: opening a tenant can start its backfill, so the check comes after.
+        let handle = self.memory_for(&t)?;
         #[cfg(feature = "zvec")]
         if backfills().lock().unwrap_or_else(|p| p.into_inner()).contains(&t) {
             return Err(ShuttingDown.into());
         }
-        let handle = self.memory_for(&t)?;
         let mem = handle.lock().unwrap_or_else(|p| p.into_inner());
         #[allow(irrefutable_let_patterns)]
         let Memory::Local(local) = &*mem
@@ -600,12 +603,14 @@ impl AppState {
                 Ok(Reopened::Healed { old, index, since_ms }) => {
                     resolved += 1;
                     // A heal that came back with a fresh index (beside records) needs every record
-                    // re-embedded, not only those saved meanwhile: run the full backfill here, on
-                    // this background thread, as the narrower re-embed always ran.
+                    // re-embedded, not only those saved meanwhile. That can take hours, so it gets
+                    // a thread of its own: this one must go on retrying the other tenants. The
+                    // narrower re-embed is bounded and stays inline.
                     if LocalMemory::backfill_pending(&tenant)
                         && backfills().lock().unwrap_or_else(|p| p.into_inner()).insert(tenant.clone())
                     {
-                        self.run_backfill(&tenant, old, &index);
+                        let st = self.clone();
+                        std::thread::spawn(move || st.run_backfill(&tenant, old, &index));
                     } else {
                         self.reembed_since(&tenant, old, &index, since_ms);
                     }
@@ -681,16 +686,16 @@ impl AppState {
     /// requests and other saves go on meanwhile. A save of the same uri racing it can leave that
     /// record's vector one version behind (the record itself is always read from the database).
     /// Records saved keyword-only before this process started are not covered: `dmem
-    /// reindex-embeddings`, with the server stopped, re-embeds everything.
+    /// reindex_embeddings`, with the server stopped, re-embeds everything.
     #[cfg(feature = "zvec")]
     fn reembed_since(&self, tenant: &str, old: Option<TenantHandle>, index: &crate::zvec_index::ZvecIndex, since_ms: i64) {
-        self.reembed(tenant, old, index, since_ms, "written without a vector index")
+        self.reembed(tenant, old, index, since_ms, "written without a vector index", false);
     }
 
     /// `reembed_since`, naming in its log what the uris are (a heal's: "written without a vector
     /// index"; a backfill's: every uri the store holds, closed ones included).
     #[cfg(feature = "zvec")]
-    fn reembed(&self, tenant: &str, old: Option<TenantHandle>, index: &crate::zvec_index::ZvecIndex, since_ms: i64, what: &str) {
+    fn reembed(&self, tenant: &str, old: Option<TenantHandle>, index: &crate::zvec_index::ZvecIndex, since_ms: i64, what: &str, resume: bool) -> bool {
         if let Some(old) = old {
             let end = Instant::now() + HEAL_DRAIN;
             while Arc::strong_count(&old) > 1 && Instant::now() < end && !self.draining.load(Ordering::SeqCst) {
@@ -701,7 +706,7 @@ impl AppState {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("dmem serve: tenant '{tenant}': cannot re-embed the records saved without a vector index ({e:#})");
-                return;
+                return false;
             }
         };
         // a second of slack: `since_ms` and the rows' times come from the same clock, in ms
@@ -709,14 +714,17 @@ impl AppState {
             Ok(u) => u,
             Err(e) => {
                 eprintln!("dmem serve: tenant '{tenant}': cannot list the records saved without a vector index ({e:#})");
-                return;
+                return false;
             }
         };
+        // A backfill resumes after the last uri a previous run finished (the CLI's checkpoint file).
+        let progress = if resume { crate::config::vector_dir(tenant).ok().map(|d| crate::tools::backfill_progress(&d)) } else { None };
+        let done_through = progress.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).filter(|s| !s.is_empty());
         let (mut vectors, mut failed) = (0usize, 0usize);
-        for uri in &uris {
+        for uri in uris.iter().filter(|u| done_through.as_deref().is_none_or(|d| u.as_str() > d)) {
             if self.draining.load(Ordering::SeqCst) || self.closing.load(Ordering::SeqCst) {
                 eprintln!("dmem serve: tenant '{tenant}': stopping; re-embedding after the heal is incomplete");
-                return;
+                return false;
             }
             let (_permit, waited) = self.embed_gate.saves.acquire();
             crate::metrics::embed_permit_wait(crate::metrics::EmbedPool::Save, waited);
@@ -728,6 +736,12 @@ impl AppState {
                     eprintln!("dmem serve: tenant '{tenant}': re-embedding {uri} failed ({e:#})");
                 }
             }
+            // checkpoint only while nothing failed, so a failed uri is retried, not skipped
+            if failed == 0 {
+                if let Some(p) = &progress {
+                    crate::tools::write_slot_checkpoint(p, uri);
+                }
+            }
         }
         if !uris.is_empty() {
             eprintln!(
@@ -736,6 +750,7 @@ impl AppState {
                 if failed > 0 { format!(" ({failed} failed)") } else { String::new() }
             );
         }
+        failed == 0
     }
 
     /// Every tenant a token can reach: the env tokens' tenants and IAM's active tenants.
@@ -1098,6 +1113,11 @@ fn bad_request(e: anyhow::Error) -> ApiResp {
     err(StatusCode::BAD_REQUEST, "invalid request")
 }
 
+/// A disk or database fault is the server's failure, not bad client input: it must answer 5xx.
+fn is_storage_err(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<rusqlite::Error>() || c.is::<std::io::Error>())
+}
+
 /// An engine guard's refusal (`tools::Refusal`): 400 carrying its message, on every route. The
 /// message names the rule that refused and nothing internal, so the caller can act on it; any
 /// other failure keeps the route's generic body.
@@ -1157,15 +1177,35 @@ fn refusal(e: &anyhow::Error) -> Option<ApiResp> {
 fn resolve_identity(st: &AppState, headers: &HeaderMap) -> Option<crate::iam::Identity> {
     let h = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok())?;
     let token = parse_bearer(h)?;
-    {
-        let iam = st.iam.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(iam) = iam.as_ref() {
-            if let Some(id) = iam.resolve(token) {
-                return Some(id);
+    let iam = st.iam.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(iam) = iam.as_ref() {
+        if let Some(id) = iam.resolve(token) {
+            return Some(id);
+        }
+    }
+    let id = st.auth.identity_for(Some(h))?;
+    // An env token must not outlive `/admin/rm`: a tenant IAM marks suspended or purged is shut
+    // out here too (a tenant IAM does not know stays served, as env-only tenants always were).
+    if let (Some(iam), Some(t)) = (iam.as_ref(), id.tenant.as_deref()) {
+        match iam.tenant_status(t) {
+            Ok(Some(s)) if s != "active" => return None,
+            Ok(_) => {}
+            // Deliberate fail-open: env tokens survive an IAM outage. Count it, say so rarely.
+            Err(_) => {
+                static IAM_STATUS_FAILS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = IAM_STATUS_FAILS.fetch_add(1, Ordering::Relaxed) + 1;
+                if iam_fail_should_log(n) {
+                    eprintln!("dmem: IAM status read failed {n} time(s); env tokens are served meanwhile");
+                }
             }
         }
     }
-    st.auth.identity_for(Some(h))
+    Some(id)
+}
+
+/// Log the first IAM status failure and then every 100th (shortcut: by count, not by time; add a clock if logs stay noisy).
+fn iam_fail_should_log(n: u64) -> bool {
+    n == 1 || n % 100 == 0
 }
 
 /// Run `f` only for a valid ADMIN token (403 for a member, 401 for none).
@@ -1512,7 +1552,7 @@ where
         Ok(Err(e)) => {
             if let Some(resp) = refusal(&e) {
                 resp
-            } else if client_err {
+            } else if client_err && !is_storage_err(&e) {
                 bad_request(e)
             } else {
                 internal(e)
@@ -2087,7 +2127,15 @@ async fn admin_policy_h(State(st): State<AppState>, headers: HeaderMap, Json(req
 async fn admin_revoke_h(State(st): State<AppState>, headers: HeaderMap, Json(req): Json<AdminTargetReq>) -> ApiResp {
     with_admin(&st, &headers, || {
         let iam = crate::iam::Iam::open()?;
-        Ok(json!({ "revoked": iam.revoke(&req.target)? }))
+        let n = iam.revoke(&req.target)?;
+        if n == 0 && st.auth.tenants().contains(&crate::config::canonical_tenant(&req.target)) {
+            return Err(crate::tools::Refusal::new(format!(
+                "tenant '{}' is served from DM_TOKEN_* env vars, not IAM: remove those and restart",
+                req.target
+            ))
+            .into());
+        }
+        Ok(json!({ "revoked": n }))
     })
 }
 
@@ -2122,9 +2170,18 @@ async fn purge_h(State(st): State<AppState>, headers: HeaderMap, Json(req): Json
             return err(StatusCode::BAD_REQUEST, &e.to_string());
         }
     }
+    // Open the tenant before the check: opening can start its backfill (a failed open is
+    // reported by `with_tenant` below).
     #[cfg(feature = "zvec")]
     if let Some(t) = id.as_ref().and_then(|i| i.tenant.as_deref()) {
-        if backfills().lock().unwrap_or_else(|p| p.into_inner()).contains(&crate::config::canonical_tenant(t)) {
+        let (st2, t) = (st.clone(), crate::config::canonical_tenant(t));
+        let busy = tokio::task::spawn_blocking(move || {
+            let _ = st2.memory_for(&t);
+            backfills().lock().unwrap_or_else(|p| p.into_inner()).contains(&t)
+        })
+        .await
+        .unwrap_or(false);
+        if busy {
             return err(StatusCode::SERVICE_UNAVAILABLE, "this tenant's vector backfill is still running; try again later");
         }
     }
@@ -2391,27 +2448,41 @@ fn self_signed_sans(addr: &str, extra: &[String]) -> Vec<String> {
     sans
 }
 
-/// Generate a self-signed cert + key (PEM), persisting them under `<data>/tls/` so clients
-/// can pin the cert via `ca_cert`.
+/// A self-signed cert + key (PEM) under `<data>/tls/`, so clients can pin the cert via
+/// `ca_cert`. An earlier pair is reused when its SAN list (`sans.txt`, written last) matches
+/// and both files parse, so a restart does not break pinned clients. Otherwise a new pair is
+/// written (key first) and a failed write is an error.
 fn generate_self_signed(addr: &str, extra_sans: &[String]) -> Result<(String, String)> {
     let sans = self_signed_sans(addr, extra_sans);
+    let tdir = crate::config::data_dir().ok().map(|d| d.join("tls"));
+    if let Some(t) = &tdir {
+        let read = |n: &str| std::fs::read_to_string(t.join(n));
+        if let (Ok(c), Ok(k), Ok(s)) = (read("cert.pem"), read("key.pem"), read("sans.txt")) {
+            if s.trim() == sans.join("\n") && c.contains("BEGIN CERTIFICATE") && rcgen::KeyPair::from_pem(&k).is_ok() {
+                eprintln!("dmem serve: reusing self-signed cert at {} (SANs: {})", t.join("cert.pem").display(), sans.join(", "));
+                return Ok((c, k));
+            }
+        }
+    }
     let ck = rcgen::generate_simple_self_signed(sans.clone()).map_err(|e| anyhow::anyhow!("rcgen: {e}"))?;
     let cert_pem = ck.cert.pem();
     let key_pem = ck.key_pair.serialize_pem();
-    if let Ok(dir) = crate::config::data_dir() {
-        let tdir = dir.join("tls");
-        let _ = std::fs::create_dir_all(&tdir);
+    if let Some(tdir) = tdir {
+        std::fs::create_dir_all(&tdir).map_err(|e| anyhow::anyhow!("create {}: {e}", tdir.display()))?;
         let cpath = tdir.join("cert.pem");
-        let _ = std::fs::write(&cpath, &cert_pem);
+        // the private key is a secret: 0600, unlike the (public) cert beside it; written first
+        crate::config::write_secret(&tdir.join("key.pem"), &key_pem)
+            .map_err(|e| anyhow::anyhow!("write {}: {e}", tdir.join("key.pem").display()))?;
+        std::fs::write(&cpath, &cert_pem).map_err(|e| anyhow::anyhow!("write {}: {e}", cpath.display()))?;
         // The certificate is public (clients copy it to pin it): readable by all, as before the
         // server's 077 umask. The key beside it stays 0600.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&cpath, std::fs::Permissions::from_mode(0o644));
+            std::fs::set_permissions(&cpath, std::fs::Permissions::from_mode(0o644))
+                .map_err(|e| anyhow::anyhow!("chmod {}: {e}", cpath.display()))?;
         }
-        // the private key is a secret: 0600, unlike the (public) cert beside it
-        let _ = crate::config::write_secret(&tdir.join("key.pem"), &key_pem);
+        std::fs::write(tdir.join("sans.txt"), sans.join("\n")).map_err(|e| anyhow::anyhow!("write sans.txt: {e}"))?;
         eprintln!("dmem serve: generated self-signed cert at {} (SANs: {})", cpath.display(), sans.join(", "));
         eprintln!("           clients: copy that file and run `dmem login <url> --ca-cert <file>`;");
         eprintln!("           if the name clients use is missing from the SANs, restart with --tls-san <name>.");
@@ -2548,22 +2619,7 @@ async fn tls_config(addr: &str, tls: &TlsOpts) -> Result<Option<axum_server::tls
     })
 }
 
-/// As `serve_plain`, over TLS.
-async fn serve_tls<S>(
-    sock: std::net::SocketAddr,
-    cfg: axum_server::tls_rustls::RustlsConfig,
-    app: Router,
-    stop: S,
-    grace: Duration,
-) -> Result<()>
-where
-    S: std::future::Future<Output = ()>,
-{
-    let listener = std::net::TcpListener::bind(sock).map_err(|e| anyhow::anyhow!("serve (tls): bind {sock}: {e}"))?;
-    serve_tls_on(listener, cfg, app, stop, grace).await
-}
-
-/// `serve_tls` on a listener the caller already holds. A test that wants a free port binds port
+/// As `serve_plain`, over TLS, on a listener the caller already holds. A test that wants a free port binds port
 /// 0 and passes the listener in, so the port is never released and re-bound between choosing it
 /// and serving on it (another process could take it in that gap).
 async fn serve_tls_on<S>(
@@ -2648,6 +2704,8 @@ pub fn run_blocking(addr: &str, tls: TlsOpts, hardening: HardeningOpts) -> Resul
     // admin token, and print it once if newly generated. If IAM cannot be opened, run env-only and
     // say so loudly: token revocation is then not enforced until IAM recovers (no silent per-request
     // open swallowing the failure as before).
+    // A weak DM_ADMIN_TOKEN stops the start: ignoring it would leave the previous admin token live.
+    crate::iam::check_admin_env_token(std::env::var_os("DM_ADMIN_TOKEN").as_deref())?;
     let iam = match crate::iam::Iam::open() {
         Ok(iam) => {
             match iam.ensure_admin() {
@@ -2702,8 +2760,6 @@ pub fn run_blocking(addr: &str, tls: TlsOpts, hardening: HardeningOpts) -> Resul
         );
         // Not ready until the start-up pass has judged every known tenant.
         state.started.store(false, Ordering::SeqCst);
-        let st = state.clone();
-        std::thread::spawn(move || background(&st));
     }
     let grace = shutdown_grace();
     let rt = tokio::runtime::Runtime::new()?;
@@ -2721,21 +2777,25 @@ pub fn run_blocking(addr: &str, tls: TlsOpts, hardening: HardeningOpts) -> Resul
                 grace.as_secs()
             );
         };
-        let sock: std::net::SocketAddr = addr
-            .parse()
-            .map_err(|e| anyhow::anyhow!("bad addr {addr}: {e}"))?;
-
-        match tls_config(addr, &tls).await? {
+        // Bind first (a name like `localhost:PORT` resolves here), so a taken port fails before
+        // a certificate is written or any start-up work runs.
+        let listener = std::net::TcpListener::bind(addr).map_err(|e| anyhow::anyhow!("bind {addr}: {e}"))?;
+        let cfg = tls_config(addr, &tls).await?;
+        #[cfg(feature = "zvec")]
+        {
+            let st = state.clone();
+            std::thread::spawn(move || background(&st));
+        }
+        match cfg {
             Some(cfg) => {
                 eprintln!("dmem serve: listening on https://{addr}");
-                serve_tls(sock, cfg, app, stop, grace).await?;
+                serve_tls_on(listener, cfg, app, stop, grace).await?;
             }
             None => {
                 eprintln!("dmem serve: WARNING serving plain HTTP on http://{addr} (no TLS).");
                 eprintln!("           use --tls-cert/--tls-key or --tls-generate for HTTPS.");
-                let listener = tokio::net::TcpListener::bind(addr)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("bind {addr}: {e}"))?;
+                listener.set_nonblocking(true).map_err(|e| anyhow::anyhow!("bind {addr}: {e}"))?;
+                let listener = tokio::net::TcpListener::from_std(listener).map_err(|e| anyhow::anyhow!("bind {addr}: {e}"))?;
                 serve_plain(listener, app, stop, grace).await?;
             }
         }
@@ -2769,6 +2829,21 @@ pub fn run_blocking(addr: &str, tls: TlsOpts, hardening: HardeningOpts) -> Resul
 #[cfg(test)]
 mod tests {
     #[test]
+    fn storage_faults_are_not_client_errors() {
+        use super::is_storage_err;
+        let io = anyhow::Error::new(std::io::Error::other("disk full")).context("put");
+        assert!(is_storage_err(&io));
+        assert!(is_storage_err(&anyhow::Error::new(rusqlite::Error::QueryReturnedNoRows)));
+        assert!(!is_storage_err(&anyhow::anyhow!("title too long")));
+    }
+
+    #[test]
+    fn iam_fail_log_is_first_then_every_hundredth() {
+        use super::iam_fail_should_log as f;
+        assert!(f(1) && !f(2) && !f(99) && f(100) && !f(101) && f(200));
+    }
+
+    #[test]
     fn self_signed_sans_cover_bind_host_and_operator_names() {
         use super::self_signed_sans;
         // wildcard bind names nothing: only localhost + the operator's public name
@@ -2776,6 +2851,19 @@ mod tests {
         // explicit bind host is included; duplicates from --tls-san are dropped
         assert_eq!(self_signed_sans("192.0.2.5:8077", &["192.0.2.5".into(), " ".into()]), vec!["localhost", "192.0.2.5"]);
         assert_eq!(self_signed_sans("localhost:1", &[]), vec!["localhost"]);
+    }
+
+    #[test]
+    fn generated_cert_is_reused_across_restarts_until_the_sans_change() {
+        let _g = env_lock();
+        let dir = std::env::temp_dir().join(format!("dmtls-{}-{}", std::process::id(), crate::entry::now_ms()));
+        std::env::set_var("DM_DATA_DIR", &dir);
+        let first = generate_self_signed("127.0.0.1:8077", &[]).unwrap();
+        let again = generate_self_signed("127.0.0.1:8077", &[]).unwrap();
+        assert_eq!(first, again, "a restart keeps the pinned certificate");
+        let wider = generate_self_signed("127.0.0.1:8077", &["dmem.example.net".into()]).unwrap();
+        assert_ne!(first.0, wider.0, "a new SAN needs a new certificate");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2850,7 +2938,7 @@ mod tests {
         st.query_map([uri], |r| r.get::<_, String>(0)).unwrap().map(|r| r.unwrap()).collect()
     }
 
-    // E4 over the wire, on the release embedder when built with it: the daimon-hub integration
+    // E4 over the wire, on the release embedder when built with it: the gateway integration
     // case `test_room_save_does_not_hide_a_global_record_elsewhere`. A room re-saving a global
     // runbook's kind/namespace/title (same uri, newer row) must not hide the global record from
     // another room - neither in get()-based hydration nor by overwriting its vector. The global
@@ -5113,6 +5201,46 @@ mod tests {
         std::env::remove_var("DM_DATA_DIR");
     }
 
+    // Every /admin route: a member token (full or scoped) is 403, no token is 401, and an admin
+    // revoke kills a live member token on the running server.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn admin_routes_refuse_members_and_anonymous() {
+        let _g = env_lock();
+        let (_dir, iam, full, _adapter) = scope_fixture("admgate");
+        let scoped = iam.mint_scoped_token("admgate", "ro", None, &["room:x".to_string()], None, false).unwrap();
+        let admin = iam.ensure_admin_from(None).unwrap().expect("bootstrap admin");
+        let app = router(Arc::new(BearerAuth::from_env().unwrap()), Some(iam));
+        let body = json!({"tenant": "other", "label": "x", "target": "nobody"});
+        for route in ["/admin/tenant", "/admin/revoke", "/admin/rm", "/admin/tenants"] {
+            for (tok, want) in [(Some(&full), StatusCode::FORBIDDEN), (Some(&scoped), StatusCode::FORBIDDEN), (None, StatusCode::UNAUTHORIZED)] {
+                let method = if route == "/admin/tenants" { "GET" } else { "POST" };
+                let mut b = Request::builder().method(method).uri(route).header("content-type", "application/json");
+                if let Some(t) = tok {
+                    b = b.header("authorization", format!("Bearer {t}"));
+                }
+                let resp = app.clone().oneshot(b.body(Body::from(body.to_string())).unwrap()).await.unwrap();
+                assert_eq!(resp.status(), want, "{method} {route}");
+            }
+        }
+        let q = json!({"query": "zq", "limit": 1});
+        let (st, _) = post_as(&app, "/recall", &full, q.clone(), &[]).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, v) = post_as(&app, "/admin/revoke", &admin, json!({"target": full}), &[]).await;
+        assert_eq!((st, v["revoked"].as_u64()), (StatusCode::OK, Some(1)), "{v}");
+        let (st, _) = post_as(&app, "/recall", &full, q, &[]).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "a revoked token stops working");
+        std::env::remove_var("DM_DATA_DIR");
+    }
+
+    #[test]
+    fn a_short_env_tenant_token_is_refused() {
+        let _g = env_lock();
+        std::env::set_var("DM_TOKEN_SHORTT", "short");
+        assert!(BearerAuth::from_env().is_err());
+        std::env::remove_var("DM_TOKEN_SHORTT");
+    }
+
     #[test]
     fn a_short_metrics_token_is_refused() {
         let _g = env_lock();
@@ -5175,6 +5303,13 @@ mod tests {
         assert_eq!(tokio::task::spawn_blocking({ let st = st.clone(); move || st.retry_vector_indexes() }).await.unwrap(), 1);
         let (code, failing, v) = readyz(&app).await;
         assert_eq!((code, failing.len()), (StatusCode::OK, 0), "{v}");
+        // a full backfill (fresh index beside records) runs on its own thread: wait for it
+        for _ in 0..200 {
+            if backfills().lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         assert!(st.vector_retry.lock().unwrap().is_empty());
         let handle = st.memory_for("healx").unwrap();
         let index = local_ref(&handle.lock().unwrap()).vector_index().expect("the cache holds the new handle");
@@ -5526,6 +5661,40 @@ mod tests {
         assert_eq!(toks, 0, "the tenant's tokens are deleted, not just revoked");
         let (st, _) = post_as(&app, "/recall", &full, json!({"query": "zq10", "limit": 5}), &[]).await;
         assert_eq!(st, StatusCode::UNAUTHORIZED, "its old token is gone");
+        std::env::remove_var("DM_DATA_DIR");
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn env_token_of_a_suspended_tenant_is_refused() {
+        let _g = env_lock();
+        let (dir, iam, _full, _adapter) = scope_fixture("esus");
+        let admin = iam.ensure_admin_from(None).unwrap().expect("bootstrap admin");
+        std::env::set_var("DM_TOKEN_ESUS", "envtok-0123456789abcd");
+        let env_tok = "envtok-0123456789abcd".to_string();
+        let app = router(Arc::new(BearerAuth::from_env().unwrap()), Some(iam));
+        let (st, v) = post_as(&app, "/recall", &env_tok, json!({"query": "zq", "limit": 1}), &[]).await;
+        assert_eq!(st, StatusCode::OK, "the env token serves an active tenant: {v}");
+        let (st, _) = post_as(&app, "/admin/rm", &admin, json!({"target": "esus"}), &[]).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = post_as(&app, "/recall", &env_tok, json!({"query": "zq", "limit": 1}), &[]).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "suspended: the env token no longer serves");
+        std::env::remove_var("DM_TOKEN_ESUS");
+        std::env::remove_var("DM_DATA_DIR");
+    }
+
+    #[cfg(feature = "zvec")]
+    #[test]
+    fn a_purged_tenant_is_not_reopened() {
+        let _g = env_lock();
+        let (dir, iam, _full, _adapter) = scope_fixture("pgate");
+        let st = ready_state(iam);
+        drop(st.memory_for("pgate").unwrap());
+        crate::iam::Iam::open_at(&dir.join("iam.db")).unwrap().remove_tenant("pgate").unwrap();
+        assert!(matches!(st.purge_tenant("pgate").unwrap(), PurgeTenant::Purged));
+        let e = st.memory_for("pgate").err().expect("a purged tenant does not reopen");
+        assert!(e.to_string().contains("purged"), "{e:#}");
+        assert!(!tenant_db_exists("pgate"), "no database was recreated");
         std::env::remove_var("DM_DATA_DIR");
     }
 

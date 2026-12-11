@@ -247,7 +247,7 @@ def sums_text(rows):
 def main():
     ap = argparse.ArgumentParser(description="Sign a dm-lite GitHub release (human step).")
     ap.add_argument("tag")
-    ap.add_argument("--repo", default="wakbijok/dm-lite")
+    ap.add_argument("--repo", default="Ost-in-Edhil/dm-lite")
     ap.add_argument("--remote", default="github", help="git remote for the GitHub repo")
     ap.add_argument("--key", default=os.path.join(KEY_DIR, "dm-lite-release-2.key"))
     ap.add_argument("--pub", default=os.path.join(KEY_DIR, "dm-lite-release-2.pub"))

@@ -20,16 +20,6 @@ fn dmem_bin() -> Result<String> {
     Ok(std::env::current_exe()?.to_string_lossy().into_owned())
 }
 
-fn gen_token() -> String {
-    let mut b = [0u8; 20];
-    let _ = getrandom::getrandom(&mut b);
-    let mut s = String::from("dmem_");
-    for x in b {
-        s.push_str(&format!("{x:02x}"));
-    }
-    s
-}
-
 fn run_ok(cmd: &str, args: &[&str]) -> Result<()> {
     let st = Command::new(cmd).args(args).status().map_err(|e| anyhow!("run {cmd}: {e}"))?;
     if !st.success() {
@@ -42,11 +32,18 @@ fn run_ok(cmd: &str, args: &[&str]) -> Result<()> {
 /// already in config.toml [server] (so existing clients keep working), else mints a fresh one.
 pub fn install(addr: &str) -> Result<()> {
     let tenant = config::canonical_tenant(&config::tenant());
-    let token = config::server_link().map(|s| s.token.clone()).unwrap_or_else(gen_token);
+    // Reuse the token only when config.toml already points at THIS local daemon. A remote link's
+    // bearer token must never become the local daemon's secret.
+    let local_url = format!("http://{addr}");
+    let token = match config::server_link() {
+        Some(s) if s.url == local_url => s.token.clone(),
+        _ => crate::iam::gen_token()?,
+    };
     // The token is interpolated into a launchd plist / systemd unit (not just TOML), so reject
     // anything outside the opaque-token charset before it can break or inject into those files.
-    if !config::is_safe_token(&token) {
-        bail!("refusing to install: the configured server token has characters unsafe for unit files; re-issue it with `dmem admin add` / `dmem login`");
+    // `dmem serve` refuses tokens under 16 chars, so fail here rather than crash-loop the service.
+    if token.len() < 16 || !config::is_safe_token(&token) {
+        bail!("refusing to install: the configured server token is shorter than 16 characters or has characters unsafe for unit files; re-issue it with `dmem admin add` / `dmem login`");
     }
     // `addr` is interpolated into the unit's ExecStart; parse it as a socket address up front so a
     // newline/space cannot inject a directive or split args (it is only parsed at `serve` otherwise).
@@ -96,13 +93,35 @@ pub fn status() -> Result<()> {
 /// the toml serializer so the token/url are escaped, not string-interpolated.
 fn write_server_config(addr: &str, token: &str, tenant: &str) -> Result<()> {
     let path = config::config_path().ok_or_else(|| anyhow!("no config path"))?;
-    let mut doc = toml::Table::new();
+    let existing = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => bail!("read {}: {e}", path.display()),
+    };
+    config::write_secret(&path, &merge_server_config(&existing, addr, token, tenant)?)?;
+    Ok(())
+}
+
+/// Set `tenant` and a fresh `[server]` (url, token) in the existing config text and keep every
+/// other key (data_dir, ...). Refuses text that is not valid TOML instead of replacing it.
+fn merge_server_config(existing: &str, addr: &str, token: &str, tenant: &str) -> Result<String> {
+    let mut doc: toml::Table = toml::from_str(existing).map_err(|e| anyhow!("config.toml is not valid TOML, nothing changed: {e}"))?;
     doc.insert("tenant".into(), toml::Value::String(tenant.to_string()));
+    // Fresh table: the old server's ca_cert, client_* and insecure keys do not apply to the daemon.
     let mut server = toml::Table::new();
     server.insert("url".into(), toml::Value::String(format!("http://{addr}")));
     server.insert("token".into(), toml::Value::String(token.to_string()));
     doc.insert("server".into(), toml::Value::Table(server));
-    config::write_secret(&path, &toml::to_string(&doc)?)?;
+    Ok(toml::to_string(&doc)?)
+}
+
+/// systemd env names allow only [A-Za-z0-9_], and the server splits `DM_TOKEN_<T>__<AGENT>` on the
+/// first `__`. A tenant with `-` or `__` would give an ignored or mis-bound token, so refuse it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn check_unit_tenant(tenant: &str) -> Result<()> {
+    if tenant.contains("__") || !tenant.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
+        bail!("tenant {tenant:?} cannot be used for a systemd unit: use only a-z, 0-9 and single '_' (no '-' or '__')");
+    }
     Ok(())
 }
 
@@ -203,6 +222,7 @@ mod platform {
     }
 
     pub fn install(addr: &str, token: &str, tenant: &str, data_dir: &str) -> Result<()> {
+        check_unit_tenant(tenant)?;
         let bin = dmem_bin()?;
         let u = unit()?;
         if let Some(parent) = u.parent() {
@@ -230,7 +250,9 @@ mod platform {
         // the unit embeds the tenant bearer token - 0600, never the default umask
         crate::config::write_secret(&u, &content)?;
         run_ok("systemctl", &["--user", "daemon-reload"])?;
-        run_ok("systemctl", &["--user", "enable", "--now", NAME])
+        run_ok("systemctl", &["--user", "enable", NAME])?;
+        // restart (starts a stopped unit too): `enable --now` leaves a running old process on the old addr/token
+        run_ok("systemctl", &["--user", "restart", NAME])
     }
 
     pub fn uninstall() -> Result<()> {
@@ -273,4 +295,29 @@ mod platform {
     pub fn stop() -> Result<()> { unsupported() }
     pub fn restart() -> Result<()> { unsupported() }
     pub fn status() -> Result<()> { unsupported() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_config_merge_keeps_other_keys() {
+        let old = "tenant = \"a\"\ndata_dir = \"/srv/dm\"\n[server]\nurl = \"https://remote\"\ntoken = \"old\"\nca_cert = \"/c.pem\"\n";
+        let out = merge_server_config(old, "127.0.0.1:1", "tok", "b").unwrap();
+        let t: toml::Table = toml::from_str(&out).unwrap();
+        assert_eq!(t["data_dir"].as_str(), Some("/srv/dm"));
+        assert_eq!(t["tenant"].as_str(), Some("b"));
+        assert_eq!(t["server"]["url"].as_str(), Some("http://127.0.0.1:1"));
+        assert_eq!(t["server"]["token"].as_str(), Some("tok"));
+        assert!(t["server"].get("ca_cert").is_none(), "old server's cert does not stay");
+        assert!(merge_server_config("not = = toml", "127.0.0.1:1", "tok", "b").is_err());
+    }
+
+    #[test]
+    fn unit_tenant_rejects_hyphen_and_double_underscore() {
+        assert!(check_unit_tenant("my_team1").is_ok());
+        assert!(check_unit_tenant("my-team").is_err());
+        assert!(check_unit_tenant("a__b").is_err());
+    }
 }

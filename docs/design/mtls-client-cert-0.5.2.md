@@ -4,19 +4,19 @@ Status: built on branch `feat/mtls-client-cert` (from main `22f6ba5`, 0.5.3); wa
 
 ## Problem
 
-The remote client proves who it is only with the bearer token. The public endpoint (`https://memory.example.org`) is reachable from outside the LAN, so a leaked token alone is enough to use the memory. A client certificate adds a second factor that lives in a file the token never travels with. The client today cannot present one: `RemoteClient::new` (`src/client.rs`) adds only `ca_cert` to the reqwest builder.
+The remote client proves who it is only with the bearer token. The public endpoint (`https://dmem.example.com`) is reachable from outside the LAN, so a leaked token alone is enough to use the memory. A client certificate adds a second factor that lives in a file the token never travels with. The client today cannot present one: `RemoteClient::new` (`src/client.rs`) adds only `ca_cert` to the reqwest builder.
 
 ## Scope
 
 In 0.5.2: the client presents a certificate and key on every remote call, `dmem doctor` reports on it, and the files are checked before use.
 
-Not in 0.5.2: enforcement in `dmem serve`, which keeps `with_no_client_auth()`. Caddy enforces on the public endpoint `memory.example.org` (decision D1). `dmem serve --tls-client-ca` is parked as a separate idea.
+Not in 0.5.2: enforcement in `dmem serve`, which keeps `with_no_client_auth()`. Caddy enforces on the public endpoint `dmem.example.com` (decision D1). `dmem serve --tls-client-ca` is parked as a separate idea.
 
 ## Configuration
 
 ```toml
 [server]
-url = "https://memory.example.org"
+url = "https://dmem.example.com"
 token = "..."
 client_cert = "/path/to/client.pem"   # certificate, PEM; may include the issuing chain
 client_key  = "/path/to/client.key"   # private key, PEM: PKCS#8, SEC1 (EC) or PKCS#1 (RSA)
@@ -78,20 +78,20 @@ When the server or Caddy rejects the handshake for a missing or unknown certific
 
 ## Rollout
 
-1. Build on this branch. Run the gate in a build slot. Security Review.
-2. Soak on a test host against the memory server, token plus cert, with enforcement off. This checks that sending a cert changes nothing where it is not asked for.
-3. the client owner turns on `client_auth` in Caddy on `memory.example.org` once every client has its cert. `dmem serve` listens only on the WireGuard address <wireguard-address>:8077, so that path stays token-only. Final version and timing are Arif's.
+1. Build on this branch. Run the gate in a slot on the shared build host. Security Review.
+2. Soak on the build host against the VPS, token plus cert, with enforcement off. This checks that sending a cert changes nothing where it is not asked for.
+3. the client owner turns on `client_auth` in Caddy on `dmem.example.com` once every client has its cert. `dmem serve` listens only on the WireGuard address 10.0.0.1:8077, so that path stays token-only. Final version and timing are Arif's.
 
 ## Decisions (the client owner, 11-11-2026, within what Arif approved)
 
-- D1. Enforcement is at Caddy on `memory.example.org` only. `dmem serve` listens only on the WireGuard address <wireguard-address>:8077, and each WireGuard peer already has its own key, so that path stays token-only. There is no `--tls-client-ca` in 0.5.2.
+- D1. Enforcement is at Caddy on `dmem.example.com` only. `dmem serve` listens only on the WireGuard address 10.0.0.1:8077, and each WireGuard peer already has its own key, so that path stays token-only. There is no `--tls-client-ca` in 0.5.2.
 - D2. Certs come from a small private client CA on laptop. Its key is in a 0700 directory, never on the VPS or in a repo. The CA is valid 5 years.
   - Each device leaf is valid 1 year, has EKU clientAuth only, and has CN = the machine name.
   - Caddy trusts the CA and also pins each leaf (`trusted_leaf_certs`), so revoking one is a one-line removal.
   - Keys are generated on the device where possible; only the CSR goes to the CA.
   - With 1-year leaves, the 30-day doctor warning stands.
 - D3. Two PEM files only: no PKCS#12 and no Keychain. The hooks must be non-interactive.
-- D4. One cert per machine (laptop, workstation, build host, bastion, and any new device), so each can be revoked alone.
+- D4. One cert per machine (laptop, laptop-b, build-host, bastion, and any new device), so each can be revoked alone.
 
 Build note from D2: doctor checks that the certificate's EKU includes clientAuth, and says so when it does not. Caddy would refuse such a cert at the handshake with a less clear message.
 

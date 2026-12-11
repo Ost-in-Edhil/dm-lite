@@ -1,6 +1,6 @@
 //! dm-lite as a library: the typed memory store, hybrid recall, MCP surface and
 //! server, for the `dmem` binary and for sibling products that embed the same core
-//! (daimon-rag builds its knowledge engine on it). Public module tree, no behaviour
+//! (a knowledge engine can build on it). Public module tree, no behaviour
 //! of its own; `main.rs` is the CLI over these modules.
 
 pub mod bootstrap;

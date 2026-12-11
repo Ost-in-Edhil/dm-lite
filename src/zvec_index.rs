@@ -4,7 +4,7 @@
 //! the nearest slots. Behind the `zvec` feature; SQLite stays the canonical record + keyword
 //! store, this is the dense-vector half fused via RRF in recall.
 
-use crate::embedder::DIM;
+use crate::embedder::{DIM, MAX_CHUNKS};
 use anyhow::{anyhow, Result};
 use std::path::Path;
 use std::sync::Once;
@@ -69,7 +69,6 @@ pub fn slot_of(uri: &str, scope: &str) -> String {
 /// back to one record. Chunk 0's PK IS the slot id (for a global record, `pk_for(uri)`: the
 /// historical single-vector key), so a single-chunk record is byte-identical to the pre-chunking
 /// scheme; chunks 1.. append a 2-hex suffix (PK stays well under zvec's 64-byte cap).
-const MAX_CHUNKS: usize = 64;
 fn chunk_pk(uri: &str, scope: &str, i: usize) -> String {
     let slot = slot_of(uri, scope);
     if i == 0 {
@@ -136,7 +135,7 @@ pub const PROBE_SUBCOMMAND: &str = "__probe_vector_index";
 
 /// Open the index under `dir` in a child process (`dmem __probe_vector_index <dir>`), so a
 /// native crash in zvec's open (a torn manifest that is not empty, or any other damage) kills
-/// the child instead of this process. Bounded: `DM_VECTOR_PROBE_TIMEOUT_SECS` (default 60), and
+/// the child instead of this process. Bounded: `DM_VECTOR_PROBE_TIMEOUT_SECS` (default 20), and
 /// a child still running then is killed and counted as a failure. The program is this process's
 /// own binary when it is `dmem` (an embedding product's binary does not have the subcommand),
 /// or `DM_VECTOR_PROBE_EXE`; `DM_VECTOR_PROBE=0` turns probing off. A verdict `probe_many`
@@ -181,7 +180,7 @@ fn take_verdict(dir: &Path) -> Option<Probe> {
 /// time, and keep each verdict for that index's open. `dmem serve` runs it before opening its
 /// tenants: after a power-off every index is dirty, and probing them one after another (each
 /// bounded by `DM_VECTOR_PROBE_TIMEOUT_SECS`) could hold readiness for minutes. Bounded: about
-/// ceil(dirty / concurrency) x timeout in the worst case. A clean start probes nothing.
+/// ceil(dirty / concurrency) x 4 x timeout in the worst case (a timed-out probe is retried at 3x). A clean start probes nothing.
 /// Returns how many indexes were probed.
 pub fn probe_many(dirs: &[std::path::PathBuf]) -> usize {
     let dirty: Vec<&std::path::PathBuf> = dirs.iter().filter(|d| d.exists() && dirty_marker(d).exists()).collect();
@@ -203,8 +202,20 @@ pub fn probe_many(dirs: &[std::path::PathBuf]) -> usize {
     dirty.len()
 }
 
-/// `probe` with the program and the timeout given (the env lookups done by the caller).
+/// `probe` with the program and the timeout given (the env lookups done by the caller). A
+/// timeout, or a kill by a signal that is no crash (the OOM killer), says nothing about the
+/// index, so it is tried once more with three times the time before it counts as a failure.
 pub fn probe_with(dir: &Path, exe: &Path, timeout: std::time::Duration) -> Probe {
+    let mut retry = false;
+    let v = probe_once(dir, exe, timeout, &mut retry);
+    if retry {
+        return probe_once(dir, exe, timeout * 3, &mut retry);
+    }
+    v
+}
+
+/// One probe run. Sets `retry` when a failure is no sign of damage.
+fn probe_once(dir: &Path, exe: &Path, timeout: std::time::Duration, retry: &mut bool) -> Probe {
     let mut cmd = std::process::Command::new(exe);
     cmd.arg(PROBE_SUBCOMMAND)
         .arg(dir)
@@ -252,6 +263,8 @@ pub fn probe_with(dir: &Path, exe: &Path, timeout: std::time::Duration) -> Probe
                 {
                     use std::os::unix::process::ExitStatusExt;
                     if let Some(sig) = status.signal() {
+                        // SIGILL, SIGABRT, SIGBUS, SIGFPE, SIGSEGV: a crash in zvec's open.
+                        *retry = !matches!(sig, 4 | 6 | 7 | 8 | 11);
                         return Probe::Failed(format!("opening it killed the probe with signal {sig}"));
                     }
                 }
@@ -260,6 +273,7 @@ pub fn probe_with(dir: &Path, exe: &Path, timeout: std::time::Duration) -> Probe
             Ok(None) if std::time::Instant::now() >= end => {
                 let _ = child.kill();
                 let _ = child.wait();
+                *retry = true;
                 return Probe::Failed(format!("opening it did not finish within {} s", timeout.as_secs()));
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
@@ -287,7 +301,7 @@ pub fn probe_child(dir: &Path) -> Result<()> {
 }
 
 /// zvec's refusal to open a collection another process has locked.
-fn is_lock_error(e: &anyhow::Error) -> bool {
+pub fn is_lock_error(e: &anyhow::Error) -> bool {
     format!("{e:#}").contains("Can't lock")
 }
 
@@ -297,12 +311,36 @@ fn rebuild_paths(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
     (dir.with_file_name(format!("{name}.rebuild")), dir.with_file_name(format!("{name}.purged")))
 }
 
-/// Finish a rebuild a stop interrupted, before the index is opened. The old files
+/// Try to take the exclusive lock a rebuild of `dir` holds for its whole run
+/// (`<name>.rebuild.lock`, an flock: the OS drops it when the process dies). `Ok(None)` means a
+/// live rebuild holds it. Windows has no flock here, so the lock is not taken there.
+fn try_rebuild_lock(dir: &Path) -> std::io::Result<Option<std::fs::File>> {
+    let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let f = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(dir.with_file_name(format!("{name}.rebuild.lock")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: flock on a descriptor this function owns.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let e = std::io::Error::last_os_error();
+            return if e.kind() == std::io::ErrorKind::WouldBlock { Ok(None) } else { Err(e) };
+        }
+    }
+    Ok(Some(f))
+}
+
+/// Finish a rebuild a stop interrupted, before the index is opened. Does nothing while another
+/// process is rebuilding this index (its lock is held), so it never removes a live rebuild's
+/// files. The old files
 /// (`<name>.purged`) hold what a purge erased, so they are deleted whatever the state. A
 /// complete new index (`<name>.rebuild`) with no index in place is moved in; with the index
 /// still in place, the partial new one is deleted (the purge's next call rebuilds again).
 pub fn finish_interrupted_rebuild(dir: &Path) -> Result<()> {
     let (new, old) = rebuild_paths(dir);
+    if !old.exists() && !new.exists() {
+        return Ok(());
+    }
+    let Some(_lock) = try_rebuild_lock(dir)? else { return Ok(()) };
     if old.exists() {
         std::fs::remove_dir_all(&old)?;
     }
@@ -330,6 +368,36 @@ pub fn quarantine(dir: &Path) -> Result<std::path::PathBuf> {
     }
     std::fs::rename(dir, &to).map_err(|e| anyhow!("move {} to {}: {e}", dir.display(), to.display()))?;
     Ok(to)
+}
+
+/// Is `e` the refusal `upsert_chunks` makes for an empty, wrong-size or zero vector? Only that error is
+/// skipped by a backfill; an I/O or closed-index error must still fail the run so the heal retries it.
+pub fn is_vector_refusal(e: &anyhow::Error) -> bool {
+    e.to_string().starts_with("zvec: refusing")
+}
+
+/// Delete every `<name>.corrupt-*` directory beside `dir` (what `quarantine` made of this index),
+/// for an erasure: a torn index holds the erased records' vectors too. Only `dir`'s own name
+/// followed by `.corrupt-` matches, so another index whose name merely starts the same is left.
+pub fn remove_quarantined(dir: &Path) -> Result<()> {
+    let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or_else(|| anyhow!("no index directory name"))?;
+    let prefix = format!("{name}.corrupt-");
+    let parent = dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let rd = match std::fs::read_dir(parent) {
+        Ok(rd) => rd,
+        // No parent directory (the first open failed before creating it): nothing was quarantined.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        // Any other error (permission, I/O): the copies may be there, so the purge must not report success.
+        Err(e) => return Err(anyhow!("list {}: {e}", parent.display())),
+    };
+    for ent in rd {
+        let ent = ent?;
+        if ent.file_name().to_string_lossy().starts_with(&prefix) {
+            let path = ent.path();
+            std::fs::remove_dir_all(&path).map_err(|e| anyhow!("remove {}: {e}", path.display()))?;
+        }
+    }
+    Ok(())
 }
 
 /// `YYYYMMDD-HHMMSSZ` in UTC, for file names (civil date from days, H. Hinnant).
@@ -394,9 +462,19 @@ fn sync_tree(dir: &Path) -> std::io::Result<()> {
             sync_tree(&path)?;
         } else if path.file_name().is_some_and(|n| n == "LOCK") {
             continue;
-        } else if let Ok(f) = std::fs::File::open(&path) {
+        // Windows needs write access to flush a file's buffers.
+        } else if let Ok(f) = std::fs::OpenOptions::new().read(true).write(cfg!(windows)).open(&path) {
             f.sync_all()?;
         }
+    }
+    sync_dir(dir)
+}
+
+/// fsync a directory so new names in it are durable. Windows cannot open a directory this way
+/// and has no such call, so it does nothing there.
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    if cfg!(windows) {
+        return Ok(());
     }
     std::fs::File::open(dir)?.sync_all()
 }
@@ -456,6 +534,16 @@ impl ZvecIndex {
     /// version), so re-saving is exact; other scopes' slots of the same uri are untouched. A
     /// single global vector reduces to the historical one-vector-per-uri behavior.
     pub fn upsert_chunks(&self, uri: &str, scope: &str, vectors: &[Vec<f32>]) -> Result<()> {
+        // Refuse before the delete: the embedders return a zero vector when they fail, and a bad
+        // vector must not replace the good old one. shortcut: the zero check is neural-only, the
+        // hash embedder legitimately gives zero for a body with no ascii words; upgrade if it must cover hash.
+        if vectors.is_empty() || vectors.iter().any(|v| v.len() != DIM) {
+            return Err(anyhow!("zvec: refusing an empty or wrong-size vector"));
+        }
+        #[cfg(any(feature = "fastembed", feature = "candle"))]
+        if vectors.iter().any(|v| v.iter().all(|x| *x == 0.0)) {
+            return Err(anyhow!("zvec: refusing a zero vector"));
+        }
         // Best-effort clear the full chunk range so a shrink leaves no orphans.
         let stale: Vec<String> = (0..MAX_CHUNKS).map(|i| chunk_pk(uri, scope, i)).collect();
         let _ = self.with_col(|c| c.delete(&stale.iter().map(|s| s.as_str()).collect::<Vec<_>>()))?;
@@ -512,7 +600,12 @@ impl ZvecIndex {
     pub fn rebuild_keeping(&self, keep: &[(String, String)]) -> Result<()> {
         let dir = self.dir.clone().ok_or_else(|| anyhow!("this vector index has no directory to rebuild in"))?;
         let (new, old) = rebuild_paths(&dir);
+        let _lock = try_rebuild_lock(&dir)?.ok_or_else(|| anyhow!("another process is rebuilding this vector index"))?;
         let mut guard = self.collection.write().unwrap_or_else(|p| p.into_inner());
+        if guard.is_none() {
+            // A rebuild that could not reopen the index left it closed: try again.
+            *guard = Some(Collection::open(&dir.to_string_lossy(), None).map_err(ze)?);
+        }
         let current = guard.as_ref().ok_or_else(|| anyhow!("vector index closed: its rebuild could not reopen it"))?;
         if new.exists() {
             std::fs::remove_dir_all(&new)?;
@@ -547,12 +640,26 @@ impl ZvecIndex {
         // second open of a path this process still has locked, even once it is renamed.
         current.flush().map_err(ze)?;
         drop(guard.take());
-        std::fs::rename(&dir, &old)?;
-        std::fs::rename(&new, &dir)?;
-        *guard = Some(Collection::open(&dir.to_string_lossy(), None).map_err(ze)?);
+        let mut swapped = std::fs::rename(&dir, &old);
+        if swapped.is_ok() {
+            swapped = std::fs::rename(&new, &dir);
+            if swapped.is_err() {
+                let _ = std::fs::rename(&old, &dir); // put the old index back
+            }
+        }
+        // Reopen whatever is at `dir` (the new index, or the old one after a failed swap), so a
+        // failed swap does not leave this handle closed.
+        match Collection::open(&dir.to_string_lossy(), None).map_err(ze) {
+            Ok(c) => *guard = Some(c),
+            Err(e) => {
+                swapped?;
+                return Err(e);
+            }
+        }
+        swapped?;
         std::fs::remove_dir_all(&old)?;
         if let Some(parent) = dir.parent() {
-            std::fs::File::open(parent)?.sync_all()?;
+            sync_dir(parent)?;
         }
         Ok(())
     }
@@ -632,6 +739,47 @@ mod tests {
     }
 
     #[test]
+    fn only_the_vector_refusal_is_skipped_by_a_backfill() {
+        assert!(is_vector_refusal(&anyhow!("zvec: refusing a zero vector")));
+        assert!(is_vector_refusal(&anyhow!("zvec: refusing an empty or wrong-size vector")));
+        assert!(!is_vector_refusal(&anyhow!("vector index closed: its rebuild could not reopen it")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_quarantined_reports_a_parent_it_cannot_list() {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = tmp("rmq-perm").join("vectors");
+        std::fs::create_dir_all(parent.join("tenant-a.corrupt-1")).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let listable = std::fs::read_dir(&parent).is_ok(); // root can list anything
+        let r = remove_quarantined(&parent.join("tenant-a"));
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = std::fs::remove_dir_all(parent.parent().unwrap());
+        assert!(listable || r.is_err(), "an unlistable parent must not look like a finished purge");
+    }
+
+    #[test]
+    fn remove_quarantined_with_no_parent_directory_is_a_no_op() {
+        let missing = tmp("rmq-none").join("never-made").join("tenant-a");
+        assert!(remove_quarantined(&missing).is_ok());
+    }
+
+    #[test]
+    fn remove_quarantined_deletes_only_this_indexs_corrupt_dirs() {
+        let base = tmp("rmq");
+        let idx = base.join("tenant-a");
+        for d in ["tenant-a.corrupt-1", "tenant-ab.corrupt-1", "tenant-a"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+            std::fs::write(base.join(d).join("f"), b"x").unwrap();
+        }
+        remove_quarantined(&idx).unwrap();
+        assert!(!base.join("tenant-a.corrupt-1").exists());
+        assert!(base.join("tenant-ab.corrupt-1").exists() && idx.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn quarantine_moves_the_index_aside_and_never_overwrites() {
         let base = tmp("quar");
         let idx = base.join("tenant-a");
@@ -682,6 +830,18 @@ mod tests {
         assert_eq!(slot_of("daimon://u", "room:a"), "2fa2727abc1c4b14071d892f79584bb0", "sha256(\"s6:room:adaimon://u\")[..16 bytes]");
         assert!(slot_of(uri, "room:a").bytes().all(|b| b.is_ascii_hexdigit()));
         assert_ne!(slot_of(uri, "room:a"), pk_for(&format!("s6:room:a{uri}")), "not the FNV form");
+    }
+
+    #[test]
+    fn bad_vector_is_refused_and_old_one_stays() {
+        let dir = std::env::temp_dir().join(format!("zvecbad-{}", crate::entry::now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let idx = ZvecIndex::open(&dir).expect("open");
+        idx.upsert_chunks("uri-k", "", &[unit(7)]).expect("good");
+        assert!(idx.upsert_chunks("uri-k", "", &[vec![1.0; DIM + 1]]).is_err());
+        assert!(idx.upsert_chunks("uri-k", "", &[]).is_err());
+        let h = idx.search(&unit(7), 5).unwrap();
+        assert!(h.iter().any(|h| h.uri == "uri-k" && h.score > 0.99), "old vector kept: {h:?}");
     }
 
     #[test]
@@ -938,6 +1098,41 @@ mod erase_tests {
         let again = ZvecIndex::open(&dir).unwrap();
         assert_eq!(again.search(&unit(500), 1).unwrap()[0].uri, "daimon://after/rebuild");
         drop(again);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_failed_swap_leaves_the_index_open() {
+        let base = std::env::temp_dir().join(format!("dmerase4-{}-{}", std::process::id(), crate::entry::now_ms()));
+        let dir = base.join("t");
+        let idx = ZvecIndex::open(&dir).unwrap();
+        idx.upsert_chunks("daimon://keep/1", "", &[unit(1)]).unwrap();
+        // A non-empty directory in the way makes the first rename fail.
+        let (_new, old) = rebuild_paths(&dir);
+        std::fs::create_dir_all(old.join("x")).unwrap();
+        std::fs::write(old.join("x/f"), b"x").unwrap();
+        let keep = vec![("daimon://keep/1".to_string(), String::new())];
+        assert!(idx.rebuild_keeping(&keep).is_err());
+        assert_eq!(idx.search(&unit(1), 1).unwrap()[0].uri, "daimon://keep/1", "the index is still open after the failed swap");
+        drop(idx);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_live_rebuild_is_not_cleaned_up_by_another_open() {
+        let base = std::env::temp_dir().join(format!("dmerase3-{}-{}", std::process::id(), crate::entry::now_ms()));
+        let dir = base.join("t");
+        let (new, old) = rebuild_paths(&dir);
+        std::fs::create_dir_all(new.join("0")).unwrap();
+        std::fs::create_dir_all(old.join("0")).unwrap();
+        let lock = try_rebuild_lock(&dir).unwrap().expect("the first lock is free");
+        assert!(try_rebuild_lock(&dir).unwrap().is_none(), "a second lock is refused while the first is held");
+        finish_interrupted_rebuild(&dir).unwrap();
+        assert!(new.exists() && old.exists(), "a live rebuild's directories are left alone");
+        drop(lock);
+        finish_interrupted_rebuild(&dir).unwrap();
+        assert!(!old.exists(), "with no live rebuild the leftovers are cleaned up");
         let _ = std::fs::remove_dir_all(&base);
     }
 

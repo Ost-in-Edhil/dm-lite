@@ -224,5 +224,63 @@ class SumsText(unittest.TestCase):
         self.assertEqual(sr.trusted_comment(sr.SUMS, "v0.3.9"), "file:SHA256SUMS\tversion:0.3.9")
 
 
+class TreeCheck(unittest.TestCase):
+    def check(self, fetched, gh_tree, up_tree):
+        def fake_run(cmd, **kw):
+            if cmd[1] == "fetch":
+                return ""
+            if cmd[-1].endswith("^{commit}"):
+                return fetched + "\n"
+            return (gh_tree if "github-tags" in cmd[-1] else up_tree) + "\n"
+        old, sr.run = sr.run, fake_run
+        try:
+            return sr.tree_check("v0.3.9", "origin", COMMIT)
+        finally:
+            sr.run = old
+
+    def test_the_same_tree_passes(self):
+        self.assertTrue(self.check(COMMIT, "aaa", "aaa")[0])
+
+    def test_a_different_tree_fails(self):
+        ok, msg = self.check(COMMIT, "aaa", "bbb")
+        self.assertFalse(ok)
+        self.assertIn("DIFFERENT", msg)
+
+    def test_a_tag_that_moved_fails(self):
+        self.assertFalse(self.check("f" * 40, "aaa", "aaa")[0])
+
+
+class WorkflowBuild(unittest.TestCase):
+    def pick(self, run_info):
+        old_api, old_run = sr.gh_api, sr.run
+        sr.gh_api = lambda path: {"workflow_runs": [run_info]}
+        sr.run = lambda cmd, **kw: ""
+        try:
+            with tempfile.TemporaryDirectory() as work:
+                return sr.workflow_build("o/r", "v0.3.9", COMMIT, work)
+        finally:
+            sr.gh_api, sr.run = old_api, old_run
+
+    def good(self, **over):
+        r = {"id": 7, "head_branch": "v0.3.9", "conclusion": "success", "path": ".github/workflows/release.yml@refs/tags/v0.3.9"}
+        r.update(over)
+        return r
+
+    def test_a_good_run_is_used(self):
+        self.assertEqual(self.pick(self.good())[0], 7)
+
+    def test_a_failed_run_dies(self):
+        with self.assertRaises(SystemExit):
+            self.pick(self.good(conclusion="failure"))
+
+    def test_another_branch_dies(self):
+        with self.assertRaises(SystemExit):
+            self.pick(self.good(head_branch="main"))
+
+    def test_another_workflow_dies(self):
+        with self.assertRaises(SystemExit):
+            self.pick(self.good(path=".github/workflows/other.yml"))
+
+
 if __name__ == "__main__":
     unittest.main()

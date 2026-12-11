@@ -60,13 +60,13 @@ fn to_hex(bytes: &[u8]) -> String {
     s
 }
 
-fn sha256_hex(s: &str) -> String {
-    use sha2::{Digest, Sha256};
-    to_hex(&Sha256::digest(s.as_bytes()))
+/// Hex SHA-256 of a token string: the lookup key for stored and env tokens (single shared impl).
+pub(crate) fn sha256_hex(s: &str) -> String {
+    crate::config::sha256_hex_bytes(s.as_bytes())
 }
 
 /// A fresh opaque token: `dmem_` + 160 random bits, hex.
-fn gen_token() -> Result<String> {
+pub(crate) fn gen_token() -> Result<String> {
     let mut buf = [0u8; 20];
     getrandom::getrandom(&mut buf).map_err(|e| anyhow!("rng: {e}"))?;
     Ok(format!("dmem_{}", to_hex(&buf)))
@@ -74,6 +74,18 @@ fn gen_token() -> Result<String> {
 
 fn iam_db_path() -> Result<PathBuf> {
     Ok(crate::config::data_dir()?.join("iam.db"))
+}
+
+/// Refuse a `DM_ADMIN_TOKEN` shorter than 16 chars (after trimming), like `DM_TOKEN_*`. Unset,
+/// empty or non-UTF-8 values pass here (the registration step reports those). Names the
+/// variable and the length, never the value.
+pub(crate) fn check_admin_env_token(raw: Option<&std::ffi::OsStr>) -> Result<()> {
+    if let Some(t) = raw.and_then(|r| r.to_str()).map(str::trim).filter(|t| !t.is_empty()) {
+        if t.len() < 16 {
+            return Err(anyhow!("DM_ADMIN_TOKEN is too short ({} chars): bearer secrets must be at least 16 characters", t.len()));
+        }
+    }
+    Ok(())
 }
 
 impl Iam {
@@ -225,7 +237,11 @@ impl Iam {
     pub(crate) fn ensure_admin_from(&self, env_token: Option<std::ffi::OsString>) -> Result<Option<String>> {
         if let Some(raw) = env_token {
             match raw.to_str() {
-                Some(t) if !t.is_empty() => {
+                Some(t) if !t.trim().is_empty() => {
+                    // Trim like the request side does (a mounted Secret ends in a newline), and
+                    // hold it to the same 16-char floor as DM_TOKEN_* and DM_METRICS_TOKEN.
+                    check_admin_env_token(Some(raw.as_os_str()))?;
+                    let t = t.trim();
                     let hash = sha256_hex(t);
                     let tx = self.conn.unchecked_transaction()?;
                     tx.execute(
@@ -335,6 +351,8 @@ impl Iam {
             "INSERT OR IGNORE INTO tenants(tenant,display,status,created_ms) VALUES(?1,'','active',?2)",
             params![t, crate::entry::now_ms()],
         )?;
+        // same as create_tenant: a scoped token for a suspended or purged tenant must work
+        self.conn.execute("UPDATE tenants SET status='active' WHERE tenant=?1", params![t])?;
         let token = gen_token()?;
         // For an ADAPTER, an empty scope_read means "no cap" (assertions are per-request, Q1)
         // and is stored NULL; a non-adapter's empty list is a real grant set (global-only)
@@ -423,8 +441,17 @@ impl Iam {
     /// Suspend a tenant and revoke its tokens (memory data is left on disk).
     pub fn remove_tenant(&self, tenant: &str) -> Result<()> {
         let t = crate::config::canonical_tenant(tenant);
-        self.conn.execute("UPDATE tenants SET status='suspended' WHERE tenant=?1", params![t])?;
-        self.conn.execute("UPDATE tokens SET revoked=1 WHERE tenant=?1", params![t])?;
+        // One transaction, tokens first: a crash cannot leave a suspended tenant with live tokens.
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("UPDATE tokens SET revoked=1 WHERE tenant=?1", params![t])?;
+        let n = tx.execute("UPDATE tenants SET status='suspended' WHERE tenant=?1", params![t])?;
+        if n == 0 {
+            return Err(crate::tools::Refusal::new(format!(
+                "tenant '{t}' is not in IAM; if it is served from DM_TOKEN_* env vars, remove those and restart"
+            ))
+            .into());
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -459,11 +486,27 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     static C: AtomicU64 = AtomicU64::new(0);
 
+    #[test]
+    fn sha256_hex_known_vector_and_token_shape() {
+        assert_eq!(sha256_hex("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        let t = gen_token().unwrap();
+        assert!(t.starts_with("dmem_") && t.len() == 5 + 40);
+    }
+
     fn tmp() -> Iam {
         let n = C.fetch_add(1, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!("dmiam-{}-{}-{}", std::process::id(), crate::entry::now_ms(), n));
         std::fs::create_dir_all(&dir).unwrap();
         Iam::open_at(&dir.join("iam.db")).unwrap()
+    }
+
+    #[test]
+    fn admin_env_token_floor_is_16_chars_after_trim() {
+        use std::ffi::OsStr;
+        let c = |v: Option<&str>| check_admin_env_token(v.map(OsStr::new));
+        assert!(c(Some("admin")).is_err() && c(Some("123456789012345")).is_err());
+        assert!(c(Some("1234567890123456")).is_ok() && c(Some("1234567890123456\n")).is_ok());
+        assert!(c(None).is_ok() && c(Some("")).is_ok());
     }
 
     #[test]
@@ -491,6 +534,12 @@ mod tests {
         let env = "env-admin-0123456789abcdef";
         assert!(iam.ensure_admin_from(Some(env.into())).unwrap().is_none());
         assert!(iam.resolve(env).is_some_and(|id| id.is_admin && id.tenant.is_none()));
+        // a short value is refused; a trailing newline is trimmed before hashing
+        assert!(iam.ensure_admin_from(Some("admin".into())).is_err());
+        let iam = tmp();
+        iam.ensure_admin_from(Some(format!("{env}\n").into())).unwrap();
+        assert!(iam.resolve(env).is_some_and(|id| id.is_admin), "newline-tainted env value still matches");
+        let iam = tmp();
         assert!(!iam.admin_token_path().unwrap().exists(), "no admin.token written");
         // set but empty (a Secret key that is missing): still no bootstrap, and nothing registered
         let iam = tmp();
@@ -683,6 +732,25 @@ mod tests {
         let (_t2, tok2) = iam.create_tenant("initech", "", "", None).unwrap();
         iam.remove_tenant("initech").unwrap();
         assert!(iam.resolve(&tok2).is_none(), "suspended tenant blocks its tokens");
+        assert!(iam.remove_tenant("env-only").is_err(), "a tenant IAM does not know is not reported removed");
+    }
+
+    #[test]
+    fn corrupt_scope_read_fails_closed() {
+        let iam = tmp();
+        let tok = iam.mint_scoped_token("acme", "ro", None, &["room:x".to_string()], None, false).unwrap();
+        iam.conn.execute("UPDATE tokens SET scope_read='{bad' WHERE token_hash=?1", params![sha256_hex(&tok)]).unwrap();
+        let id = iam.resolve(&tok).unwrap();
+        assert_eq!(id.scope_read, Some(vec![]), "corrupt scope_read must be an empty grant set, not full tenant");
+    }
+
+    #[test]
+    fn scoped_token_reactivates_a_suspended_tenant() {
+        let iam = tmp();
+        iam.create_tenant("acme", "", "", None).unwrap();
+        iam.remove_tenant("acme").unwrap();
+        let tok = iam.mint_scoped_token("acme", "ro", None, &["room:x".to_string()], None, false).unwrap();
+        assert!(iam.resolve(&tok).is_some(), "scoped token on a suspended tenant must resolve");
     }
 
     #[test]

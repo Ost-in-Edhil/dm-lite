@@ -1,4 +1,4 @@
-//! `dmem upgrade`: in-place self-update from GitHub Releases (wakbijok/dm-lite), with
+//! `dmem upgrade`: in-place self-update from GitHub Releases (Ost-in-Edhil/dm-lite), with
 //! MANDATORY minisign verification (security audit 11-08-2026, High #4). Two channels:
 //! stable (default) and pre-release (`--pre`). Picks the newest release by semver, downloads
 //! the target archive AND its detached `.minisig`, verifies the signature against the
@@ -17,7 +17,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use std::io::Read;
 use std::path::Path;
 
-const OWNER: &str = "wakbijok";
+const OWNER: &str = "Ost-in-Edhil";
 const REPO: &str = "dm-lite";
 
 /// The dm-lite release signing public keys (minisign format). Verification is NOT optional:
@@ -55,9 +55,78 @@ fn verify_release_sig(keys: &[&str], archive: &[u8], sig_text: &str, expected_fi
     Err(last_err)
 }
 
+/// Copy `src` next to `dest`, then rename it into place. The staged file is removed on failure.
+fn refresh_lib(src: &Path, dest: &Path) -> Result<()> {
+    let mut staged = dest.as_os_str().to_owned();
+    staged.push(".new");
+    let staged = std::path::PathBuf::from(staged);
+    let res = std::fs::copy(src, &staged).and_then(|_| std::fs::rename(&staged, dest));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&staged);
+    }
+    Ok(res?)
+}
+
+/// A directory this process just created (mode 0700 on unix) and removes on drop. `create`
+/// fails if the path already exists, so a pre-made directory or symlink is never reused.
+struct PrivateDir(std::path::PathBuf);
+
+impl PrivateDir {
+    fn create(path: std::path::PathBuf) -> Result<Self> {
+        let mut b = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        b.create(&path).with_context(|| format!("create private temp dir {}", path.display()))?;
+        Ok(Self(path))
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::verify_release_sig;
+    use super::{verify_release_sig, PrivateDir};
+
+    #[test]
+    fn refresh_lib_fails_loudly_and_leaves_no_staged_file() {
+        let d = std::env::temp_dir().join(format!("dmem-lib-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let src = d.join("src.so");
+        std::fs::write(&src, b"new").unwrap();
+        let dest = d.join("lib.so");
+        super::refresh_lib(&src, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+        // A directory at dest makes the rename fail.
+        let bad = d.join("adir");
+        std::fs::create_dir(&bad).unwrap();
+        std::fs::write(bad.join("x"), b"x").unwrap();
+        assert!(super::refresh_lib(&src, &bad).is_err());
+        assert!(!d.join("adir.new").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn private_dir_is_fresh_private_and_cleaned() {
+        let p = std::env::temp_dir().join(format!("dmem-upgrade-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        let d = PrivateDir::create(p.clone()).expect("fresh dir");
+        assert!(PrivateDir::create(p.clone()).is_err(), "an existing path is refused");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        drop(d);
+        assert!(!p.exists(), "removed on drop");
+    }
 
     // Throwaway test key pair, not a release key. FIXTURE_SIG signs FIXTURE with FIXTURE_KEY.
     const FIXTURE: &[u8] = b"dm-lite release signature fixture\n";
@@ -272,43 +341,23 @@ pub fn run(pre: bool, yes: bool) -> Result<()> {
         }
     }
 
-    // Extract to a private temp dir, then swap the binary in place.
-    let tmp = std::env::temp_dir().join(format!("dmem-upgrade-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp)?;
+    // Extract to a fresh private temp dir (removed on every exit), then swap the binary in place.
+    let tmp = PrivateDir::create(std::env::temp_dir().join(format!("dmem-upgrade-{}", std::process::id())))?;
     tar::Archive::new(flate2::read::GzDecoder::new(archive.as_slice()))
-        .unpack(&tmp)
+        .unpack(tmp.path())
         .context("extract release archive")?;
-    let find = |name: &str| -> Option<std::path::PathBuf> {
-        fn walk(dir: &Path, name: &str) -> Option<std::path::PathBuf> {
-            for e in std::fs::read_dir(dir).ok()?.flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    if let Some(hit) = walk(&p, name) {
-                        return Some(hit);
-                    }
-                } else if p.file_name().and_then(|n| n.to_str()) == Some(name) {
-                    return Some(p);
-                }
-            }
-            None
-        }
-        walk(&tmp, name)
-    };
+    // The release archive is flat: binary and lib sit at its root.
+    let find = |name: &str| -> Option<std::path::PathBuf> { Some(tmp.path().join(name)).filter(|p| p.is_file()) };
     let new_bin = find("dmem").ok_or_else(|| anyhow!("archive holds no `dmem` binary"))?;
     self_replace::self_replace(&new_bin).context("replace running binary")?;
     // The native vector lib rides in the same verified archive; refresh it beside the binary.
     if let Some(new_lib) = find("libzvec_c_api.so").or_else(|| find("libzvec_c_api.dylib")) {
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                let dest = dir.join(new_lib.file_name().unwrap());
-                let staged = dest.with_extension("so.new");
-                if std::fs::copy(&new_lib, &staged).is_ok() && std::fs::rename(&staged, &dest).is_ok() {
-                    println!("native vector lib refreshed");
-                }
-            }
-        }
+        let exe = std::env::current_exe().context("locate running binary for lib refresh")?;
+        let dir = exe.parent().ok_or_else(|| anyhow!("running binary has no parent directory"))?;
+        refresh_lib(&new_lib, &dir.join(new_lib.file_name().unwrap()))
+            .context("dmem was updated but the native vector lib was not; copy the lib from the release archive by hand")?;
+        println!("native vector lib refreshed");
     }
-    let _ = std::fs::remove_dir_all(&tmp);
     println!("updated dmem {current} -> {latest}");
     Ok(())
 }

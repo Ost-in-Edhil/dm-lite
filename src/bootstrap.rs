@@ -10,6 +10,87 @@ fn home() -> Result<PathBuf> {
     dirs::home_dir().ok_or_else(|| anyhow!("no home directory"))
 }
 
+/// True if a hook command string is one dmem wrote: it names this binary path, or it is
+/// `<some dmem binary> hook <our event>`. The second form lets a re-run from another path (a dev
+/// build, then the installed binary) replace the old entry instead of adding a duplicate.
+fn is_dm_hook_cmd(cmd: &str, dm: &str) -> bool {
+    if cmd.contains(dm) {
+        return true;
+    }
+    let Some((bin, ev)) = cmd.rsplit_once(" hook ") else { return false };
+    let name = |p: &str| Path::new(p.trim_matches('\'')).file_name().map(|n| n.to_os_string());
+    name(bin).is_some()
+        && name(bin) == name(dm)
+        && ["session_start", "user_prompt_submit", "pre_tool_use", "session_end"].iter().any(|e| ev.starts_with(e))
+}
+
+/// Copy `path` to `<path>.dmbak` unless a backup already exists, so a re-run never replaces the
+/// original with an already-rewritten file. A failed copy is reported, not hidden.
+fn backup_once(path: &Path) {
+    let bak = PathBuf::from(format!("{}.dmbak", path.display()));
+    if bak.exists() {
+        return;
+    }
+    if let Err(e) = std::fs::copy(path, &bak) {
+        eprintln!("  warn: could not back up {}: {e}", path.display());
+    }
+}
+
+/// Replace `path` with `contents` via a temp file in the same directory plus a rename, so a kill
+/// or full disk mid-write cannot leave a truncated config. Follows a symlinked file (dotfiles) and
+/// keeps the original file's permissions. The temp file is created new (a planted symlink at its
+/// name is never followed) with the target's mode, or 0600 when the target does not exist, so its
+/// content is never readable more widely than the file it replaces.
+fn write_atomic(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
+    use std::io::Write;
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "cfg".into());
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(&path).map(|m| m.permissions().mode() & 0o777).unwrap_or(0o600)
+    };
+    let mut created = None;
+    for n in 0..4u32 {
+        let cand = path.with_file_name(format!(".{name}.dmtmp.{}.{}.{n}", std::process::id(), crate::entry::now_ms()));
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.mode(mode);
+        }
+        match o.open(&cand) {
+            Ok(f) => {
+                created = Some((cand, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (tmp, mut f) = created.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::AlreadyExists, "could not create a temp file"))?;
+    let written = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            // the umask may have narrowed the mode at creation; make it exactly the target's
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        }
+        f.write_all(contents.as_ref())?;
+        f.sync_all()
+    })();
+    drop(f);
+    #[cfg(not(unix))]
+    if let Ok(m) = std::fs::metadata(&path) {
+        let _ = std::fs::set_permissions(&tmp, m.permissions());
+    }
+    written.and_then(|_| std::fs::rename(&tmp, &path)).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e
+    })
+}
+
 fn dm_bin() -> Result<String> {
     Ok(std::env::current_exe()?.to_string_lossy().to_string())
 }
@@ -75,7 +156,7 @@ fn install_into(config_path: &Path, dm: &str, remove: bool, pre_edit: bool) -> R
         root = json!({});
     }
     if config_path.exists() {
-        let _ = std::fs::copy(config_path, PathBuf::from(format!("{}.dmbak", config_path.display())));
+        backup_once(config_path);
     }
     merge_dm_hooks(&mut root, dm, remove, pre_edit);
 
@@ -84,7 +165,7 @@ fn install_into(config_path: &Path, dm: &str, remove: bool, pre_edit: bool) -> R
     }
     let mut out = serde_json::to_string_pretty(&root)?;
     out.push('\n');
-    std::fs::write(config_path, out).with_context(|| format!("write {}", config_path.display()))?;
+    write_atomic(config_path, out).with_context(|| format!("write {}", config_path.display()))?;
     Ok(true)
 }
 
@@ -131,7 +212,7 @@ fn merge_dm_hooks(root: &mut Value, dm: &str, remove: bool, pre_edit: bool) {
                         !e.get("hooks")
                             .and_then(|h| h.as_array())
                             .map(|hs| hs.iter().any(|x| {
-                                x.get("command").and_then(|c| c.as_str()).map(|c| c.contains(dm)).unwrap_or(false)
+                                x.get("command").and_then(|c| c.as_str()).map(|c| is_dm_hook_cmd(c, dm)).unwrap_or(false)
                             }))
                             .unwrap_or(false)
                     })
@@ -152,11 +233,17 @@ fn merge_dm_hooks(root: &mut Value, dm: &str, remove: bool, pre_edit: bool) {
     }
 }
 
-/// Ensure `doc[key]` is a table (create an empty one if it is missing or a non-table).
+/// Ensure `doc[key]` is a table. An inline table (`key = { ... }`) is converted with its entries
+/// kept; a missing or non-table value becomes an empty table.
 fn ensure_table(doc: &mut toml_edit::DocumentMut, key: &str) {
-    if doc.get(key).and_then(|x| x.as_table()).is_none() {
-        doc[key] = toml_edit::Item::Table(toml_edit::Table::new());
+    if doc.get(key).map(|x| x.is_table()).unwrap_or(false) {
+        return;
     }
+    let t = doc
+        .remove(key)
+        .and_then(|it| it.into_table().ok())
+        .unwrap_or_else(toml_edit::Table::new);
+    doc[key] = toml_edit::Item::Table(t);
 }
 
 /// UTC RFC3339 timestamp without pulling in chrono - civil-date-from-days (H. Hinnant). Used for
@@ -242,7 +329,7 @@ fn codex_install(dm: &str, remove: bool) -> Result<()> {
         return Ok(());
     }
     let raw = std::fs::read_to_string(&cfg).with_context(|| format!("read {}", cfg.display()))?;
-    let _ = std::fs::write(cfg.with_file_name("config.toml.dmbak"), &raw);
+    backup_once(&cfg);
     let mut doc: toml_edit::DocumentMut = raw.parse().with_context(|| "parse ~/.codex/config.toml")?;
     let mp_dir = codex.join("dmem-marketplace");
 
@@ -294,7 +381,7 @@ fn codex_install(dm: &str, remove: bool) -> Result<()> {
 
     let out = doc.to_string();
     out.parse::<toml_edit::DocumentMut>().with_context(|| "refusing to write: edited config.toml no longer parses")?;
-    std::fs::write(&cfg, out).with_context(|| format!("write {}", cfg.display()))?;
+    write_atomic(&cfg, out).with_context(|| format!("write {}", cfg.display()))?;
 
     if remove {
         // Let Codex clean its own plugin cache + state, then drop the local marketplace source.
@@ -355,13 +442,24 @@ pub(crate) fn hermes_dir() -> Result<PathBuf> {
 fn yaml_quote_pyyaml_unsafe(yaml: &str) -> String {
     fn risky(v: &str) -> bool {
         matches!(v.to_ascii_lowercase().as_str(), "y" | "n" | "yes" | "no" | "on" | "off")
+            // PyYAML reads `22:00` (base 60) and `1_000` as integers; serde never prints a real number with ':' or '_'
+            || (v.starts_with(|c: char| c.is_ascii_digit()) && v.contains([':', '_']) && !v.contains('\''))
     }
     let mut out = String::with_capacity(yaml.len() + 16);
+    let mut block_indent: Option<usize> = None;
     for piece in yaml.split_inclusive('\n') {
         let nl = piece.ends_with('\n');
         let line = piece.trim_end_matches('\n');
         let indent_len = line.len() - line.trim_start().len();
         let (indent, rest) = line.split_at(indent_len);
+        // Inside a `|` / `>` block scalar the lines are string content: never rewrite them.
+        if let Some(n) = block_indent {
+            if line.trim().is_empty() || indent_len > n {
+                out.push_str(piece);
+                continue;
+            }
+            block_indent = None;
+        }
         let fixed = if let Some(pos) = rest.find(": ") {
             let (k, v) = (&rest[..pos], rest[pos + 2..].trim());
             if risky(v) { Some(format!("{indent}{k}: '{v}'")) } else { None }
@@ -371,6 +469,11 @@ fn yaml_quote_pyyaml_unsafe(yaml: &str) -> String {
         } else {
             None
         };
+        let tok = rest.rsplit(' ').next().unwrap_or("");
+        if tok.starts_with(['|', '>']) && tok[1..].chars().all(|c| matches!(c, '+' | '-' | '0'..='9')) {
+            // `- key: |`: the item's sibling keys sit at dash+2, so that column is the base
+            block_indent = Some(if rest.starts_with("- ") && rest.contains(": ") { indent_len + 2 } else { indent_len });
+        }
         out.push_str(fixed.as_deref().unwrap_or(line));
         if nl {
             out.push('\n');
@@ -384,15 +487,20 @@ fn yaml_quote_pyyaml_unsafe(yaml: &str) -> String {
 /// rather than flipping the global `hooks_auto_accept`, so dmem's hook registers without a TTY
 /// prompt while every other shell hook still requires the user's explicit consent.
 fn hermes_allowlist(hook_cmd: &str, remove: bool) -> Result<()> {
-    let path = hermes_dir()?.join("shell-hooks-allowlist.json");
-    let mut doc: Value = if path.exists() {
-        std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_else(|| json!({ "approvals": [] }))
-    } else {
-        json!({ "approvals": [] })
+    hermes_allowlist_at(&hermes_dir()?.join("shell-hooks-allowlist.json"), hook_cmd, remove)
+}
+
+fn hermes_allowlist_at(path: &Path, hook_cmd: &str, remove: bool) -> Result<()> {
+    // Only a missing file starts empty: other approvals in a broken file must not be dropped.
+    let mut doc: Value = match std::fs::read_to_string(path) {
+        Ok(s) => serde_json::from_str(&s)
+            .with_context(|| format!("{} is not valid JSON, nothing changed", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({ "approvals": [] }),
+        Err(e) => return Err(anyhow!("read {}: {e}", path.display())),
     };
+    if !doc.is_object() {
+        return Err(anyhow!("{} is not a JSON object, nothing changed", path.display()));
+    }
     if !doc.get("approvals").map(|a| a.is_array()).unwrap_or(false) {
         doc["approvals"] = json!([]);
     }
@@ -404,7 +512,10 @@ fn hermes_allowlist(hook_cmd: &str, remove: bool) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&path, serde_json::to_string_pretty(&doc)? + "\n")
+    if path.exists() {
+        backup_once(path);
+    }
+    write_atomic(path, serde_json::to_string_pretty(&doc)? + "\n")
         .with_context(|| format!("write {}", path.display()))?;
     Ok(())
 }
@@ -444,7 +555,12 @@ fn persona_block(lead: &str) -> Result<String> {
 /// the same markers is removed first. A file that would become empty is written empty (not
 /// deleted): hosts that re-seed a missing file must not resurrect their stock content over ours.
 fn upsert_managed_block(path: &Path, begin: &str, end: &str, block: Option<&str>) -> Result<()> {
-    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    // Only a missing file starts empty: an unreadable or non-UTF-8 file must not be overwritten.
+    let existing = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(anyhow!("read {}: {e}", path.display())),
+    };
     let outside = match (existing.find(begin), existing.find(end)) {
         (Some(b), Some(e)) if e > b => {
             let before = existing[..b].trim_end();
@@ -472,27 +588,40 @@ fn upsert_managed_block(path: &Path, begin: &str, end: &str, block: Option<&str>
     if let Some(p) = path.parent() {
         std::fs::create_dir_all(p)?;
     }
-    std::fs::write(path, new_content).with_context(|| format!("write {}", path.display()))?;
+    if path.exists() {
+        backup_once(path);
+    }
+    write_atomic(path, new_content).with_context(|| format!("write {}", path.display()))?;
     Ok(())
+}
+
+/// The mapping at `parent[key]`: created when missing, and a bare `key:` (YAML null, e.g. all
+/// children commented out) becomes an empty mapping. Any other type is an error, so wiring never
+/// reports success while silently skipping the section.
+fn yaml_mapping_slot<'a>(parent: &'a mut serde_yaml_ng::Mapping, key: &str) -> Result<&'a mut serde_yaml_ng::Mapping> {
+    use serde_yaml_ng::{Mapping, Value as Y};
+    let v = parent.entry(Y::from(key)).or_insert_with(|| Y::Mapping(Mapping::new()));
+    if v.is_null() {
+        *v = Y::Mapping(Mapping::new());
+    }
+    v.as_mapping_mut().ok_or_else(|| anyhow!("{key} in config.yaml is not a mapping"))
 }
 
 /// Enable `dmem` (and drop leftover v1 `daimon`) on `plugins.enabled`. Desktop
 /// user plugins are gated on that list; without this the plugin we install is
 /// discovered then skipped.
-fn hermes_toggle_plugin_enabled(root: &mut serde_yaml_ng::Mapping, remove: bool) {
-    use serde_yaml_ng::{Mapping, Value as Y};
-    let plugins = root
-        .entry(Y::from("plugins"))
-        .or_insert_with(|| Y::Mapping(Mapping::new()));
-    let Some(p) = plugins.as_mapping_mut() else {
-        return;
-    };
+fn hermes_toggle_plugin_enabled(root: &mut serde_yaml_ng::Mapping, remove: bool) -> Result<()> {
+    use serde_yaml_ng::Value as Y;
+    let p = yaml_mapping_slot(root, "plugins")?;
     let enabled = p
         .entry(Y::from("enabled"))
         .or_insert_with(|| Y::Sequence(vec![]));
-    let Some(seq) = enabled.as_sequence_mut() else {
-        return;
-    };
+    if enabled.is_null() {
+        *enabled = Y::Sequence(vec![]);
+    }
+    let seq = enabled
+        .as_sequence_mut()
+        .ok_or_else(|| anyhow!("plugins.enabled in config.yaml is not a list"))?;
     seq.retain(|v| {
         let s = v.as_str().unwrap_or("");
         if s == "dmem" {
@@ -504,6 +633,7 @@ fn hermes_toggle_plugin_enabled(root: &mut serde_yaml_ng::Mapping, remove: bool)
     if !remove {
         seq.push(Y::from("dmem"));
     }
+    Ok(())
 }
 
 /// Install (or remove) `~/.hermes/plugins/dmem` — the desktop-safe pre_llm_call path.
@@ -536,7 +666,7 @@ fn hermes_install(dm: &str, remove: bool) -> Result<()> {
         return Ok(());
     }
     let raw = std::fs::read_to_string(&cfg).with_context(|| format!("read {}", cfg.display()))?;
-    let _ = std::fs::write(cfg.with_file_name("config.yaml.dmbak"), &raw);
+    backup_once(&cfg);
     let mut doc: Y = serde_yaml_ng::from_str(&raw).with_context(|| "parse ~/.hermes/config.yaml")?;
     let root = doc
         .as_mapping_mut()
@@ -544,10 +674,8 @@ fn hermes_install(dm: &str, remove: bool) -> Result<()> {
     let hook_cmd = format!("{} hook user_prompt_submit --hermes", sh_quote(dm));
 
     // MCP tools: mcp_servers.dmem = { command, args:[mcp] }; drop the v1 daimon server.
-    let mcp = root
-        .entry(Y::from("mcp_servers"))
-        .or_insert_with(|| Y::Mapping(Mapping::new()));
-    if let Some(m) = mcp.as_mapping_mut() {
+    {
+        let m = yaml_mapping_slot(root, "mcp_servers")?;
         m.remove("dmem");
         m.remove("daimon");
         if !remove {
@@ -559,10 +687,8 @@ fn hermes_install(dm: &str, remove: bool) -> Result<()> {
     }
 
     // Hook: hooks.pre_llm_call - keep any non-dmem entries, (re)add ours.
-    let hooks = root
-        .entry(Y::from("hooks"))
-        .or_insert_with(|| Y::Mapping(Mapping::new()));
-    if let Some(h) = hooks.as_mapping_mut() {
+    {
+        let h = yaml_mapping_slot(root, "hooks")?;
         let mut kept: Vec<Y> = h
             .get("pre_llm_call")
             .and_then(|v| v.as_sequence())
@@ -571,7 +697,7 @@ fn hermes_install(dm: &str, remove: bool) -> Result<()> {
                     .filter(|e| {
                         !e.get("command")
                             .and_then(|c| c.as_str())
-                            .map(|c| c.contains(dm))
+                            .map(|c| is_dm_hook_cmd(c, dm))
                             .unwrap_or(false)
                     })
                     .cloned()
@@ -607,13 +733,15 @@ fn hermes_install(dm: &str, remove: bool) -> Result<()> {
     // Desktop chat (tui_gateway / hermes serve) never calls register_from_config, so the
     // shell hook above is dead there. A user plugin *does* load (AIAgent discover_plugins)
     // and is gated by plugins.enabled. Enable `dmem`, drop leftover v1 `daimon`.
-    hermes_toggle_plugin_enabled(root, remove);
+    hermes_toggle_plugin_enabled(root, remove)?;
 
     let out = yaml_quote_pyyaml_unsafe(&serde_yaml_ng::to_string(&doc).with_context(|| "serialize ~/.hermes/config.yaml")?);
     serde_yaml_ng::from_str::<Y>(&out).with_context(|| "refusing to write: edited config.yaml no longer parses")?;
-    std::fs::write(&cfg, out).with_context(|| format!("write {}", cfg.display()))?;
+    write_atomic(&cfg, out).with_context(|| format!("write {}", cfg.display()))?;
 
-    hermes_allowlist(&hook_cmd, remove)?;
+    if let Err(e) = hermes_allowlist(&hook_cmd, remove) {
+        println!("  skip Hermes allowlist ({e:#})");
+    }
     hermes_write_plugin(dm, remove)?;
     let soul_status = match hermes_sync_soul(remove) {
         Ok(()) if remove => "removed the dmem-managed block from ~/.hermes/SOUL.md".to_string(),
@@ -630,6 +758,7 @@ fn hermes_install(dm: &str, remove: bool) -> Result<()> {
         println!("    allowlisted only the dmem hook in ~/.hermes/shell-hooks-allowlist.json (no global auto-accept).");
         println!("    installed ~/.hermes/plugins/dmem (desktop pre_llm_call; tui_gateway skips shell hooks).");
         println!("    migrated memory.provider off the v1 daimon plugin (set to unset) where it was 'daimon'.");
+        println!("    note: config.yaml was rewritten, so comments in it are not kept (the first run's copy is config.yaml.dmbak).");
         println!("    note: SOUL.md is a projection of your dmem persona/protocols; re-run `dmem bootstrap --hermes` after you change them.");
         println!("    restart Hermes once after wiring so it registers the recall hook (it hot-reloads MCP, but registers shell hooks only at startup).");
     }
@@ -679,7 +808,7 @@ fn claude_desktop_install(dm: &str, remove: bool) -> Result<()> {
         json!({})
     };
     if path.exists() {
-        let _ = std::fs::copy(&path, PathBuf::from(format!("{}.dmbak", path.display())));
+        backup_once(&path);
     }
     let root = desktop_merge(existing, dm, remove);
     if let Some(parent) = path.parent() {
@@ -687,7 +816,7 @@ fn claude_desktop_install(dm: &str, remove: bool) -> Result<()> {
     }
     let mut out = serde_json::to_string_pretty(&root)?;
     out.push('\n');
-    std::fs::write(&path, out).with_context(|| format!("write {}", path.display()))?;
+    write_atomic(&path, out).with_context(|| format!("write {}", path.display()))?;
     if remove {
         println!("  unwired Claude Desktop -> {} (removed mcpServers.dmem)", path.display());
     } else {
@@ -938,12 +1067,12 @@ fn read_json_file(path: &Path) -> Result<Option<Value>> {
 
 fn write_json_file(path: &Path, v: &Value) -> Result<()> {
     if path.exists() {
-        let _ = std::fs::copy(path, PathBuf::from(format!("{}.dmbak", path.display())));
+        backup_once(path);
     }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, serde_json::to_string_pretty(v)? + "\n").with_context(|| format!("write {}", path.display()))
+    write_atomic(path, serde_json::to_string_pretty(v)? + "\n").with_context(|| format!("write {}", path.display()))
 }
 
 /// Pure merge for a workspace's `cowork_plugins/installed_plugins.json`. Same v2 schema Claude
@@ -1349,7 +1478,7 @@ fn opencode_write_config(path: &Path, dm: &str, plugin_url: &str, remove: bool) 
         json!({})
     };
     if path.exists() {
-        let _ = std::fs::copy(path, PathBuf::from(format!("{}.dmbak", path.display())));
+        backup_once(path);
     }
     let root = opencode_merge(existing, dm, plugin_url, remove);
     if let Some(parent) = path.parent() {
@@ -1357,7 +1486,7 @@ fn opencode_write_config(path: &Path, dm: &str, plugin_url: &str, remove: bool) 
     }
     let mut out = serde_json::to_string_pretty(&root)?;
     out.push('\n');
-    std::fs::write(path, out).with_context(|| format!("write {}", path.display()))?;
+    write_atomic(path, out).with_context(|| format!("write {}", path.display()))?;
     Ok(true)
 }
 
@@ -1382,7 +1511,7 @@ fn opencode_install(dm: &str, remove: bool) -> Result<()> {
         let _ = std::fs::remove_file(&plug_file);
     } else {
         std::fs::create_dir_all(&plug_dir)?;
-        std::fs::write(&plug_file, opencode_plugin_src(dm)?)
+        write_atomic(&plug_file, opencode_plugin_src(dm)?)
             .with_context(|| format!("write {}", plug_file.display()))?;
     }
     let plugin_url = format!("file://{}", plug_file.display());
@@ -1503,7 +1632,7 @@ fn workbuddy_settings_install(path: &Path, dm: &str, enable_plugin: bool, remove
         root = json!({});
     }
     if path.exists() {
-        let _ = std::fs::copy(path, PathBuf::from(format!("{}.dmbak", path.display())));
+        backup_once(path);
     }
     merge_dm_hooks(&mut root, dm, remove, false);
     let obj = root.as_object_mut().unwrap();
@@ -1542,7 +1671,7 @@ fn workbuddy_settings_install(path: &Path, dm: &str, enable_plugin: bool, remove
     }
     let mut out = serde_json::to_string_pretty(&root)?;
     out.push('\n');
-    std::fs::write(path, out).with_context(|| format!("write {}", path.display()))?;
+    write_atomic(path, out).with_context(|| format!("write {}", path.display()))?;
     Ok(true)
 }
 
@@ -1566,12 +1695,12 @@ fn workbuddy_mcp_install(dir: &Path, dm: &str, remove: bool) -> Result<Option<Pa
         json!({})
     };
     if path.exists() {
-        let _ = std::fs::copy(&path, PathBuf::from(format!("{}.dmbak", path.display())));
+        backup_once(&path);
     }
     let root = desktop_merge(existing, dm, remove);
     let mut out = serde_json::to_string_pretty(&root)?;
     out.push('\n');
-    std::fs::write(&path, out).with_context(|| format!("write {}", path.display()))?;
+    write_atomic(&path, out).with_context(|| format!("write {}", path.display()))?;
     Ok(Some(path))
 }
 
@@ -1617,7 +1746,7 @@ fn workbuddy_register_marketplace(home_dir: &Path, mp_dir: &Path, remove: bool) 
         root = json!({});
     }
     if path.exists() {
-        let _ = std::fs::copy(&path, PathBuf::from(format!("{}.dmbak", path.display())));
+        backup_once(&path);
     }
     let obj = root.as_object_mut().unwrap();
     obj.remove("dmem");
@@ -1640,7 +1769,7 @@ fn workbuddy_register_marketplace(home_dir: &Path, mp_dir: &Path, remove: bool) 
     }
     let mut out = serde_json::to_string_pretty(&root)?;
     out.push('\n');
-    std::fs::write(&path, out).with_context(|| format!("write {}", path.display()))?;
+    write_atomic(&path, out).with_context(|| format!("write {}", path.display()))?;
     Ok(true)
 }
 
@@ -1841,6 +1970,27 @@ pub fn run_mode(devin: bool, claude: bool, codex: bool, hermes: bool, opencode: 
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_keeps_the_target_mode_and_never_leaves_a_temp_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("dmwa-{}-{}", std::process::id(), crate::entry::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let f = dir.join("c.yaml");
+        std::fs::write(&f, "old").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        write_atomic(&f, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "new");
+        assert_eq!(mode(&f), 0o600, "an existing 0600 file stays 0600");
+        let g = dir.join("n.yaml");
+        write_atomic(&g, "x").unwrap();
+        assert_eq!(mode(&g), 0o600, "a new file is 0600");
+        let temps = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().contains(".dmtmp.")).count();
+        assert_eq!(temps, 0, "no temp file is left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_pre_edit_hook_is_wired_only_where_asked_and_cleaned_otherwise() {
         let mut root = json!({});
@@ -2204,7 +2354,7 @@ mod tests {
         );
         root.insert(Y::from("plugins"), Y::Mapping(plugins));
 
-        hermes_toggle_plugin_enabled(&mut root, false);
+        hermes_toggle_plugin_enabled(&mut root, false).unwrap();
         let enabled: Vec<&str> = root
             .get("plugins")
             .unwrap()
@@ -2219,7 +2369,7 @@ mod tests {
             .collect();
         assert_eq!(enabled, vec!["security-guidance", "dmem"]);
 
-        hermes_toggle_plugin_enabled(&mut root, false);
+        hermes_toggle_plugin_enabled(&mut root, false).unwrap();
         let enabled2: Vec<&str> = root
             .get("plugins")
             .unwrap()
@@ -2234,7 +2384,7 @@ mod tests {
             .collect();
         assert_eq!(enabled2, vec!["security-guidance", "dmem"], "idempotent");
 
-        hermes_toggle_plugin_enabled(&mut root, true);
+        hermes_toggle_plugin_enabled(&mut root, true).unwrap();
         let enabled3: Vec<&str> = root
             .get("plugins")
             .unwrap()
@@ -2551,5 +2701,102 @@ mod tests {
         assert!(!ws.join("cowork_settings.json").exists());
         assert!(!ws.join("cowork_plugins").exists());
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn upsert_managed_block_leaves_non_utf8_file_untouched() {
+        let dir = scratch("soul-bin");
+        let f = dir.join("SOUL.md");
+        let bytes: &[u8] = b"my notes \xe9 latin1";
+        std::fs::write(&f, bytes).unwrap();
+        assert!(upsert_managed_block(&f, "<!-- b -->", "<!-- e -->", Some("x")).is_err());
+        assert!(upsert_managed_block(&f, "<!-- b -->", "<!-- e -->", None).is_err());
+        assert_eq!(std::fs::read(&f).unwrap(), bytes);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hermes_allowlist_refuses_malformed_file() {
+        let dir = scratch("allow-bad");
+        let f = dir.join("shell-hooks-allowlist.json");
+        std::fs::write(&f, r#"{"approvals": [{"command": "other"},]}"#).unwrap();
+        assert!(hermes_allowlist_at(&f, "/opt/dmem hook x", false).is_err());
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), r#"{"approvals": [{"command": "other"},]}"#);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn yaml_quote_leaves_block_scalar_text_alone() {
+        let y = "prompt: |\n  Reply: no\n  - yes\nmode: off\n";
+        assert_eq!(yaml_quote_pyyaml_unsafe(y), "prompt: |\n  Reply: no\n  - yes\nmode: 'off'\n");
+    }
+
+    #[test]
+    fn yaml_quote_keeps_sibling_keys_of_a_list_item_after_a_block_scalar() {
+        let y = "hooks:\n- command: |\n    a: no\n    b\n  mode: off\n";
+        assert_eq!(yaml_quote_pyyaml_unsafe(y), "hooks:\n- command: |\n    a: no\n    b\n  mode: 'off'\n");
+    }
+
+    #[test]
+    fn yaml_quote_protects_base60_and_underscore_strings() {
+        let y = "at: 22:00\nid: 1_000\nn: 5\nurl: http://x:80\n";
+        assert_eq!(yaml_quote_pyyaml_unsafe(y), "at: '22:00'\nid: '1_000'\nn: 5\nurl: http://x:80\n");
+    }
+
+    #[test]
+    fn backup_once_keeps_the_original() {
+        let dir = scratch("bak-once");
+        let f = dir.join("c.json");
+        std::fs::write(&f, "original").unwrap();
+        backup_once(&f);
+        std::fs::write(&f, "rewritten").unwrap();
+        backup_once(&f);
+        assert_eq!(std::fs::read_to_string(dir.join("c.json.dmbak")).unwrap(), "original");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hermes_null_sections_are_filled_not_skipped() {
+        let mut root: serde_yaml_ng::Mapping = serde_yaml_ng::from_str("mcp_servers:\nplugins:\n  enabled:\n").unwrap();
+        yaml_mapping_slot(&mut root, "mcp_servers").unwrap().insert("dmem".into(), "x".into());
+        hermes_toggle_plugin_enabled(&mut root, false).unwrap();
+        assert!(root.get("mcp_servers").unwrap().as_mapping().unwrap().contains_key("dmem"));
+        let en = root.get("plugins").unwrap().get("enabled").unwrap().as_sequence().unwrap();
+        assert_eq!(en.len(), 1);
+        let mut bad: serde_yaml_ng::Mapping = serde_yaml_ng::from_str("hooks: [a]\n").unwrap();
+        assert!(yaml_mapping_slot(&mut bad, "hooks").is_err());
+    }
+
+    #[test]
+    fn ensure_table_keeps_inline_table_entries() {
+        let mut doc: toml_edit::DocumentMut = "mcp_servers = { foo = { command = \"x\" } }\n".parse().unwrap();
+        ensure_table(&mut doc, "mcp_servers");
+        assert_eq!(doc["mcp_servers"]["foo"]["command"].as_str(), Some("x"));
+        ensure_table(&mut doc, "plugins");
+        assert!(doc["plugins"].is_table());
+    }
+
+    #[test]
+    fn write_atomic_replaces_content_and_leaves_no_temp() {
+        let dir = scratch("atomic");
+        let f = dir.join("settings.json");
+        std::fs::write(&f, "old").unwrap();
+        write_atomic(&f, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "new");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temp file left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rebootstrap_from_another_binary_path_keeps_one_entry_per_event() {
+        let mut root = json!({});
+        merge_dm_hooks(&mut root, "/tmp/build/target/release/dmem", false, true);
+        merge_dm_hooks(&mut root, "/usr/local/bin/dmem", false, true);
+        for ev in ["SessionStart", "UserPromptSubmit", "PreToolUse"] {
+            assert_eq!(root["hooks"][ev].as_array().unwrap().len(), 1, "{ev}");
+        }
+        assert!(!is_dm_hook_cmd("other-tool hook session_start", "/usr/local/bin/dmem"));
+        merge_dm_hooks(&mut root, "/opt/dmem", true, true);
+        assert!(root["hooks"].as_object().unwrap().is_empty());
     }
 }

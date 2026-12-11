@@ -34,7 +34,7 @@ pub const MARKER: &str = ".daimon-managed";
 /// The environment variable that marks one command as managed (see the module notes).
 pub const ENV: &str = "DM_MANAGED";
 
-/// The exit status of a refused upgrade, the one `daimon-hub update` uses for a refusal. Any
+/// The exit status of a refused upgrade, the one the installer's update command uses for a refusal. Any
 /// other failure of `dmem upgrade` exits 1.
 pub const EXIT_REFUSED: i32 = 3;
 

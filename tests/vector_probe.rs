@@ -42,6 +42,20 @@ fn fake_child(base: &Path, name: &str, body: &str) -> PathBuf {
 }
 
 #[test]
+fn a_probe_killed_by_a_non_crash_signal_is_tried_again() {
+    let _serial = serial();
+    let base = scratch("kill");
+    let idx = base.join("t");
+    std::fs::create_dir_all(&idx).unwrap();
+    // Like the OOM killer: the first run is killed with SIGKILL, the second opens the index.
+    let flag = base.join("ran-once");
+    let body = format!("if [ -e '{0}' ]; then exit 0; fi; : > '{0}'; kill -KILL $$", flag.display());
+    let child = fake_child(&base, "oom", &body);
+    assert_eq!(probe_with(&idx, &child, Duration::from_secs(10)), Probe::Opened);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn the_probe_reports_a_crash_a_failure_a_hang_and_a_clean_open() {
     let _serial = serial();
     let base = scratch("parent");
@@ -118,12 +132,12 @@ fn many_dirty_indexes_are_probed_concurrently_within_a_bounded_time() {
     let start = Instant::now();
     assert_eq!(probe_many(&dirs), 8);
     let took = start.elapsed();
-    assert!(took < Duration::from_secs(5), "8 hanging probes, 4 at a time, 1 s each: two waves, not eight ({took:?})");
+    assert!(took < Duration::from_secs(12), "8 hanging probes, 4 at a time, 1 s + a 3 s retry each (4 s): two waves, not eight ({took:?})");
     assert!(took >= Duration::from_secs(1), "the probes did run ({took:?})");
     // Each verdict is kept for its index's open, so opening does not probe again.
     for d in &dirs {
         let start = Instant::now();
-        assert_eq!(probe(d), Probe::Failed("opening it did not finish within 1 s".into()));
+        assert_eq!(probe(d), Probe::Failed("opening it did not finish within 3 s".into()));
         assert!(start.elapsed() < Duration::from_millis(500), "the kept verdict, not a new probe");
     }
     // A clean start: no dirty marker, nothing probed, no wait.
@@ -179,6 +193,16 @@ fn a_clean_run_leaves_no_dirty_marker() {
     let _ = std::fs::remove_dir_all(&data);
 }
 
+/// Kills the server child when dropped, so a failed assert cannot leave it running.
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[test]
 fn a_cli_run_beside_a_running_server_never_quarantines_the_servers_index() {
     // A running server keeps its index's dirty marker (the index is open). A CLI command on the
@@ -187,8 +211,8 @@ fn a_cli_run_beside_a_running_server_never_quarantines_the_servers_index() {
     let _serial = serial();
     let data = scratch("inuse");
     assert!(dmem(&data, &["remember", "zebra pinned certificate rotation note"], &[]).status.success());
-    let port = 20000 + (std::process::id() % 20000) as u16;
-    let mut server = Command::new(env!("CARGO_BIN_EXE_dmem"))
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let server = Command::new(env!("CARGO_BIN_EXE_dmem"))
         .args(["serve", "--addr", &format!("127.0.0.1:{port}")])
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -203,6 +227,7 @@ fn a_cli_run_beside_a_running_server_never_quarantines_the_servers_index() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
+    let server = KillOnDrop(server);
     let vdir = data.join("vectors").join("t");
     let start = Instant::now();
     while !dirty_marker(&vdir).exists() && start.elapsed() < Duration::from_secs(30) {
@@ -212,8 +237,7 @@ fn a_cli_run_beside_a_running_server_never_quarantines_the_servers_index() {
     assert!(dirty_marker(&vdir).exists(), "the server has the index open");
     let out = dmem(&data, &["recall", "zebra certificate"], &[]);
     let err = String::from_utf8_lossy(&out.stderr).to_string();
-    let _ = server.kill();
-    let _ = server.wait();
+    drop(server);
     let quarantined = std::fs::read_dir(data.join("vectors"))
         .unwrap()
         .filter_map(|e| e.ok())

@@ -84,8 +84,10 @@ fn debug_log(event: &str, hermes: bool, raw_stdin: &str, prompt: &str, first_tur
 pub fn session_start(hermes: bool, raw: bool) -> Result<()> {
     let (_, input) = read_stdin();
     let m = Memory::open()?;
-    let persona = m.persona().unwrap_or_default();
-    let reminders = m.reminders(5).unwrap_or_default();
+    let persona = m.persona();
+    // A failed persona means the server is unreachable or stalled: skip the second remote call.
+    let reminders = if persona.is_ok() { m.reminders(5).unwrap_or_default() } else { Default::default() };
+    let persona = persona.unwrap_or_default();
     // Raw consumers inject straight into a system prompt, so use the plain-markdown bootstrap
     // projection (no injection fence); hook-JSON consumers keep the fenced session block.
     let text = if raw {
@@ -105,7 +107,7 @@ pub fn session_start(hermes: bool, raw: bool) -> Result<()> {
 /// The session-start work-state line for the session's repository (the event's `cwd`, else
 /// the hook's own working directory); None outside a repository or with `DM_PROJECT=off`.
 fn work_state_line(v: Option<&serde_json::Value>) -> Option<String> {
-    if std::env::var(crate::project::PROJECT_ENV).is_ok_and(|p| ["off", "0", "none", "false"].iter().any(|o| p.trim().eq_ignore_ascii_case(o))) {
+    if crate::project::disabled() {
         return None;
     }
     let cwd = v.and_then(|v| v.get("cwd")).and_then(|c| c.as_str()).map(str::trim).filter(|c| !c.is_empty());
@@ -113,7 +115,7 @@ fn work_state_line(v: Option<&serde_json::Value>) -> Option<String> {
         Some(d) => std::path::PathBuf::from(d),
         None => std::env::current_dir().ok()?,
     };
-    crate::project::work_state(&dir).map(|w| w.line())
+    crate::project::work_state_within(&dir, std::time::Duration::from_secs(3)).map(|w| w.line())
 }
 
 /// Quiet window after which an unsaved session looks like uncaptured work worth nudging.
@@ -191,26 +193,11 @@ fn first_turn_from_hook_input(v: &serde_json::Value) -> bool {
         .unwrap_or(false)
 }
 
-/// UserPromptSubmit (Claude/Codex) / pre_llm_call (Hermes): recall relevant memory for the
-/// submitted prompt and append a save-discipline nudge when this session's work looks
-/// uncaptured. Claude/Codex put the prompt at top-level `prompt`; Hermes passes it as
-/// `extra.user_message` (is_first_turn is still captured for diagnostics). For Hermes the
-/// persona/protocols are NOT injected here; they live in SOUL.md (always-on system prompt).
-pub fn user_prompt_submit(arg: Option<String>, hermes: bool, raw: bool) -> Result<()> {
-    let (raw_in, input) = read_stdin();
-    let prompt = arg
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| input.as_ref().and_then(|v| prompt_from_hook_input(v, hermes)))
-        .unwrap_or_default();
-    // Hermes flags the first turn so the persona/recent block can ride pre_llm_call (its
-    // on_session_start hook cannot inject context). Diagnostic only - recall runs every turn.
-    let first_turn = hermes && input.as_ref().map(first_turn_from_hook_input).unwrap_or(false);
-    if prompt.trim().len() < 3 {
-        debug_log("user_prompt_submit", hermes, &raw_in, &prompt, first_turn, 0);
-        return Ok(());
-    }
+/// The recall blocks (graph recall + optional save nudge) for one prompt. Runs on a worker
+/// thread so `user_prompt_submit` can enforce a deadline; it opens its own memory handle.
+fn recall_blocks(prompt: &str, input: Option<&serde_json::Value>) -> Result<Vec<String>> {
     let mut m = Memory::open()?;
-    m.set_project(project_from_hook_input(input.as_ref()));
+    m.set_project(project_from_hook_input(input));
     let mut blocks: Vec<String> = Vec::new();
     // Persona/protocols are NOT injected here for Hermes: they live in SOUL.md (the always-on
     // system prompt, written by `dmem bootstrap --hermes`), so identity survives session resume
@@ -220,7 +207,7 @@ pub fn user_prompt_submit(arg: Option<String>, hermes: bool, raw: bool) -> Resul
     // Depth is env-dialable via DM_RECALL_EXPAND (default 1; 0 = plain recall).
     let depth = crate::config::recall_expand_depth();
     let plain = |what: &str| {
-        m.recall(&prompt, 6).unwrap_or_else(|e| {
+        m.recall(prompt, 6).unwrap_or_else(|e| {
             eprintln!("dmem hook: {what} recall failed ({e:#}); injecting nothing");
             Vec::new()
         })
@@ -232,8 +219,13 @@ pub fn user_prompt_submit(arg: Option<String>, hermes: bool, raw: bool) -> Resul
     let graph = if depth == 0 {
         crate::tools::RecallGraph { seeds: plain("plain"), riders: Vec::new(), links: Vec::new() }
     } else {
-        match m.recall_expanded_graph(&prompt, 6, depth) {
+        match m.recall_expanded_graph(prompt, 6, depth) {
             Ok(g) => g,
+            Err(e) if is_unreachable(&e) => {
+                // a second call to a server that did not answer only doubles the wait
+                eprintln!("dmem hook: the server is unreachable ({e:#}); injecting nothing");
+                crate::tools::RecallGraph { seeds: Vec::new(), riders: Vec::new(), links: Vec::new() }
+            }
             Err(e) => {
                 eprintln!("dmem hook: graph-expanded recall failed ({e:#}); falling back to plain recall");
                 crate::tools::RecallGraph { seeds: plain("fallback plain"), riders: Vec::new(), links: Vec::new() }
@@ -255,6 +247,62 @@ pub fn user_prompt_submit(arg: Option<String>, hermes: bool, raw: bool) -> Resul
             blocks.push(render::render_nudge());
         }
     }
+    Ok(blocks)
+}
+
+/// A transport failure that a second call to the same server cannot fix: connect or timeout.
+fn is_unreachable(e: &anyhow::Error) -> bool {
+    #[cfg(feature = "client")]
+    {
+        e.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some_and(|r| r.is_connect() || r.is_timeout()))
+    }
+    #[cfg(not(feature = "client"))]
+    {
+        let _ = e;
+        false
+    }
+}
+
+/// UserPromptSubmit (Claude/Codex) / pre_llm_call (Hermes): recall relevant memory for the
+/// submitted prompt and append a save-discipline nudge when this session's work looks
+/// uncaptured. Claude/Codex put the prompt at top-level `prompt`; Hermes passes it as
+/// `extra.user_message` (is_first_turn is still captured for diagnostics). For Hermes the
+/// persona/protocols are NOT injected here; they live in SOUL.md (always-on system prompt).
+pub fn user_prompt_submit(arg: Option<String>, hermes: bool, raw: bool) -> Result<()> {
+    let (raw_in, input) = read_stdin();
+    let prompt = arg
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| input.as_ref().and_then(|v| prompt_from_hook_input(v, hermes)))
+        .unwrap_or_default();
+    // Hermes flags the first turn so the persona/recent block can ride pre_llm_call (its
+    // on_session_start hook cannot inject context). Diagnostic only - recall runs every turn.
+    let first_turn = hermes && input.as_ref().map(first_turn_from_hook_input).unwrap_or(false);
+    if prompt.trim().len() < 3 {
+        debug_log("user_prompt_submit", hermes, &raw_in, &prompt, first_turn, 0);
+        return Ok(());
+    }
+    // The host kills the hook at ~8s, so a REMOTE recall runs on a worker with a deadline and an
+    // unreachable server injects nothing instead of stalling every prompt. A local (embedded)
+    // recall has no network to wait on, and its first run may need longer to load the model.
+    let blocks = if crate::config::server_link().is_some() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let (prompt, input) = (prompt.clone(), input.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(recall_blocks(&prompt, input.as_ref()));
+            });
+        }
+        match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(r) => r?,
+            Err(_) => {
+                eprintln!("dmem hook: recall timed out; injecting nothing");
+                debug_log("user_prompt_submit", hermes, &raw_in, &prompt, first_turn, 0);
+                return Ok(());
+            }
+        }
+    } else {
+        recall_blocks(&prompt, input.as_ref())?
+    };
     let text = blocks.join("\n");
     debug_log("user_prompt_submit", hermes, &raw_in, &prompt, first_turn, text.len());
     emit("UserPromptSubmit", &text, hermes, raw);
