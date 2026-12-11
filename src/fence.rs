@@ -113,7 +113,7 @@ mod tests {
     impl Scratch {
         fn new() -> Scratch {
             let n = N.fetch_add(1, Ordering::SeqCst);
-            let d = std::env::temp_dir().join(format!("dmfence-{}-{n}", std::process::id()));
+            let d = crate::testutil::tmp_path(&format!("fence-{n}"));
             let _ = std::fs::remove_dir_all(&d);
             std::fs::create_dir_all(&d).unwrap();
             // the temporary directory itself may be a symlink (macOS): work in its real path

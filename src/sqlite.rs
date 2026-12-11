@@ -1147,8 +1147,14 @@ impl MemoryStore for SqliteStore {
         // in Rust rather than a recursive CTE so the dynamic seed set and caps stay simple and the
         // graph can never run away.
         use std::collections::HashSet;
+        // an invisible seed answers exactly like a missing one: its edges are never read
+        let mut frontier: Vec<String> = Vec::new();
+        for s in seeds {
+            if !frontier.contains(s) && self.scope_visible(s)? {
+                frontier.push(s.clone());
+            }
+        }
         let mut visited: HashSet<String> = seeds.iter().cloned().collect();
-        let mut frontier: Vec<String> = seeds.to_vec();
         let mut out: Vec<String> = Vec::new();
         let mut stmt = self.conn.prepare(
             "SELECT to_uri FROM edges WHERE from_uri=?1 UNION SELECT from_uri FROM edges WHERE to_uri=?1",
@@ -1273,15 +1279,13 @@ mod tests {
     use super::*;
     use crate::entry::{make_uri, now_ms};
 
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-
     fn mem_store() -> SqliteStore {
         // unique path per call so parallel tests never share a file (WAL lock otherwise)
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("dmtest-{}-{}-{}", std::process::id(), now_ms(), n));
+        let dir = crate::testutil::tmp_dir("test");
         std::fs::create_dir_all(&dir).unwrap();
-        SqliteStore::open(&dir.join("t.db")).unwrap()
+        let store = SqliteStore::open(&dir.join("t.db")).unwrap();
+        crate::testutil::keep(dir);
+        store
     }
 
     fn mk(kind: Kind, ns: &str, title: &str, body: &str) -> Entry {
@@ -1612,8 +1616,7 @@ mod tests {
 
     #[test]
     fn migrates_v0_soft_close_to_bitemporal() {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("dmmig-{}-{}-{}", std::process::id(), now_ms(), n));
+        let dir = crate::testutil::tmp_dir("mig");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.db");
         // hand-build a v0 (pre-bitemporal) db: one live row, one soft-closed row
@@ -2091,8 +2094,7 @@ mod tests {
         // Regression for the 0.3.2 release-gate catch: a bitemporal (user_version=1) db - i.e.
         // PRODUCTION - returns early from migrate(), so the scope ALTER must live OUTSIDE that
         // gate or existing deployments break on first read after upgrade.
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("dmv1s-{}-{}-{}", std::process::id(), now_ms(), n));
+        let dir = crate::testutil::tmp_dir("v1s");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.db");
         {
@@ -2585,11 +2587,12 @@ mod tests {
 
     /// Two connections on one tenant file, as a second process or a replication sidecar has.
     fn two_stores() -> (SqliteStore, SqliteStore) {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("dmtest-tx-{}-{}-{}", std::process::id(), now_ms(), n));
+        let dir = crate::testutil::tmp_dir("test-tx");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.db");
-        (SqliteStore::open(&path).unwrap(), SqliteStore::open(&path).unwrap())
+        let pair = (SqliteStore::open(&path).unwrap(), SqliteStore::open(&path).unwrap());
+        crate::testutil::keep(dir);
+        pair
     }
 
     // P0-1: a transaction takes the write lock at BEGIN (IMMEDIATE), not at its first write. While

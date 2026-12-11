@@ -1,8 +1,9 @@
-# A vector directory whose creation was interrupted (next patch)
+# A vector directory whose creation was interrupted
 
-Status: designed, not built. Found on a live deployment on 19-11-2026 (dmem 0.4.2); 0.5.4 has the
-same behaviour. Branch `fix/unflushed-vector-dir`. Build and gate after the demo freeze, on the
-Lead's go.
+Status: built in 0.5.6 (commit 3b0efea, "rebuild a vector directory whose creation was
+interrupted"; test `an_index_directory_whose_creation_was_interrupted_is_moved_aside_and_rebuilt`).
+Found on a live deployment on 19-11-2026 (dmem 0.4.2); 0.5.4 had the same behaviour. The text below
+is the original design and diagnosis.
 
 ## What happened
 

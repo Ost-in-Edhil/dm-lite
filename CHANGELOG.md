@@ -3,6 +3,24 @@
 Notable changes to dm-lite (`dmem`). Releases up to and including 0.3.6 are
 described on [GitHub Releases](https://github.com/Ost-in-Edhil/dm-lite/releases).
 
+## 0.5.8 - 2026-12-01
+
+0.5.7 was built but never signed or published; 0.5.8 carries everything in it.
+
+- An agent-labelled token (`--agent`, `DM_TOKEN_<T>__<A>`) is refused persona and protocol import (any namespace, over `/import`, MCP and the engine) and the batch `reindex_links` / `reindex_mentions`, even when it is full tenant (#42). This includes a persona imported into the agent's own `agents/<self>/` tree: persona is governance, so a labelled agent cannot set it. Unlabelled full-tenant tokens are unchanged; deployments that import personas through a labelled token must use an unlabelled operator token.
+- `dmem admin add --adapter` (and `POST /admin/tenant` with `adapter`) with no `--scope-read` is refused unless `--adapter-uncapped` is given; the mint output shows the read cap, or `uncapped` (#42).
+- `dmem recall --explain "query"` explains one recall: each candidate of the keyword and vector pools with its keyword rank and -bm25, vector rank and cosine, whether the relevance floor kept it and why not if dropped, its RRF score and final rank. New `POST /recall_explain` route (the `/recall` body, the same reader gates; `/recall` is unchanged). Against an older server the client reports that it does not serve `/recall_explain` yet.
+- Skill records can only be written by the operator via `dmem skills import`: the MCP `remember` tool refuses `kind=skill` for every identity, and a write-restricted token is refused a skill record over `/import`. `dmem skills sync` projects only skills in the skills namespace with global scope, never a title that more than one record carries, and never through a symlink. Skill import now needs an operator token (full tenant, no agent label, so an agent-labelled token is refused), names containing ':' are no longer accepted, and a symlinked per-skill directory is skipped by sync.
+- Session start now bounds the whole block (the index record first, a titles-only list for what does not fit, every persona/protocol record listed), the per-prompt recall block is capped before the save nudge is appended, and `/persona` accepts an optional `limit`. Roll the server first: a new client against an old server still gets the top 5 per kind, and warns on stderr when it sees exactly 5.
+- The release build record is checked before a package is made: `build-release-container.sh` takes the commit and the library hash before the build and writes `bin <sha256>` for the binary too; `package-release.sh` refuses a binary with no `BUILD` beside it, or whose `BUILD` lacks a `bin` line or names another binary. A binary built by hand is packaged only with `--hand-build` (a warning; its commit, library and binary are not verified).
+- `package-release.sh --hand-build` without a `BUILD` record writes a `HAND-BUILD` text file beside the archive (not inside it, not in `SHA256SUMS`) that says the archive is not a container build; a container build removes a stale one.
+- A DM_ADMIN_TOKEN value that an earlier rotation revoked stays revoked (with a warning at start); bringing it back needs `DM_ADMIN_TOKEN_ALLOW_ROTATE_BACK=1`, which never revives an operator-revoked value.
+
+### Known behaviour
+
+- After an index rebuild, near-tied records can change rank, in every version. Four independent rebuilds of one clean-stopped backup (two by 0.4.2, two by 0.5.6) gave the same five records for a test query, with ranks 3 and 4 swapping between two rebuilds of the same version.
+- Two limits of that check: a difference seen on 24-11 (509 records, a set difference and not a rank swap) did not reproduce on older data (474 records); it is explained as a long-lived, incrementally built index against a freshly rebuilt one, or one rebuild against another, which is consistent with the data but not proven on it. And no code difference in the unscoped recall path is named except `project::boost`, which is 1.0 unless the request carries the `X-DM-Project` header and the record carries a matching `project:` tag.
+
 ## 0.5.6 - 2026-11-24
 
 ### Security
@@ -165,9 +183,10 @@ described on [GitHub Releases](https://github.com/Ost-in-Edhil/dm-lite/releases)
   `cargo audit` still reports is the four `zip` 1.1.4 advisories already accepted (RUSTSEC-2026-0367,
   -0368, -0369, -0429: candle never extracts an archive) and four unmaintained-crate warnings
   (number_prefix, paste, rustls-pemfile, unsafe-libyaml).
-- **`dmem doctor` shows control characters in a client certificate's subject and issuer as `?`.**
-  The names are whatever the certificate's issuer wrote; a terminal escape sequence or a newline
-  in one could otherwise rewrite what `doctor` prints.
+- **`dmem doctor` shows control and format characters in a client certificate's subject and
+  issuer as `?`.** The names are whatever the certificate's issuer wrote; a terminal escape
+  sequence or a newline, or an invisible format character (a bidi override that reorders the
+  line, a zero-width mark), could otherwise rewrite what `doctor` prints.
 
 ### Fixed
 

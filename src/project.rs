@@ -549,7 +549,7 @@ mod tests {
 
     #[test]
     fn file_context_resolves_root_relative_paths_and_new_files() {
-        let base = std::env::temp_dir().join(format!("dmfilectx-{}-{}", std::process::id(), crate::entry::now_ms()));
+        let base = crate::testutil::tmp_dir("filectx");
         let repo = base.join("Repo");
         std::fs::create_dir_all(repo.join("deploy/stack")).unwrap();
         let git = |args: &[&str]| Command::new("git").arg("-C").arg(&repo).args(args).output().map(|o| o.status.success()).unwrap_or(false);
@@ -608,7 +608,7 @@ mod tests {
 
     #[test]
     fn a_touched_but_unchanged_file_is_not_dirty() {
-        let base = std::env::temp_dir().join(format!("dmtouch-{}-{}", std::process::id(), crate::entry::now_ms()));
+        let base = crate::testutil::tmp_dir("touch");
         let repo = base.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         let g = |args: &[&str]| Command::new("git").arg("-C").arg(&repo).args(args)
@@ -631,7 +631,7 @@ mod tests {
 
     #[test]
     fn work_state_reads_a_real_repository() {
-        let base = std::env::temp_dir().join(format!("dmwork-{}-{}", std::process::id(), crate::entry::now_ms()));
+        let base = crate::testutil::tmp_dir("work");
         let (remote, repo) = (base.join("remote.git"), base.join("repo"));
         std::fs::create_dir_all(&repo).unwrap();
         let g = |dir: &Path, args: &[&str]| Command::new("git").arg("-C").arg(dir).args(args)
@@ -661,7 +661,7 @@ mod tests {
     // by its short name is an option, and rev-list truncates that file.
     #[test]
     fn a_branch_named_like_an_option_is_counted_and_writes_nothing() {
-        let base = std::env::temp_dir().join(format!("dmrefopt-{}-{}", std::process::id(), crate::entry::now_ms()));
+        let base = crate::testutil::tmp_dir("refopt");
         let repo = base.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         let target = base.join("plan.txt");
@@ -689,7 +689,7 @@ mod tests {
     #[test]
     fn a_hostile_repository_config_runs_no_command() {
         use std::os::unix::fs::PermissionsExt;
-        let base = std::env::temp_dir().join(format!("dmfsmon-{}-{}", std::process::id(), crate::entry::now_ms()));
+        let base = crate::testutil::tmp_dir("fsmon");
         let repo = base.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         let script = |name: &str, body: &str| {
@@ -731,7 +731,7 @@ mod tests {
 
     #[test]
     fn detects_a_real_repository_and_none_outside_one() {
-        let base = std::env::temp_dir().join(format!("dmproject-{}-{}", std::process::id(), crate::entry::now_ms()));
+        let base = crate::testutil::tmp_dir("project");
         let (repo, plain) = (base.join("repo"), base.join("plain"));
         std::fs::create_dir_all(&repo).unwrap();
         std::fs::create_dir_all(&plain).unwrap();

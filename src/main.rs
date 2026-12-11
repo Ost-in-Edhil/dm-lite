@@ -8,6 +8,10 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use tools::Memory;
 
+#[cfg(test)]
+#[path = "testutil.rs"]
+mod testutil;
+
 /// The default template set, embedded so `dmem template export` is self-contained.
 const TPL_FILES: &[(&str, &str)] = &[
     ("README.md", include_str!("../templates/README.md")),
@@ -159,6 +163,11 @@ enum Cmd {
         /// by the per-prompt hook; recall for a human should not lose the detail mid-sentence.
         #[arg(long)]
         full: bool,
+        /// Explain the recall instead of printing hits: every candidate of both pools with its
+        /// keyword and vector ranks and scores, whether the relevance floor kept it and why not,
+        /// and its final rank. Whole-tenant; ignores --expand, --as-of, --valid-at and --full.
+        #[arg(long)]
+        explain: bool,
     },
     /// Show recent high-importance memory.
     Recent {
@@ -434,9 +443,12 @@ enum AdminCmd {
         #[arg(long = "scope-write")]
         scope_write: Option<String>,
         /// Adapter token: trusted to assert the reader's scope set per request
-        /// (X-DM-Scopes / X-DM-Write-Scope headers).
+        /// (X-DM-Scopes / X-DM-Write-Scope headers). It needs --scope-read (its cap).
         #[arg(long)]
         adapter: bool,
+        /// With --adapter and no --scope-read: an uncapped adapter (any scope the request names).
+        #[arg(long = "adapter-uncapped")]
+        adapter_uncapped: bool,
     },
     /// List tenants and live token counts.
     List,
@@ -487,6 +499,48 @@ enum HookCmd {
     SessionEnd,
     /// PreToolUse (edit tools): inject what memory holds about the file about to change.
     PreToolUse,
+}
+
+/// `recall --explain`: a header with the mode, embedder and floor, then one line per candidate.
+/// The read cap a minted token shows: its scope list, or 'uncapped' for an adapter with none.
+fn read_cap(scope_read: &[String], adapter: bool) -> String {
+    if adapter && scope_read.is_empty() {
+        "uncapped".into()
+    } else {
+        format!("[{}]", scope_read.join(", "))
+    }
+}
+
+fn print_explain(ex: &tools::RecallExplain) {
+    println!(
+        "mode {}  embedder {}  floor {}  abs cosine {}  abs keyword {}  rel ratio {}  pool {} (keyword {}, vector {})",
+        ex.mode,
+        ex.embedder,
+        if ex.floor_enabled { "on" } else { "off" },
+        ex.abs_cosine,
+        ex.abs_keyword,
+        ex.rel_ratio,
+        ex.pool,
+        ex.keyword_hits,
+        ex.vector_hits
+    );
+    println!("{:>5}  {:<18} {:<18} {:<8} title", "final", "keyword rank/-bm25", "vector rank/cosine", "state");
+    for h in &ex.hits {
+        let kw = match (h.kw_rank, h.kw_score) {
+            (Some(r), Some(s)) => format!("{r}/{s:.3}"),
+            (Some(r), None) => format!("{r}/-"),
+            _ => "-".to_string(),
+        };
+        let vec = match (h.vec_rank, h.cosine) {
+            (Some(r), Some(c)) => format!("{r}/{c:.3}"),
+            _ => "-".to_string(),
+        };
+        let fin = h.final_rank.map_or("-".to_string(), |r| r.to_string());
+        let state = if h.final_rank.is_some() { "kept" } else { "dropped" };
+        let title: String = h.title.chars().take(60).collect();
+        let reason = if h.drop_reason.is_empty() { String::new() } else { format!("  [{}]", h.drop_reason) };
+        println!("{fin:>5}  {kw:<18} {vec:<18} {state:<8} {title}{reason}");
+    }
 }
 
 fn main() {
@@ -565,9 +619,13 @@ fn run() -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Recall { query, limit, as_of, valid_at, expand, full } => {
+        Cmd::Recall { query, limit, as_of, valid_at, expand, full, explain } => {
             let q = query.join(" ");
             let m = Memory::open_in_project()?;
+            if explain {
+                print_explain(&m.recall_explain(&q, limit)?);
+                return Ok(());
+            }
             let graph = if as_of.is_some() || valid_at.is_some() {
                 let now = entry::now_ms();
                 let sys = as_of.unwrap_or(now);
@@ -777,7 +835,7 @@ fn run() -> Result<()> {
                 };
                 let fkey = config::import_manifest_key(&f.canonicalize().unwrap_or_else(|_| f.clone()).display().to_string());
                 let fhash = config::sha256_hex_bytes(text.as_bytes());
-                if !force && manifest.get(&fkey) == Some(&fhash) {
+                if import_unchanged(&manifest, &fkey, &fhash, force) {
                     unchanged += 1;
                     continue;
                 }
@@ -882,16 +940,24 @@ fn run() -> Result<()> {
             })?;
             let rc = client::RemoteClient::new(link)?;
             match a {
-                AdminCmd::Add { tenant, label, display, agent, scope_read, scope_write, adapter } => {
-                    let (t, tok) =
-                        rc.admin_add(&tenant, &label, &display, agent.as_deref(), &scope_read, scope_write.as_deref(), adapter)?;
+                AdminCmd::Add { tenant, label, display, agent, scope_read, scope_write, adapter, adapter_uncapped } => {
+                    let (t, tok) = rc.admin_add(
+                        &tenant,
+                        &label,
+                        &display,
+                        agent.as_deref(),
+                        &scope_read,
+                        scope_write.as_deref(),
+                        adapter,
+                        adapter_uncapped,
+                    )?;
                     let scoped = !scope_read.is_empty() || scope_write.is_some() || adapter;
                     match (&agent, scoped) {
                         (Some(a), false) => println!("created tenant '{t}' (token agent: {a}). one-time token (save it now, shown once):"),
                         (None, false) => println!("created tenant '{t}'. one-time token (save it now, shown once):"),
                         (_, true) => println!(
-                            "minted scope-bound token for tenant '{t}' (read: [{}], write: {}, adapter: {adapter}). one-time token (save it now, shown once):",
-                            scope_read.join(", "),
+                            "minted scope-bound token for tenant '{t}' (read: {}, write: {}, adapter: {adapter}). one-time token (save it now, shown once):",
+                            read_cap(&scope_read, adapter),
                             scope_write.as_deref().map(|s| if s.is_empty() { "'' (global)" } else { s }.to_string()).unwrap_or_else(|| "none (read-only)".into()),
                         ),
                     }
@@ -942,6 +1008,11 @@ fn run() -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// True when the manifest already holds this exact content hash for the file (and not --force).
+fn import_unchanged(manifest: &std::collections::HashMap<String, String>, key: &str, hash: &str, force: bool) -> bool {
+    !force && manifest.get(key).map(|h| h == hash).unwrap_or(false)
 }
 
 /// Recursively collect `.md` files under `dir`, skipping hidden dirs (e.g. `.obsidian`).
@@ -1191,6 +1262,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mint_output_shows_the_adapter_cap() {
+        assert_eq!(read_cap(&[], true), "uncapped");
+        assert_eq!(read_cap(&["room:a".into()], true), "[room:a]");
+        assert_eq!(read_cap(&[], false), "[]");
+    }
+
+    #[test]
     fn scope_flag_is_global_and_keeps_an_empty_value() {
         let cli = Cli::try_parse_from(["dmem", "remember", "a note", "--scope", "room:x"]).unwrap();
         assert_eq!(cli.scope.as_deref(), Some("room:x"), "accepted after the subcommand");
@@ -1198,5 +1276,51 @@ mod tests {
         assert_eq!(cli.scope.as_deref(), Some(""), "'' is a deliberate global write, not unset");
         let cli = Cli::try_parse_from(["dmem", "remember", "a note"]).unwrap();
         assert!(cli.scope.is_none());
+    }
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let d = crate::testutil::tmp_path(&format!("em-import-{name}"));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn import_manifest_skips_unchanged_and_reimports_changed() {
+        let mut m = std::collections::HashMap::new();
+        let h1 = config::sha256_hex_bytes(b"one");
+        assert!(!import_unchanged(&m, "k", &h1, false), "never imported");
+        m.insert("k".to_string(), h1.clone());
+        assert!(import_unchanged(&m, "k", &h1, false), "same content is skipped");
+        assert!(!import_unchanged(&m, "k", &config::sha256_hex_bytes(b"two"), false), "changed content re-imports");
+        assert!(!import_unchanged(&m, "k", &h1, true), "--force re-imports");
+        assert!(!import_unchanged(&m, "other", &h1, false), "another key is not skipped");
+    }
+
+    #[test]
+    fn infer_record_kind_namespace_and_title() {
+        let root = std::path::Path::new("/v");
+        let (k, ns, t, b) = infer_record(root, &root.join("My Area/Sub/n.md"), "intro\n# Real Title\nbody");
+        assert_eq!((k, ns.as_str(), t.as_str()), (entry::Kind::Memory, "resources/my-area/sub", "Real Title"));
+        assert!(b.contains("body"));
+        let (k, ns, t, _) = infer_record(root, &root.join("plain-note.md"), "no heading");
+        assert_eq!((k, ns.as_str(), t.as_str()), (entry::Kind::Memory, "resources/notes", "plain-note"), "root file, filename title");
+    }
+
+    #[test]
+    fn collect_md_walks_nested_md_only_and_skips_hidden_dirs() {
+        let d = tmp("walk");
+        for f in ["a.md", "b.txt", "sub/deep/c.md", "sub/d.MD", ".obsidian/x.md", "sub/.hid/y.md"] {
+            let p = d.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "x").unwrap();
+        }
+        // "sub/d.MD" is excluded on purpose: collect_md matches the extension case-sensitively (existing behaviour).
+        let mut v = Vec::new();
+        collect_md(&d, &mut v).unwrap();
+        let mut got: Vec<String> = v.iter().map(|p| p.strip_prefix(&d).unwrap().to_string_lossy().into_owned()).collect();
+        got.sort();
+        assert_eq!(got, ["a.md", "sub/deep/c.md"]);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

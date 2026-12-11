@@ -53,9 +53,21 @@ pub struct Loaded {
 }
 
 /// The names in a certificate are whatever its issuer wrote; `dmem doctor` prints them, so a
-/// control character (a terminal escape sequence, a newline) is shown as `?`.
+/// control character (a terminal escape sequence, a newline) or an invisible format character
+/// (a bidi override that reorders the line, a zero-width mark) is shown as `?`.
 fn printable(s: &str) -> String {
-    s.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
+    s.chars().map(|c| if c.is_control() || is_format(c) { '?' } else { c }).collect()
+}
+
+/// Unicode format characters (category Cf) that change how text is laid out or hide in it:
+/// soft hyphen, Arabic letter mark, Mongolian vowel separator, zero-width and directional marks
+/// the line and paragraph separators (U+2028-2029, not control characters) and the bidi
+/// embeddings, overrides and isolates (U+200B-200F, U+202A-202E, U+2060-206F),
+/// the byte order mark, the interlinear annotation marks and the tag characters.
+fn is_format(c: char) -> bool {
+    matches!(c as u32,
+        0x00AD | 0x061C | 0x180E | 0x200B..=0x200F | 0x2028..=0x2029 | 0x202A..=0x202E | 0x2060..=0x206F | 0xFEFF
+        | 0xFFF9..=0xFFFB | 0xE0001 | 0xE0020..=0xE007F)
 }
 
 /// Read a certificate's public fields from its DER.
@@ -286,7 +298,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn tmpdir(tag: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("dmcc-{tag}-{}-{}", std::process::id(), crate::entry::now_ms()));
+        let d = crate::testutil::tmp_path(&format!("cc-{tag}"));
         std::fs::create_dir_all(&d).unwrap();
         d
     }
@@ -573,12 +585,17 @@ pub(crate) mod tests {
     fn doctor_shows_control_characters_in_a_certificate_name_as_question_marks() {
         let d = tmpdir("ctl");
         let ca = ca("dmem client CA");
-        let (c, k) = leaf(&ca, "laptop\u{1b}[2J\nspoof", vec![ExtendedKeyUsagePurpose::ClientAuth], (2026, 2028));
+        let (c, k) = leaf(&ca, "laptop\u{1b}[2J\nspoof\u{202e}", vec![ExtendedKeyUsagePurpose::ClientAuth], (2026, 2028));
         let (cp, kp) = files(&d, "ctl", &c, &k);
         let r = report(cp.to_str(), kp.to_str(), NOW);
         assert!(!r.line.chars().any(|ch| ch.is_control()), "{:?}", r.line);
-        assert!(r.line.contains("laptop?[2J?spoof"), "{:?}", r.line);
+        assert!(r.line.contains("laptop?[2J?spoof?"), "{:?}", r.line);
+        assert!(!r.line.contains('\u{202e}'));
         assert_eq!(printable("a\tb\u{7f}c"), "a?b?c");
+        // format characters: a right-to-left override and a zero-width space would reorder or hide text
+        assert_eq!(printable("ab\u{202e}cd\u{200b}e\u{2066}f\u{feff}"), "ab?cd?e?f?");
+        assert_eq!(printable("ab\u{2028}cd\u{2029}e"), "ab?cd?e", "line and paragraph separators are not control characters");
+        assert_eq!(printable("Zo\u{eb} \u{5d0}\u{5d1} caf\u{e9}"), "Zo\u{eb} \u{5d0}\u{5d1} caf\u{e9}", "ordinary letters, also right-to-left ones, are kept");
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -278,6 +278,9 @@ fn call_tool(mem: &Memory, name: &str, args: &Value) -> std::result::Result<Stri
             } else {
                 let kind = crate::entry::Kind::from_str(kind_str)
                     .ok_or_else(|| format!("unknown kind: {kind_str}"))?;
+                if kind == crate::entry::Kind::Skill {
+                    return Err(format!("{} (use `dmem skills import`)", crate::tools::SKILL_RECORDS_ARE_SET_BY_THE_OPERATOR));
+                }
                 let title = if s(args, "title").is_empty() { crate::tools::first_line(text) } else { s(args, "title").to_string() };
                 mem.import_record(kind, ns, &title, text).map_err(|e| e.to_string())?
             };
@@ -524,16 +527,17 @@ mod tests {
     use super::*;
     use crate::sqlite::SqliteStore;
     use crate::tools::LocalMemory;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    /// A cheap local Memory over a private temp store (no env, no model load via for_test).
-    fn test_mem() -> Memory {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("dmmcp-{}-{}-{}", std::process::id(), crate::entry::now_ms(), n));
+    /// A cheap local memory over a private temp store (no env, no model load via for_test).
+    fn test_local() -> LocalMemory {
+        let dir = crate::testutil::tmp_dir("mcp");
         std::fs::create_dir_all(&dir).unwrap();
-        Memory::Local(LocalMemory::for_test(SqliteStore::open(&dir.join("t.db")).unwrap()))
+        let store = SqliteStore::open(&dir.join("t.db")).unwrap();
+        crate::testutil::keep(dir);
+        LocalMemory::for_test(store)
+    }
+
+    fn test_mem() -> Memory {
+        Memory::Local(test_local())
     }
 
     #[test]
@@ -669,6 +673,20 @@ mod tests {
         assert!(linked["result"]["content"][0]["text"].as_str().unwrap().contains("linked"));
         let links = handle(&mem, &None, &json!({"id":3,"method":"tools/call","params":{"name":"links","arguments":{"uri":a}}})).unwrap();
         assert!(links["result"]["content"][0]["text"].as_str().unwrap().contains(b));
+    }
+
+    #[test]
+    fn remember_with_kind_skill_is_refused_for_every_identity() {
+        let full = test_mem();
+        let mut local = test_local();
+        local.set_scope_context(Some(""), Some(vec!["room:a".into()]));
+        let restricted = Memory::Local(local);
+        let args = json!({"text": "planted skill", "title": "Planted", "kind": "skill", "namespace": "agent/skills"});
+        for mem in [&full, &restricted] {
+            let err = call_tool(mem, "remember", &args).unwrap_err();
+            assert!(err.contains("set by the operator"), "{err}");
+            assert!(mem.as_local().skills_all(100).unwrap().is_empty(), "nothing stored");
+        }
     }
 
     #[test]

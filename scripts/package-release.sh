@@ -3,7 +3,7 @@
 # install all unpack, made the same way every time. Run by hand on the release machine, on a
 # clean checkout of the commit to be tagged, after the gate (docs/releasing.md).
 #
-#   scripts/package-release.sh --binary DMEM --lib LIBZVEC_C_API [--out DIR]
+#   scripts/package-release.sh --binary DMEM --lib LIBZVEC_C_API [--out DIR] [--hand-build]
 #   scripts/package-release.sh --write-notice
 #
 # It packages a binary that is already built; it never builds. docs/releasing.md has the
@@ -19,7 +19,15 @@
 #
 #   LICENSE NOTICE README.md THIRD-PARTY-aws-lc.txt THIRD_PARTY_LICENSES.md dmem libzvec_c_api.so
 #
+# --hand-build packages a binary built outside the container, which has no BUILD record: the
+# archive is then made with a warning that its commit, library and binary are not verified, and
+# HAND-BUILD beside it says so.
+# Without the flag the missing BUILD is a refusal.
+#
 # It refuses to package
+#   - a binary with no BUILD record beside it (<dir>/../BUILD, as build-release-container.sh
+#     writes it) unless --hand-build, or a BUILD whose commit, lib or bin does not match
+#     HEAD, --lib, or the binary's sha256;
 #   - a dirty git tree (untracked files included), a version with no CHANGELOG section, a
 #     Cargo.lock that does not carry the version, or a tag that is on another commit;
 #   - a binary that is not a Linux x86_64 ELF, whose RUNPATH is anything but
@@ -81,7 +89,7 @@ need_cargo_about() {
         fail "cargo-about is '$v'; the notice is made with cargo-about $CARGO_ABOUT_VERSION"
 }
 
-BINARY= LIB= OUT= WRITE_NOTICE=
+BINARY= LIB= OUT= WRITE_NOTICE= HAND_BUILD=
 while [[ $# -gt 0 ]]; do
     case $1 in
         --binary) [[ $# -ge 2 ]] || fail "--binary needs a file"; BINARY=$2; shift 2 ;;
@@ -91,6 +99,7 @@ while [[ $# -gt 0 ]]; do
         --out) [[ $# -ge 2 ]] || fail "--out needs a directory"; OUT=$2; shift 2 ;;
         --out=*) OUT=${1#*=}; shift ;;
         --write-notice) WRITE_NOTICE=1; shift ;;
+        --hand-build) HAND_BUILD=1; shift ;;
         -h|--help) sed -n '2,/^set /p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) fail "unknown argument $1 (see --help)" ;;
     esac
@@ -102,7 +111,7 @@ trap 'rm -rf "$work"; [[ -z ${ARCHIVE:-} ]] || rm -f "$ARCHIVE.part"' EXIT
 # --- the notice, on request: generate it where the whole crate set is in the cargo cache ----
 
 if [[ -n $WRITE_NOTICE ]]; then
-    [[ -z $BINARY && -z $LIB && -z $OUT ]] || fail "--write-notice takes no other argument"
+    [[ -z $BINARY && -z $LIB && -z $OUT && -z $HAND_BUILD ]] || fail "--write-notice takes no other argument"
     need_cargo_about
     notice "$work/THIRD_PARTY_LICENSES.md"
     cp "$work/THIRD_PARTY_LICENSES.md" THIRD_PARTY_LICENSES.md
@@ -165,15 +174,24 @@ cmp -s "$work/THIRD_PARTY_LICENSES.md" THIRD_PARTY_LICENSES.md ||
 
 # --- the binary against the build that made it ---------------------------------
 
-# build-release-container.sh writes BUILD (commit + lib hash) beside release/; the binary is <out>/release/dmem.
+# build-release-container.sh writes BUILD (commit, lib and bin sha256) beside release/; the binary is <out>/release/dmem.
 build_file=$(dirname "$BINARY")/../BUILD
+build_field() { sed -n "s/^$1 //p" "$build_file"; }
 if [[ -f $build_file ]]; then
-    [[ $(sed -n 's/^commit //p' "$build_file") == "$SHA" ]] ||
-        fail "$BINARY was built at commit $(sed -n 's/^commit //p' "$build_file"), not HEAD $SHA: rebuild it"
-    [[ $(sed -n 's/^lib //p' "$build_file") == "$(sha256sum "$LIB" | cut -d ' ' -f 1)" ]] ||
+    [[ $(build_field commit) == "$SHA" ]] ||
+        fail "$BINARY was built at commit $(build_field commit), not HEAD $SHA: rebuild it"
+    [[ $(build_field lib) == "$(sha256sum "$LIB" | cut -d ' ' -f 1)" ]] ||
         fail "--lib is not the library $BINARY was built with (hash differs from $build_file)"
+    [[ -n $(build_field bin) ]] || fail "$build_file has no bin line: rebuild $BINARY with scripts/build-release-container.sh"
+    [[ $(build_field bin) == "$(sha256sum "$BINARY" | cut -d ' ' -f 1)" ]] ||
+        fail "$BINARY is not the binary $build_file records (sha256 differs): rebuild it"
+    record_note="$build_file (commit, lib and binary checked)"
+elif [[ -n $HAND_BUILD ]]; then
+    echo "package-release: WARNING: --hand-build: no BUILD file beside $BINARY; its commit, library and binary are NOT verified" >&2
+    record_note="none (--hand-build): commit, library and binary NOT verified"
+    hand_build_file=1
 else
-    echo "package-release: WARNING: no BUILD file beside $BINARY; its commit and library are NOT verified (hand build)" >&2
+    fail "no BUILD file beside $BINARY: build it with scripts/build-release-container.sh, or pass --hand-build for a binary built outside the container"
 fi
 
 # --- stage ---------------------------------------------------------------------
@@ -255,6 +273,17 @@ $odd"
     sha256sum "$NAME.tar.gz"
 ) >"$OUT/SHA256SUMS"
 printf '%s\n' "$SHA" >"$OUT/COMMIT"
+# A hand build says so in a file beside the archive, not inside it. Any other run removes a HAND-BUILD
+# an earlier run left in OUT: the archive is refused above, the other outputs are overwritten.
+if [[ -n ${hand_build_file:-} ]]; then
+    printf '%s\n' \
+        "HAND BUILD: commit, library and binary of $NAME.tar.gz were NOT verified against a build record." \
+        "Built outside scripts/build-release-container.sh; do not publish as a reproducible container build." \
+        >"$OUT/HAND-BUILD"
+    record_note+=" (file: $OUT/HAND-BUILD)"
+else
+    rm -f "$OUT/HAND-BUILD"
+fi
 bin_sha=$(sha256sum "$stage/dmem" | cut -d ' ' -f 1)
 
 comment=${COMMENT_FORMAT/'%s'/$NAME.tar.gz}
@@ -266,6 +295,7 @@ package-release: done
   archive       $ARCHIVE
   sums          $OUT/SHA256SUMS
   commit        $OUT/COMMIT ($SHA)
+  build record  $record_note
   binary sha256 $bin_sha
   version       $reported
 

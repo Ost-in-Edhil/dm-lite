@@ -78,7 +78,7 @@ A **read-restricted global writer** (an adapter promoting with `''`, or a scoped
 
 - `guard_edge_endpoints(from, to)`: for a write-restricted or agent-labelled identity, both endpoints must be visible (the E4 `get`). An invisible endpoint reads as not found. A write-restricted identity also needs one endpoint that is wholly its own (`wholly_in_scope`): at least one live row, and every live row in `ws`. This test ignores the reader gates, so a holder the caller cannot see still makes the uri shared.
 - `guard_rel`: a write-restricted identity's `link` needs `rel` matching `^[a-z][a-z0-9_-]{0,31}$` (`valid_rel`). `unlink` accepts any rel, so legacy free-text edges can still be removed. Full-tenant writers keep any label.
-- Refusals answer 400 with the rule, for example `invalid rel: ...` or `an edge needs one endpoint that only this identity's write scope holds`.
+- Refusals answer 400 with the rule, for example `invalid rel: ...` or `edge endpoint not found (or not visible to this identity): <uri>` (since 0.5.8 a refusal for an endpoint shared with another scope uses the same words as a missing one; #38).
 
 ### E6: explicit write scope per tenant (opt-in)
 

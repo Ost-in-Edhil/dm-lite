@@ -14,6 +14,8 @@
 #     mode and time on the input files;
 #   - the archive is flat, with exactly the listed members, owner 0, and no ./ entry;
 #   - the script refuses each bad input it promises to refuse, and says why;
+#   - a binary needs its build record (BUILD: commit, lib and bin), or --hand-build, which
+#     packages it with a warning;
 #   - the signing command it prints carries the trusted comment dmem upgrade accepts: the
 #     archive name, a tab, and the version.
 set -euo pipefail
@@ -190,8 +192,20 @@ export PATH="$T/bin:$PATH" CARGO_HOME="$T/cargo-home" FAKE_NOTICE="$T/fake-notic
 pack() {
     local co=$1 out=$2
     shift 2
-    (cd "$co" && "$SCRIPT" --binary "$T/fx/good" --lib "$T/fx/libzvec_c_api.so" --out "$out" "$@")
+    (cd "$co" && "$SCRIPT" --binary "$GOOD" --lib "$T/fx/libzvec_c_api.so" --out "$out" "$@")
 }
+
+# mkbuild NAME BINARY LIB: $T/built/NAME/ holds release/dmem (a copy of BINARY) and the BUILD record
+# build-release-container.sh writes beside it, for the fixture's commit. Prints the dmem path.
+mkbuild() {
+    local d=$T/built/$1
+    mkdir -p "$d/release"
+    cp "$2" "$d/release/dmem"
+    printf 'commit %s\nlib %s\nbin %s\n' "$(git -C "$T/src" rev-parse HEAD)" \
+        "$(sha256sum "$3" | cut -d ' ' -f 1)" "$(sha256sum "$d/release/dmem" | cut -d ' ' -f 1)" >"$d/BUILD"
+    echo "$d/release/dmem"
+}
+GOOD=$(mkbuild good "$T/fx/good" "$T/fx/libzvec_c_api.so")
 
 # --- the same bytes ------------------------------------------------------------------
 
@@ -207,22 +221,33 @@ assert_eq "another checkout path gives the same bytes" "$(sha256sum "$T/out-b/$N
 
 # other umask, time zone, locale and home; inputs with other modes and times
 mkdir -p "$T/fx2"
-cp "$T/fx/good" "$T/fx2/dmem-built-elsewhere"
+mkdir -p "$T/fx2/release"
+cp "$T/fx/good" "$T/fx2/release/dmem"
 cp "$T/fx/libzvec_c_api.so" "$T/fx2/libzvec_c_api.so"
-chmod 0700 "$T/fx2/dmem-built-elsewhere"
+cp "$T/built/good/BUILD" "$T/fx2/BUILD"
+chmod 0700 "$T/fx2/release/dmem"
 chmod 0600 "$T/fx2/libzvec_c_api.so"
-touch -d '2001-02-03 04:05:06' "$T/fx2/dmem-built-elsewhere" "$T/fx2/libzvec_c_api.so"
+touch -d '2001-02-03 04:05:06' "$T/fx2/release/dmem" "$T/fx2/libzvec_c_api.so"
 other_env() {
     (
         umask 077
         export TZ=Asia/Kuala_Lumpur LC_ALL=C.UTF-8 HOME="$T/another-home"
-        cd "$T/b/deeper/place/repo" && "$SCRIPT" --binary "$T/fx2/dmem-built-elsewhere" \
+        cd "$T/b/deeper/place/repo" && "$SCRIPT" --binary "$T/fx2/release/dmem" \
             --lib "$T/fx2/libzvec_c_api.so" --out "$T/out-c"
     )
 }
 expect_ok "packages with another umask, time zone, home and input modes and times" other_env
 assert_eq "the environment and the inputs' own modes and times do not reach the bytes" \
     "$(sha256sum "$T/out-c/$NAME.tar.gz" | cut -d ' ' -f 1)" "$A1"
+
+# --- --hand-build with a valid BUILD record: a container build, not a hand build -------
+
+expect_ok "packages the build with a valid BUILD record and --hand-build" pack "$T/a/repo" "$T/out-h" --hand-build
+assert_eq "--hand-build with a valid BUILD gives the same archive bytes" \
+    "$(sha256sum "$T/out-h/$NAME.tar.gz" | cut -d ' ' -f 1)" "$A1"
+[[ ! -e $T/out-a1/HAND-BUILD && ! -e $T/out-h/HAND-BUILD ]] &&
+    ok "a container build (BUILD present) writes no HAND-BUILD file" ||
+    bad "a container build (BUILD present) wrote a HAND-BUILD file"
 
 # --- the archive ---------------------------------------------------------------------
 
@@ -243,6 +268,13 @@ assert_eq "the notice and the AWS-LC text are the committed files" \
     "$(cd "$T/unpacked" && sha256sum THIRD-PARTY-aws-lc.txt THIRD_PARTY_LICENSES.md NOTICE | cut -d ' ' -f 1 | tr '\n' ' ')" \
     "$(cd "$T/src" && sha256sum THIRD-PARTY-aws-lc.txt THIRD_PARTY_LICENSES.md NOTICE | cut -d ' ' -f 1 | tr '\n' ' ')"
 assert_eq "SHA256SUMS names the archive" "$(cat "$T/out-a1/SHA256SUMS")" "$A1  $NAME.tar.gz"
+
+REC=$(mkbuild rec "$T/fx/good" "$T/fx/libzvec_c_api.so")
+rec_pack() { (cd "$T/a/repo" && "$SCRIPT" --binary "$REC" --lib "$T/fx/libzvec_c_api.so" --out "$1"); }
+expect_ok "packages a build whose BUILD record names HEAD and the library" rec_pack "$T/rec1"
+expect_ok "packages the same build again into another directory" rec_pack "$T/rec2"
+assert_eq "the second run gives the same archive bytes" \
+    "$(sha256sum "$T/rec2/$NAME.tar.gz" | cut -d ' ' -f 1)" "$(sha256sum "$T/rec1/$NAME.tar.gz" | cut -d ' ' -f 1)"
 assert_eq "COMMIT holds the commit" "$(cat "$T/out-a1/COMMIT")" "$(git -C "$T/a/repo" rev-parse HEAD)"
 (cd "$T/out-a1" && sha256sum -c SHA256SUMS >/dev/null) && ok "sha256sum -c accepts SHA256SUMS" || bad "sha256sum -c"
 
@@ -263,21 +295,21 @@ rm -rf "$T/out-a3"
 cd "$T/a/repo"
 expect_refusal "refuses an archive that exists" "exists; remove it" pack "$T/a/repo" "$T/out-a1"
 expect_refusal "refuses a missing --binary" "--binary is required" "$SCRIPT" --lib "$T/fx/libzvec_c_api.so"
-expect_refusal "refuses a missing --lib" "--lib is required" "$SCRIPT" --binary "$T/fx/good"
+expect_refusal "refuses a missing --lib" "--lib is required" "$SCRIPT" --binary "$GOOD"
 expect_refusal "refuses an unknown argument" "unknown argument" "$SCRIPT" --frobnicate
 
 try() { # try BINARY LIB OUTDIR
     (cd "$T/a/repo" && "$SCRIPT" --binary "$1" --lib "$2" --out "$3")
 }
 L=$T/fx/libzvec_c_api.so
-expect_refusal "refuses a binary with an added RUNPATH" 'RUNPATH is \[$ORIGIN:$ORIGIN/../lib:/opt/build' try "$T/fx/bad-runpath" "$L" "$T/o1"
-expect_refusal "refuses a binary whose RUNPATH is \$ORIGIN only (0.5.1)" 'RUNPATH is \[$ORIGIN\], not exactly' try "$T/fx/bad-origin-only" "$L" "$T/o1b"
-expect_refusal "refuses a binary that embeds a build path" "embeds a build path" try "$T/fx/bad-path" "$L" "$T/o2"
-expect_refusal "refuses a binary of another version" "says 'dmem 0.0.1'" try "$T/fx/bad-version" "$L" "$T/o3"
-expect_refusal "refuses a binary without the upgrade command" "no 'upgrade' command" try "$T/fx/bad-no-upgrade" "$L" "$T/o4"
-expect_refusal "refuses a binary that does not need the native library" "does not need libzvec_c_api.so" try "$T/fx/bad-no-zvec" "$L" "$T/o5"
-expect_refusal "refuses a binary that is not ELF" "not a 64-bit ELF" try "$T/fx/bad-text" "$L" "$T/o6"
-expect_refusal "refuses a library of another name" "not libzvec_c_api.so" try "$T/fx/good" "$T/fx/libother.so" "$T/o7"
+expect_refusal "refuses a binary with an added RUNPATH" 'RUNPATH is \[$ORIGIN:$ORIGIN/../lib:/opt/build' try "$(mkbuild bad-runpath "$T/fx/bad-runpath" "$L")" "$L" "$T/o1"
+expect_refusal "refuses a binary whose RUNPATH is \$ORIGIN only (0.5.1)" 'RUNPATH is \[$ORIGIN\], not exactly' try "$(mkbuild bad-origin-only "$T/fx/bad-origin-only" "$L")" "$L" "$T/o1b"
+expect_refusal "refuses a binary that embeds a build path" "embeds a build path" try "$(mkbuild bad-path "$T/fx/bad-path" "$L")" "$L" "$T/o2"
+expect_refusal "refuses a binary of another version" "says 'dmem 0.0.1'" try "$(mkbuild bad-version "$T/fx/bad-version" "$L")" "$L" "$T/o3"
+expect_refusal "refuses a binary without the upgrade command" "no 'upgrade' command" try "$(mkbuild bad-no-upgrade "$T/fx/bad-no-upgrade" "$L")" "$L" "$T/o4"
+expect_refusal "refuses a binary that does not need the native library" "does not need libzvec_c_api.so" try "$(mkbuild bad-no-zvec "$T/fx/bad-no-zvec" "$L")" "$L" "$T/o5"
+expect_refusal "refuses a binary that is not ELF" "not a 64-bit ELF" try "$(mkbuild bad-text "$T/fx/bad-text" "$L")" "$L" "$T/o6"
+expect_refusal "refuses a library of another name" "not libzvec_c_api.so" try "$(mkbuild good-libother "$T/fx/good" "$T/fx/libother.so")" "$T/fx/libother.so" "$T/o7"
 for o in o1 o2 o3 o4 o5 o6 o7; do
     [[ ! -e $T/$o/$NAME.tar.gz ]] || bad "a refused build left an archive in $o"
 done
@@ -295,7 +327,7 @@ clone_edit() { # clone_edit NAME COMMAND...: a fresh clone in $T/NAME with COMMA
     )
 }
 tryin() { # tryin NAME OUTDIR
-    (cd "$T/$1" && "$SCRIPT" --binary "$T/fx/good" --lib "$L" --out "$2")
+    (cd "$T/$1" && "$SCRIPT" --binary "$GOOD" --lib "$L" --out "$2")
 }
 
 git clone -q "$T/src" "$T/dirty"
@@ -312,9 +344,9 @@ clone_edit nonotice git rm -q THIRD_PARTY_LICENSES.md
 expect_refusal "refuses a notice that is not committed" "THIRD_PARTY_LICENSES.md is not committed" tryin nonotice "$T/o10"
 
 expect_refusal "refuses a stale notice" "THIRD_PARTY_LICENSES.md is out of date" \
-    env FAKE_NOTICE="$T/stale-notice.md" bash -c 'cd "$1" && shift && "$@"' _ "$T/a/repo" "$SCRIPT" --binary "$T/fx/good" --lib "$L" --out "$T/o11"
+    env FAKE_NOTICE="$T/stale-notice.md" bash -c 'cd "$1" && shift && "$@"' _ "$T/a/repo" "$SCRIPT" --binary "$GOOD" --lib "$L" --out "$T/o11"
 expect_refusal "refuses another cargo-about" "the notice is made with cargo-about 0.9.2" \
-    env FAKE_ABOUT_VERSION=0.8.0 bash -c 'cd "$1" && shift && "$@"' _ "$T/a/repo" "$SCRIPT" --binary "$T/fx/good" --lib "$L" --out "$T/o12"
+    env FAKE_ABOUT_VERSION=0.8.0 bash -c 'cd "$1" && shift && "$@"' _ "$T/a/repo" "$SCRIPT" --binary "$GOOD" --lib "$L" --out "$T/o12"
 
 clone_edit awsmoved sed -i '/^name = "aws-lc-sys"$/{n;s/^version = .*/version = "0.46.0"/}' Cargo.lock
 expect_refusal "refuses an AWS-LC text from another aws-lc-sys than the lock" "locks aws-lc-sys 0.46.0" tryin awsmoved "$T/o13"
@@ -329,15 +361,79 @@ clone_edit taggedelsewhere sh -c 'true'
 git -C "$T/taggedelsewhere" tag "v$VERSION" HEAD~1
 expect_refusal "refuses a tag on another commit" "points at another commit" tryin taggedelsewhere "$T/o16"
 
-# the build record that build-release-container.sh writes beside release/ (<out>/BUILD)
-mkdir -p "$T/bx/release"
+# the build record that build-release-container.sh writes beside release/ (<out>/BUILD): each field wrong in turn
+mkdir -p "$T/bx/release" "$T/nb/release"
 cp "$T/fx/good" "$T/bx/release/dmem"
-printf 'commit %s\nlib %s\n' 0000000000000000000000000000000000000000 "$(sha256sum "$L" | cut -d ' ' -f 1)" >"$T/bx/BUILD"
-expect_refusal "refuses a binary built at another commit" "was built at commit" \
-    bash -c 'cd "$1" && shift && "$@"' _ "$T/a/repo" "$SCRIPT" --binary "$T/bx/release/dmem" --lib "$L" --out "$T/o17"
-printf 'commit %s\nlib %s\n' "$(git -C "$T/a/repo" rev-parse HEAD)" "$(printf x | sha256sum | cut -d ' ' -f 1)" >"$T/bx/BUILD"
-expect_refusal "refuses a library that is not the one the binary was built with" "is not the library" \
-    bash -c 'cd "$1" && shift && "$@"' _ "$T/a/repo" "$SCRIPT" --binary "$T/bx/release/dmem" --lib "$L" --out "$T/o18"
+cp "$T/fx/good" "$T/nb/release/dmem"
+BX=$T/bx/release/dmem
+LIBSHA=$(sha256sum "$L" | cut -d ' ' -f 1)
+BINSHA=$(sha256sum "$BX" | cut -d ' ' -f 1)
+HEADSHA=$(git -C "$T/src" rev-parse HEAD)
+ZEROSHA=0000000000000000000000000000000000000000
+bx_build() { printf 'commit %s\nlib %s\nbin %s\n' "$1" "$2" "$3" >"$T/bx/BUILD"; }
+bx_run() { (cd "$T/a/repo" && "$SCRIPT" --binary "$BX" --lib "$L" --out "$1" "${@:2}"); }
+
+bx_build "$ZEROSHA" "$LIBSHA" "$BINSHA"
+expect_refusal "refuses a binary built at another commit" "was built at commit" bx_run "$T/o17"
+bx_build "$HEADSHA" "$(printf x | sha256sum | cut -d ' ' -f 1)" "$BINSHA"
+expect_refusal "refuses a library that is not the one the binary was built with" "is not the library" bx_run "$T/o18"
+printf 'commit %s\nlib %s\n' "$HEADSHA" "$LIBSHA" >"$T/bx/BUILD"
+expect_refusal "refuses a BUILD record with no bin line" "has no bin line" bx_run "$T/o19"
+bx_build "$HEADSHA" "$LIBSHA" "$(printf x | sha256sum | cut -d ' ' -f 1)"
+expect_refusal "refuses a binary whose sha256 differs from the record's bin line" "sha256 differs" bx_run "$T/o20"
+bx_build "$ZEROSHA" "$LIBSHA" "$BINSHA"
+expect_refusal "--hand-build does not skip a record that names another commit" "was built at commit" bx_run "$T/o21" --hand-build
+bx_build "$HEADSHA" "$LIBSHA" "$BINSHA"
+expect_ok "packages a binary whose three-line record matches" bx_run "$T/o22"
+
+rm -f "$T/bx/BUILD"
+NB=$T/nb/release/dmem
+expect_refusal "refuses a binary with no BUILD record beside it" "no BUILD file beside" \
+    bash -c 'cd "$1" && "$2" --binary "$3" --lib "$4" --out "$5"' _ "$T/a/repo" "$SCRIPT" "$NB" "$L" "$T/o23"
+[[ ! -e $T/o23/$NAME.tar.gz && ! -e $T/o23/SHA256SUMS && ! -e $T/o23/COMMIT ]] &&
+    ok "the refused build with no BUILD record wrote no archive, SHA256SUMS or COMMIT" ||
+    bad "the refused build with no BUILD record left files in $T/o23"
+hand_pack() { (cd "$T/a/repo" && "$SCRIPT" --binary "$NB" --lib "$L" --out "$T/o24" --hand-build); }
+if hand_out=$(hand_pack 2>&1) && [[ -f $T/o24/$NAME.tar.gz ]] &&
+    grep -Fq 'WARNING: --hand-build' <<<"$hand_out" && grep -Fq 'build record  none (--hand-build)' <<<"$hand_out"; then
+    ok "--hand-build packages a binary with no BUILD record, with the warning and the note"
+else
+    bad "--hand-build: $hand_out"
+fi
+for o in o1 o2 o3 o4 o5 o6 o7 o17 o18 o19 o20 o21; do
+    [[ ! -e $T/$o/$NAME.tar.gz ]] || bad "a refused build left an archive in $o"
+done
+
+# --- HAND-BUILD beside the archive ----------------------------------------------------
+
+HB=$T/o24/HAND-BUILD
+if [[ -f $HB ]] && cmp -s "$HB" <(printf '%s\n%s\n' \
+    "HAND BUILD: commit, library and binary of $NAME.tar.gz were NOT verified against a build record." \
+    "Built outside scripts/build-release-container.sh; do not publish as a reproducible container build."); then
+    ok "--hand-build writes HAND-BUILD beside the archive, with the two lines, newline-terminated"
+else
+    bad "--hand-build did not write HAND-BUILD with the two lines"
+fi
+H1=$(sha256sum "$T/o24/$NAME.tar.gz" | cut -d ' ' -f 1)
+expect_ok "--hand-build packs the same binary again into another directory" \
+    bash -c 'cd "$1" && "$2" --binary "$3" --lib "$4" --out "$5" --hand-build' _ "$T/a/repo" "$SCRIPT" "$NB" "$L" "$T/o25"
+assert_eq "the hand-build archive is reproducible: the second run gives the same bytes" \
+    "$(sha256sum "$T/o25/$NAME.tar.gz" | cut -d ' ' -f 1)" "$H1"
+assert_eq "HAND-BUILD is not inside the archive: the members are unchanged" \
+    "$(tar -tzf "$T/o24/$NAME.tar.gz")" "$want"
+assert_eq "SHA256SUMS lists the archive only, not HAND-BUILD" "$(cat "$T/o24/SHA256SUMS")" "$H1  $NAME.tar.gz"
+grep -Fq 'HAND-BUILD)' <<<"$hand_out" && ok "the summary lists HAND-BUILD when it was written" ||
+    bad "the summary does not list HAND-BUILD"
+
+container_out=$(pack "$T/a/repo" "$T/out-s" 2>&1)
+[[ ! -e $T/out-s/HAND-BUILD ]] && ! grep -q HAND-BUILD <<<"$container_out" &&
+    ok "a container build's summary does not mention HAND-BUILD" ||
+    bad "a container build wrote or mentioned HAND-BUILD"
+mkdir -p "$T/stale"
+printf 'stale\n' >"$T/stale/HAND-BUILD"
+expect_ok "packs the BUILD record build into a directory with a stale HAND-BUILD" pack "$T/a/repo" "$T/stale"
+[[ ! -e $T/stale/HAND-BUILD ]] && ok "a container build removes a stale HAND-BUILD from a reused directory" ||
+    bad "a stale HAND-BUILD survived a container build in a reused directory"
 
 # --- the notice, on request ------------------------------------------------------------
 

@@ -14,13 +14,37 @@ use std::time::{Duration, Instant};
 
 static N: AtomicU64 = AtomicU64::new(0);
 
-/// A fresh directory for one test (removed by `Serve::drop` unless the test failed).
-fn scratch(tag: &str) -> PathBuf {
+/// A fresh directory for one test, removed when the test ends unless the test failed (kept for
+/// inspection then).
+struct Scratch(PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for Scratch {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+fn scratch(tag: &str) -> Scratch {
     let n = N.fetch_add(1, Ordering::SeqCst);
     let d = std::env::temp_dir().join(format!("dmproc-{tag}-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
-    d
+    Scratch(d)
 }
 
 fn free_port() -> u16 {

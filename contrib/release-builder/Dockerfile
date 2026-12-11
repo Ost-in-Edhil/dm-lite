@@ -22,9 +22,15 @@ USER builder
 # the toolchain the releases are built with: with it, std's panic locations are under
 # /rust-sysroot, without it under /rustc/<hash>, so leaving it out changes the binary.
 ARG RUST_VERSION=1.99.1
+ARG RUSTUP_VERSION=1.29.3
+ARG RUSTUP_INIT_SHA256=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
 ENV CARGO_HOME=/cargo RUSTUP_HOME=/rustup PATH=/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-RUN curl -sSf --proto '=https' --tlsv1.2 https://sh.rustup.rs \
-      | sh -s -- -y --no-modify-path --profile minimal --default-toolchain $RUST_VERSION --component rust-src \
+# rustup-init is fetched at build time, so it is pinned by sha256 and must run only after that check; bump RUSTUP_VERSION and RUSTUP_INIT_SHA256 together.
+RUN curl -sSf --proto '=https' --tlsv1.2 -o /tmp/rustup-init https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-gnu/rustup-init \
+ && echo "$RUSTUP_INIT_SHA256  /tmp/rustup-init" | sha256sum -c - \
+ && chmod +x /tmp/rustup-init \
+ && /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain $RUST_VERSION --component rust-src \
+ && rm /tmp/rustup-init \
  && rustc -V \
  && mkdir -p /cargo/registry /cargo/git
 WORKDIR /dm-lite

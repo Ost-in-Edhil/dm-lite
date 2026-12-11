@@ -92,11 +92,41 @@ impl Drop for PrivateDir {
 
 #[cfg(test)]
 mod tests {
-    use super::{verify_release_sig, PrivateDir};
+    use super::{archive_asset_name, is_newer, pick_release, verify_release_sig, PrivateDir};
+
+    fn tags(releases: &serde_json::Value, pre: bool) -> Option<String> {
+        pick_release(releases, pre).map(|(_, r)| r["tag_name"].as_str().unwrap().to_string())
+    }
+
+    #[test]
+    fn release_choice_stable_skips_prereleases_and_pre_takes_newest() {
+        let r = serde_json::json!([
+            {"tag_name": "v0.5.9"}, {"tag_name": "v0.7.0-rc.1"}, {"tag_name": "not-a-version"}, {"tag_name": "v0.6.0"}
+        ]);
+        assert_eq!(tags(&r, false).as_deref(), Some("v0.6.0"));
+        assert_eq!(tags(&r, true).as_deref(), Some("v0.7.0-rc.1"));
+        assert!(tags(&serde_json::json!([{"tag_name": "v1.0.0-rc.1"}]), false).is_none(), "only pre-releases: no stable");
+        assert!(tags(&serde_json::json!([]), true).is_none());
+    }
+
+    #[test]
+    fn release_choice_never_downgrades() {
+        let v = |s| semver::Version::parse(s).unwrap();
+        assert!(is_newer(&v("0.6.0"), &v("0.5.9")));
+        assert!(!is_newer(&v("0.5.9"), &v("0.5.9")), "same version");
+        assert!(!is_newer(&v("0.5.8"), &v("0.5.9")), "older");
+        assert!(!is_newer(&v("0.6.0-rc.1"), &v("0.6.0")), "rc of the installed release");
+    }
+
+    #[test]
+    fn release_asset_name_is_exact() {
+        assert_eq!(archive_asset_name("v0.6.0", "x86_64-unknown-linux-gnu"), "dmem-v0.6.0-x86_64-unknown-linux-gnu.tar.gz");
+        assert_eq!(archive_asset_name("V0.6.0", "x86_64-unknown-linux-gnu"), "dmem-v0.6.0-x86_64-unknown-linux-gnu.tar.gz");
+    }
 
     #[test]
     fn refresh_lib_fails_loudly_and_leaves_no_staged_file() {
-        let d = std::env::temp_dir().join(format!("dmem-lib-test-{}", std::process::id()));
+        let d = crate::testutil::tmp_dir("em-lib-test");
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         let src = d.join("src.so");
@@ -115,10 +145,10 @@ mod tests {
 
     #[test]
     fn private_dir_is_fresh_private_and_cleaned() {
-        let p = std::env::temp_dir().join(format!("dmem-upgrade-test-{}", std::process::id()));
+        let p = crate::testutil::tmp_dir("em-upgrade-test");
         let _ = std::fs::remove_dir_all(&p);
-        let d = PrivateDir::create(p.clone()).expect("fresh dir");
-        assert!(PrivateDir::create(p.clone()).is_err(), "an existing path is refused");
+        let d = PrivateDir::create(p.to_path_buf()).expect("fresh dir");
+        assert!(PrivateDir::create(p.to_path_buf()).is_err(), "an existing path is refused");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -253,6 +283,35 @@ fn download(client: &reqwest::blocking::Client, url: &str) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// Newest release by semver for the channel (stable skips rc/beta pre-release versions).
+fn pick_release(releases: &serde_json::Value, pre: bool) -> Option<(semver::Version, &serde_json::Value)> {
+    let mut best: Option<(semver::Version, &serde_json::Value)> = None;
+    for r in releases.as_array().map(|a| a.as_slice()).unwrap_or_default() {
+        let tag = r.get("tag_name").and_then(|t| t.as_str()).unwrap_or_default();
+        let v = match semver::Version::parse(tag.trim_start_matches('v')) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if !pre && !v.pre.is_empty() {
+            continue;
+        }
+        if best.as_ref().map(|(bv, _)| v > *bv).unwrap_or(true) {
+            best = Some((v, r));
+        }
+    }
+    best
+}
+
+/// Never downgrade or reinstall: only a strictly newer release upgrades.
+fn is_newer(latest: &semver::Version, current: &semver::Version) -> bool {
+    latest > current
+}
+
+/// The archive the release workflow names for this tag and target.
+fn archive_asset_name(tag: &str, target: &str) -> String {
+    format!("dmem-{tag}-{target}.tar.gz").to_lowercase()
+}
+
 pub fn run(pre: bool, yes: bool) -> Result<()> {
     // First, before any request, prompt or file: a managed install is upgraded by its installer.
     crate::fence::check()?;
@@ -271,21 +330,7 @@ pub fn run(pre: bool, yes: bool) -> Result<()> {
         .context("fetch releases")?
         .json()?;
 
-    // Newest release by semver for the channel (stable skips rc/beta pre-release versions).
-    let mut best: Option<(semver::Version, &serde_json::Value)> = None;
-    for r in releases.as_array().map(|a| a.as_slice()).unwrap_or_default() {
-        let tag = r.get("tag_name").and_then(|t| t.as_str()).unwrap_or_default();
-        let v = match semver::Version::parse(tag.trim_start_matches('v')) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        if !pre && !v.pre.is_empty() {
-            continue;
-        }
-        if best.as_ref().map(|(bv, _)| v > *bv).unwrap_or(true) {
-            best = Some((v, r));
-        }
-    }
+    let best = pick_release(&releases, pre);
     let Some((latest, release)) = best else {
         println!("no {channel} release found for {OWNER}/{REPO}");
         if !pre {
@@ -293,7 +338,7 @@ pub fn run(pre: bool, yes: bool) -> Result<()> {
         }
         return Ok(());
     };
-    if latest <= current {
+    if !is_newer(&latest, &current) {
         println!("dmem {current} is already up to date (latest {channel}: {latest})");
         return Ok(());
     }
@@ -315,7 +360,7 @@ pub fn run(pre: bool, yes: bool) -> Result<()> {
     // Exactly the archive the release workflow names for this tag and target; the signature
     // must name the same file (checked in verify_release_sig).
     let tag = release.get("tag_name").and_then(|v| v.as_str()).unwrap_or_default();
-    let expected = format!("dmem-{tag}-{t}.tar.gz").to_lowercase();
+    let expected = archive_asset_name(tag, t);
     let (archive_name, archive_url) = asset_url(&|n| n == expected)
         .ok_or_else(|| anyhow!("release {latest} has no {expected} asset"))?;
     let (_, sig_url) = asset_url(&|n| n == format!("{}.minisig", archive_name.to_lowercase()))

@@ -1,0 +1,51 @@
+# cargo-deny policy for dm-lite (Product lead, 27-11-2026). Run by CI on every merge request:
+#   cargo deny check
+# The graph is the `dist` build, the one that ships (zvec, candle, server, wizard, self-update,
+# client, ui), without dev-dependencies.
+[graph]
+features = ["dist"]
+exclude-dev = true
+
+[advisories]
+# The accepted set of 23-11-2026: the Lead's written acceptance, recorded in the 0.5.6 CHANGELOG
+# (Security) and docs/releasing.md. Anything NOT listed here fails the build.
+# Every ignore carries: the reason, an exposure sentence, and `until=YYYY-MM-DD`. The cargo-deny CI job
+# fails when today is past any of those dates (cargo-deny itself does not enforce them) and when an ignore
+# has no date. The dates are the Lead's revisit date of the acceptance.
+ignore = [
+    { id = "RUSTSEC-2026-0367", reason = "zip 1.1.4 via candle-core 0.8.4; exposure: zip is used only by candle to read model files dmem downloads itself from the pinned model repo, never an archive from a person; accepted 23-11-2026; until=2027-01-31" },
+    { id = "RUSTSEC-2026-0368", reason = "zip 1.1.4 via candle-core 0.8.4; exposure: zip is used only by candle to read model files dmem downloads itself from the pinned model repo, never an archive from a person; accepted 23-11-2026; until=2027-01-31" },
+    { id = "RUSTSEC-2026-0369", reason = "zip 1.1.4 via candle-core 0.8.4; exposure: zip is used only by candle to read model files dmem downloads itself from the pinned model repo, never an archive from a person; accepted 23-11-2026; until=2027-01-31" },
+    { id = "RUSTSEC-2026-0429", reason = "zip 1.1.4 via candle-core 0.8.4; exposure: zip is used only by candle to read model files dmem downloads itself from the pinned model repo, never an archive from a person; accepted 23-11-2026; until=2027-01-31" },
+    { id = "RUSTSEC-2026-0545", reason = "zip 1.1.4 via candle-core 0.8.4; exposure: zip is used only by candle to read model files dmem downloads itself from the pinned model repo, never an archive from a person; accepted 23-11-2026; until=2027-01-31" },
+    { id = "RUSTSEC-2026-0548", reason = "zip 1.1.4 via candle-core 0.8.4; exposure: zip is used only by candle to read model files dmem downloads itself from the pinned model repo, never an archive from a person; accepted 23-11-2026; until=2027-01-31" },
+    { id = "RUSTSEC-2025-0119", reason = "number_prefix unmaintained (via indicatif, download progress); exposure: formats byte counts for a progress line, no untrusted input; accepted 23-11-2026; until=2027-01-31" },
+    { id = "RUSTSEC-2024-0436", reason = "paste unmaintained (proc-macro used by candle at build time); exposure: compile time only, nothing at run time; accepted 23-11-2026; until=2027-01-31" },
+    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile unmaintained; exposure: parses PEM files the operator names (certificates, keys), not network input; accepted 23-11-2026; until=2027-01-31" },
+    { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml unmaintained (via serde_yaml_ng); exposure: parses the local Hermes config.yaml that bootstrap edits, owned by the same user; accepted 23-11-2026; until=2027-01-31" },
+]
+unmaintained = "all"
+yanked = "deny"
+
+[bans]
+multiple-versions = "allow"
+# shortcut: the zvec git dependency has no version, so a wildcard check cannot pass; it is pinned by
+# git tag and listed in [sources]. Make it "deny" when zvec is published with a version.
+wildcards = "warn"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# The one git dependency: the zvec Rust binding at a pinned tag (Cargo.toml).
+allow-git = ["https://github.com/zvec-ai/zvec-rust"]
+
+[licenses]
+# Informational until SR has accepted the licence set (playbook: licences become blocking
+# after SR's acceptance). The list is every licence in THIRD_PARTY_LICENSES.md.
+confidence-threshold = 0.9
+allow = [
+    "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "MIT", "MIT-0", "BSD-2-Clause", "BSD-3-Clause",
+    "ISC", "Unicode-3.0", "Unicode-DFS-2016", "Zlib", "CC0-1.0", "0BSD", "BSL-1.0", "MPL-2.0",
+    "CDLA-Permissive-2.0", "OpenSSL", "Unlicense",
+]

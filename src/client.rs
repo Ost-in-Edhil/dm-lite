@@ -7,7 +7,7 @@
 
 use crate::config::ServerLink;
 use crate::entry::{Edge, Entry, Kind};
-use crate::tools::{RecallGraph, RecallRider};
+use crate::tools::{RecallExplain, RecallGraph, RecallRider};
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 
@@ -273,6 +273,7 @@ impl RemoteClient {
         scope_read: &[String],
         scope_write: Option<&str>,
         adapter: bool,
+        adapter_uncapped: bool,
     ) -> Result<(String, String)> {
         // Scope fields are additive on the wire: omitted entirely for a full-tenant token so
         // an older server never sees unknown-but-consequential fields.
@@ -281,6 +282,7 @@ impl RemoteClient {
             body["scope_read"] = json!(scope_read);
             body["scope_write"] = json!(scope_write);
             body["adapter"] = json!(adapter);
+            body["adapter_uncapped"] = json!(adapter_uncapped);
         }
         let v = self.post("/admin/tenant", body)?;
         Ok((
@@ -363,6 +365,17 @@ impl RemoteClient {
     pub fn recall(&self, query: &str, limit: usize) -> Result<Vec<Entry>> {
         self.list("/recall", json!({ "query": query, "limit": limit }))
     }
+    /// The explanation of a recall, from a server that serves `/recall_explain`. Read-only.
+    pub fn recall_explain(&self, query: &str, limit: usize) -> Result<RecallExplain> {
+        let (status, text) = self.send_post("/recall_explain", &json!({ "query": query, "limit": limit }))?;
+        if status == reqwest::StatusCode::NOT_FOUND {
+            anyhow::bail!("this server does not serve /recall_explain yet (older dmem)");
+        }
+        if !status.is_success() {
+            anyhow::bail!("server {} on /recall_explain: {}", status.as_u16(), text.trim());
+        }
+        serde_json::from_str(&text).map_err(|e| anyhow!("decode response from /recall_explain: {e}"))
+    }
     /// A quiet recall, only from a server that answers one: an older server ignores the flag
     /// and runs a full recall (an embedding, and a signal bump), which a lookup on every edit
     /// must not cost. Against such a server this returns nothing.
@@ -407,6 +420,10 @@ impl RemoteClient {
     }
     pub fn persona(&self) -> Result<Vec<Entry>> {
         self.list("/persona", json!({}))
+    }
+    /// Every live persona/protocol record. An old server ignores `limit` and answers the top 5 + 5.
+    pub fn persona_all(&self) -> Result<Vec<Entry>> {
+        self.list("/persona", json!({ "limit": crate::tools::BOOT_ALL }))
     }
     pub fn reminders(&self, limit: usize) -> Result<Vec<Entry>> {
         self.list("/reminders", json!({ "limit": limit }))
@@ -613,7 +630,7 @@ mod tests {
 
     #[test]
     fn login_refuses_to_overwrite_a_broken_config() {
-        let p = std::env::temp_dir().join(format!("dmem-login-bad-{}.toml", std::process::id()));
+        let p = crate::testutil::tmp_path("em-login-bad");
         std::fs::write(&p, "tenant = \"keep\"\nthis is not toml\n").unwrap();
         let r = login_at(&p, "https://x", "t", None, None, None);
         let kept = std::fs::read_to_string(&p).unwrap();
@@ -624,7 +641,7 @@ mod tests {
 
     #[test]
     fn login_refuses_a_url_the_client_would_refuse_and_writes_nothing() {
-        let p = std::env::temp_dir().join(format!("dmem-login-http-{}.toml", std::process::id()));
+        let p = crate::testutil::tmp_path("em-login-http");
         let _ = std::fs::remove_file(&p);
         let r = login_at(&p, "http://10.0.0.5:7777", "t", None, None, None);
         let wrote = p.exists();

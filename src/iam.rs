@@ -230,11 +230,21 @@ impl Iam {
     /// working at the next start. Bootstrap and other admin tokens are left alone, and an empty
     /// or unreadable value revokes nothing (it may be a mis-mounted Secret, not a rotation).
     pub fn ensure_admin(&self) -> Result<Option<String>> {
-        self.ensure_admin_from(std::env::var_os("DM_ADMIN_TOKEN"))
+        // Rotate-back is opt-in: only the exact value "1" turns it on.
+        let allow = std::env::var_os("DM_ADMIN_TOKEN_ALLOW_ROTATE_BACK").is_some_and(|v| v == "1");
+        self.ensure_admin_with(std::env::var_os("DM_ADMIN_TOKEN"), allow)
     }
 
-    /// `ensure_admin` with the `DM_ADMIN_TOKEN` value passed in (None = not set).
+    /// `ensure_admin_with` without the rotate-back switch (tests).
+    #[cfg(test)]
     pub(crate) fn ensure_admin_from(&self, env_token: Option<std::ffi::OsString>) -> Result<Option<String>> {
+        self.ensure_admin_with(env_token, false)
+    }
+
+    /// `ensure_admin` with the `DM_ADMIN_TOKEN` value and the `DM_ADMIN_TOKEN_ALLOW_ROTATE_BACK=1`
+    /// switch passed in (None = not set). With the switch off a value an earlier rotation revoked
+    /// stays revoked, as on main; operator-revoked and legacy rows are never revived.
+    pub(crate) fn ensure_admin_with(&self, env_token: Option<std::ffi::OsString>, allow_rotate_back: bool) -> Result<Option<String>> {
         if let Some(raw) = env_token {
             match raw.to_str() {
                 Some(t) if !t.trim().is_empty() => {
@@ -249,11 +259,45 @@ impl Iam {
                          VALUES(?1,NULL,1,'env',?2)",
                         params![hash, crate::entry::now_ms()],
                     )?;
+                    // Env admin label states: env = active; env-rotated = revoked by a rotation and
+                    // may come back; env-revoked = revoked by an operator, never comes back.
+                    // Rotating back: only an 'env-rotated' row, matched by hash, is re-activated.
+                    let revived = if allow_rotate_back {
+                        tx.execute(
+                            "UPDATE tokens SET revoked=0, label='env' WHERE token_hash=?1 AND is_admin=1 AND label='env-rotated' AND revoked=1",
+                            params![hash],
+                        )?
+                    } else {
+                        0
+                    };
                     let stale = tx.execute(
-                        "UPDATE tokens SET revoked=1 WHERE is_admin=1 AND label='env' AND revoked=0 AND token_hash<>?1",
+                        "UPDATE tokens SET revoked=1, label='env-rotated' WHERE is_admin=1 AND label='env' AND revoked=0 AND token_hash<>?1",
                         params![hash],
                     )?;
+                    let dead: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM tokens WHERE token_hash=?1 AND revoked=1",
+                        params![hash],
+                        |r| r.get(0),
+                    )?;
+                    let rotated: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM tokens WHERE token_hash=?1 AND revoked=1 AND label='env-rotated'",
+                        params![hash],
+                        |r| r.get(0),
+                    )?;
                     tx.commit()?;
+                    if revived > 0 {
+                        eprintln!(
+                            "dmem: DM_ADMIN_TOKEN_ALLOW_ROTATE_BACK=1 re-activated the env admin token for the current DM_ADMIN_TOKEN value; remove the switch again"
+                        );
+                    }
+                    if rotated > 0 {
+                        eprintln!(
+                            "dmem: warning: the DM_ADMIN_TOKEN value was rotated out earlier and stays revoked; no env admin is active. \
+                             Set a new value, or set DM_ADMIN_TOKEN_ALLOW_ROTATE_BACK=1 once to bring it back."
+                        );
+                    } else if dead > 0 {
+                        eprintln!("dmem: warning: the DM_ADMIN_TOKEN value was revoked; set a new value (no env admin is active)");
+                    }
                     if stale > 0 {
                         eprintln!(
                             "dmem: revoked {stale} admin token(s) registered from an earlier DM_ADMIN_TOKEN value; \
@@ -334,8 +378,10 @@ impl Iam {
     /// Mint a scope-bound (or adapter) member token for an existing-or-new tenant.
     /// `scope_read` = the scopes this token may read (global always rides along);
     /// `scope_write` = the single scope stamped on its writes (None = cannot write, Q3);
-    /// `adapter` = trusted to assert the reader's scopes per request (Q1). The plaintext
-    /// token is returned exactly once.
+    /// `adapter` = trusted to assert the reader's scopes per request (Q1). An adapter with no
+    /// `scope_read` is uncapped (any scope by header), so it is refused unless `adapter_uncapped`
+    /// says so (#42 F2). The plaintext token is returned exactly once.
+    #[allow(clippy::too_many_arguments)]
     pub fn mint_scoped_token(
         &self,
         tenant: &str,
@@ -344,7 +390,11 @@ impl Iam {
         scope_read: &[String],
         scope_write: Option<&str>,
         adapter: bool,
+        adapter_uncapped: bool,
     ) -> Result<String> {
+        if adapter && scope_read.is_empty() && !adapter_uncapped {
+            return Err(crate::tools::Refusal::new("an adapter token needs scope_read (its cap); pass adapter_uncapped for an uncapped adapter").into());
+        }
         let t = crate::config::canonical_tenant(tenant);
         let agent = agent.and_then(crate::config::canonical_agent);
         self.conn.execute(
@@ -430,7 +480,13 @@ impl Iam {
     pub fn revoke(&self, token_or_tenant: &str) -> Result<usize> {
         let n = self
             .conn
-            .execute("UPDATE tokens SET revoked=1 WHERE token_hash=?1 AND revoked=0", params![sha256_hex(token_or_tenant)])?;
+            // An explicitly revoked env admin row (even one a rotation already revoked) is relabelled
+            // so a later start with the same DM_ADMIN_TOKEN cannot revive it (only 'env-rotated' does).
+            .execute(
+                "UPDATE tokens SET revoked=1, label=CASE WHEN label IN ('env','env-rotated') THEN 'env-revoked' ELSE label END \
+                 WHERE token_hash=?1 AND (revoked=0 OR (is_admin=1 AND label IN ('env','env-rotated')))",
+                params![sha256_hex(token_or_tenant)],
+            )?;
         if n > 0 {
             return Ok(n);
         }
@@ -483,8 +539,6 @@ impl Iam {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static C: AtomicU64 = AtomicU64::new(0);
 
     #[test]
     fn sha256_hex_known_vector_and_token_shape() {
@@ -494,10 +548,11 @@ mod tests {
     }
 
     fn tmp() -> Iam {
-        let n = C.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("dmiam-{}-{}-{}", std::process::id(), crate::entry::now_ms(), n));
+        let dir = crate::testutil::tmp_dir("iam");
         std::fs::create_dir_all(&dir).unwrap();
-        Iam::open_at(&dir.join("iam.db")).unwrap()
+        let iam = Iam::open_at(&dir.join("iam.db")).unwrap();
+        crate::testutil::keep(dir);
+        iam
     }
 
     #[test]
@@ -578,6 +633,113 @@ mod tests {
     }
 
     #[test]
+    fn rotate_back_without_switch_stays_revoked() {
+        let iam = tmp();
+        let (a, b) = ("env-admin-aaaa-0123456789abcdef", "env-admin-bbbb-0123456789abcdef");
+        iam.ensure_admin_from(Some(a.into())).unwrap();
+        iam.ensure_admin_from(Some(b.into())).unwrap();
+        iam.ensure_admin_from(Some(a.into())).unwrap();
+        assert!(iam.resolve(a).is_none(), "A stays revoked without the switch");
+        assert!(iam.resolve(b).is_none(), "no env admin is active");
+    }
+
+    #[test]
+    fn rotate_back_with_switch_works() {
+        let iam = tmp();
+        let (a, b) = ("env-admin-aaaa-0123456789abcdef", "env-admin-bbbb-0123456789abcdef");
+        iam.ensure_admin_from(Some(a.into())).unwrap();
+        iam.ensure_admin_from(Some(b.into())).unwrap();
+        iam.ensure_admin_with(Some(a.into()), true).unwrap();
+        assert!(iam.resolve(a).is_some_and(|id| id.is_admin), "A is the current value again");
+        assert!(iam.resolve(b).is_none(), "B is revoked");
+    }
+
+    #[test]
+    fn switch_never_revives_operator_revoked_or_legacy_rows() {
+        let iam = tmp();
+        let a = "env-admin-aaaa-0123456789abcdef";
+        iam.ensure_admin_from(Some(a.into())).unwrap();
+        assert_eq!(iam.revoke(a).unwrap(), 1);
+        iam.ensure_admin_with(Some(a.into()), true).unwrap();
+        assert!(iam.resolve(a).is_none(), "operator revoke is permanent");
+        let iam = tmp();
+        iam.conn
+            .execute(
+                "INSERT INTO tokens(token_hash,tenant,is_admin,label,created_ms,revoked) VALUES(?1,NULL,1,'env',0,1)",
+                params![sha256_hex(a)],
+            )
+            .unwrap();
+        iam.ensure_admin_with(Some(a.into()), true).unwrap();
+        assert!(iam.resolve(a).is_none(), "a legacy env/revoked row is never revived");
+    }
+
+    #[test]
+    fn switch_with_a_new_value_does_nothing() {
+        let iam = tmp();
+        let (a, c) = ("env-admin-aaaa-0123456789abcdef", "env-admin-cccc-0123456789abcdef");
+        iam.ensure_admin_from(Some(a.into())).unwrap();
+        iam.ensure_admin_with(Some(c.into()), true).unwrap();
+        assert!(iam.resolve(c).is_some_and(|id| id.is_admin));
+        assert!(iam.resolve(a).is_none(), "A is rotated out");
+        let labels: Vec<String> = iam
+            .conn
+            .prepare("SELECT label FROM tokens ORDER BY label")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(labels, ["env", "env-rotated"]);
+    }
+
+    #[test]
+    fn explicitly_revoked_env_admin_token_stays_revoked_across_restart() {
+        let iam = tmp();
+        let a = "env-admin-aaaa-0123456789abcdef";
+        iam.ensure_admin_from(Some(a.into())).unwrap();
+        assert_eq!(iam.revoke(a).unwrap(), 1);
+        iam.ensure_admin_from(Some(a.into())).unwrap();
+        assert!(iam.resolve(a).is_none(), "an emergency revoke survives a restart with the same env value");
+    }
+
+    #[test]
+    fn revoking_a_rotated_out_env_admin_token_keeps_it_dead() {
+        let iam = tmp();
+        let (a, b) = ("env-admin-aaaa-0123456789abcdef", "env-admin-bbbb-0123456789abcdef");
+        iam.ensure_admin_from(Some(a.into())).unwrap();
+        iam.ensure_admin_from(Some(b.into())).unwrap();
+        assert_eq!(iam.revoke(a).unwrap(), 1);
+        iam.ensure_admin_from(Some(a.into())).unwrap();
+        assert!(iam.resolve(a).is_none(), "an operator revoke beats a later rotate-back");
+    }
+
+    #[test]
+    fn legacy_revoked_env_row_is_not_revived() {
+        let iam = tmp();
+        let a = "env-admin-aaaa-0123456789abcdef";
+        iam.conn
+            .execute(
+                "INSERT INTO tokens(token_hash,tenant,is_admin,label,created_ms,revoked) VALUES(?1,NULL,1,'env',0,1)",
+                params![sha256_hex(a)],
+            )
+            .unwrap();
+        iam.ensure_admin_from(Some(a.into())).unwrap();
+        assert!(iam.resolve(a).is_none(), "a pre-upgrade explicit revoke stays revoked");
+    }
+
+    #[test]
+    fn env_start_does_not_reactivate_other_revoked_tokens() {
+        let iam = tmp();
+        let boot = iam.ensure_admin_from(None).unwrap().expect("bootstrap admin");
+        let (_t, member) = iam.create_tenant("globex", "", "", None).unwrap();
+        iam.revoke(&boot).unwrap();
+        iam.revoke(&member).unwrap();
+        iam.ensure_admin_from(Some("env-admin-aaaa-0123456789abcdef".into())).unwrap();
+        assert!(iam.resolve(&boot).is_none(), "revoked bootstrap admin stays dead");
+        assert!(iam.resolve(&member).is_none(), "revoked tenant token stays dead");
+    }
+
+    #[test]
     fn member_token_maps_to_its_tenant_only() {
         let iam = tmp();
         let (tenant, tok) = iam.create_tenant("ACME", "Acme Inc", "laptop", None).unwrap();
@@ -613,8 +775,7 @@ mod tests {
     fn pre_agent_iam_db_migrates_idempotently() {
         // Simulate an iam.db created BEFORE the agent column existed, then open it normally:
         // the column is added, old tokens resolve agent-less, and a re-open is a no-op.
-        let n = C.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("dmiam-old-{}-{}-{}", std::process::id(), crate::entry::now_ms(), n));
+        let dir = crate::testutil::tmp_dir("iam-old");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("iam.db");
         let legacy_secret = "dmem_legacy_token";
@@ -677,8 +838,7 @@ mod tests {
     #[test]
     fn opens_a_0_3_6_iam_db_and_adds_the_policy_column() {
         // The 0.3.6 schema: agent + scope columns on tokens, no policy column on tenants.
-        let n = C.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("dmiam-036-{}-{}-{}", std::process::id(), crate::entry::now_ms(), n));
+        let dir = crate::testutil::tmp_dir("iam-036");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("iam.db");
         let (full_secret, scoped_secret) = ("dmem_full_036_token", "dmem_scoped_036_token");
@@ -738,7 +898,7 @@ mod tests {
     #[test]
     fn corrupt_scope_read_fails_closed() {
         let iam = tmp();
-        let tok = iam.mint_scoped_token("acme", "ro", None, &["room:x".to_string()], None, false).unwrap();
+        let tok = iam.mint_scoped_token("acme", "ro", None, &["room:x".to_string()], None, false, false).unwrap();
         iam.conn.execute("UPDATE tokens SET scope_read='{bad' WHERE token_hash=?1", params![sha256_hex(&tok)]).unwrap();
         let id = iam.resolve(&tok).unwrap();
         assert_eq!(id.scope_read, Some(vec![]), "corrupt scope_read must be an empty grant set, not full tenant");
@@ -749,7 +909,7 @@ mod tests {
         let iam = tmp();
         iam.create_tenant("acme", "", "", None).unwrap();
         iam.remove_tenant("acme").unwrap();
-        let tok = iam.mint_scoped_token("acme", "ro", None, &["room:x".to_string()], None, false).unwrap();
+        let tok = iam.mint_scoped_token("acme", "ro", None, &["room:x".to_string()], None, false, false).unwrap();
         assert!(iam.resolve(&tok).is_some(), "scoped token on a suspended tenant must resolve");
     }
 
@@ -762,7 +922,7 @@ mod tests {
         assert!(id.scope_unbound(), "plain member token is full-tenant");
 
         let scoped = iam
-            .mint_scoped_token("acme", "alice", None, &["user:alice".to_string()], Some("user:alice"), false)
+            .mint_scoped_token("acme", "alice", None, &["user:alice".to_string()], Some("user:alice"), false, false)
             .unwrap();
         let id = iam.resolve(&scoped).unwrap();
         assert!(!id.scope_unbound());
@@ -770,11 +930,11 @@ mod tests {
         assert_eq!(id.scope_write.as_deref(), Some("user:alice"));
         assert!(!id.adapter);
 
-        let readonly = iam.mint_scoped_token("acme", "ro", None, &["room:x".to_string()], None, false).unwrap();
+        let readonly = iam.mint_scoped_token("acme", "ro", None, &["room:x".to_string()], None, false, false).unwrap();
         let id = iam.resolve(&readonly).unwrap();
         assert!(id.scope_write.is_none(), "no write scope = read-only token (Q3)");
 
-        let adapter = iam.mint_scoped_token("acme", "bridge", None, &[], None, true).unwrap();
+        let adapter = iam.mint_scoped_token("acme", "bridge", None, &[], None, true, true).unwrap();
         let id = iam.resolve(&adapter).unwrap();
         assert!(id.adapter, "adapter flag survives the roundtrip");
     }

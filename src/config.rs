@@ -761,7 +761,7 @@ mod tests {
     #[test]
     fn write_secret_is_0600_and_creates_parents() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("dmcfg-{}-{}", std::process::id(), crate::entry::now_ms()));
+        let dir = crate::testutil::tmp_dir("cfg");
         let p = dir.join("nested").join("secret.toml");
         write_secret(&p, "token = \"x\"\n").unwrap();
         let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;

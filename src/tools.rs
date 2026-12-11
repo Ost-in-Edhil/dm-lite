@@ -34,6 +34,42 @@ pub struct RecallGraph {
     pub links: Vec<Edge>,
 }
 
+/// One candidate of a recall's channel pools and what became of it (`recall --explain`). Ranks
+/// are 1-based. `rrf` is 0 in keyword-only mode, which has no fusion.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct HitExplain {
+    pub uri: String,
+    pub title: String,
+    pub kind: String,
+    /// The record is in the global scope (not a room's copy).
+    pub scope_is_global: bool,
+    pub kw_rank: Option<usize>,
+    pub kw_score: Option<f64>,
+    pub vec_rank: Option<usize>,
+    pub cosine: Option<f64>,
+    pub floor_kept: bool,
+    /// Why the record is not in the results; "" when it is.
+    pub drop_reason: String,
+    pub rrf: f64,
+    pub final_rank: Option<usize>,
+}
+
+/// The explanation of one recall: the mode and floor it ran with, the pool sizes, and every
+/// candidate of both pools this reader may see (results first, then the dropped by best rank).
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct RecallExplain {
+    pub mode: String,
+    pub embedder: String,
+    pub floor_enabled: bool,
+    pub abs_cosine: f64,
+    pub abs_keyword: f64,
+    pub rel_ratio: f64,
+    pub pool: usize,
+    pub keyword_hits: usize,
+    pub vector_hits: usize,
+    pub hits: Vec<HitExplain>,
+}
+
 /// The local (embedded) memory engine: SQLite store + optional zvec vector index.
 pub struct LocalMemory {
     store: SqliteStore,
@@ -383,6 +419,10 @@ pub const IMPORTANCE_IS_SET_BY_THE_OPERATOR: &str = "importance is set by the op
 /// The refusal of an import of a governance kind (persona, protocol) by a write-restricted identity.
 pub const GOVERNANCE_KINDS_ARE_SET_BY_THE_OPERATOR: &str = "persona and protocol records are set by the operator";
 
+/// The refusal of an import of a skill record by a write-restricted identity: a skill is projected
+/// into every client's `~/.claude/skills`, so only the operator (`dmem skills import`) may write one.
+pub const SKILL_RECORDS_ARE_SET_BY_THE_OPERATOR: &str = "skill records are set by the operator";
+
 /// The refusal of an import by a write-restricted identity that sets `created_ms`
 /// (backdating is a migration capability of full-tenant writers only).
 pub const CREATED_MS_IS_SET_BY_THE_OPERATOR: &str = "created_ms is set by the operator";
@@ -623,10 +663,10 @@ fn floor_survivors_ref(
     use std::collections::HashSet;
     // Keyword-only mode: no cosine to gate on, so the bm25 relative gate is the floor.
     if vec.is_empty() {
-        let top_kw = kw.iter().map(|(_, s)| *s).fold(ref_kw.unwrap_or(f64::NEG_INFINITY), f64::max);
+        let top_kw = channel_top(kw.iter().map(|(_, s)| *s), ref_kw);
         let survivors: HashSet<String> = kw
             .iter()
-            .filter(|(_, s)| *s >= f.abs_keyword && (top_kw <= 0.0 || *s >= f.rel_ratio * top_kw))
+            .filter(|(_, s)| gate_fail(*s, f.abs_keyword, f.rel_ratio, top_kw).is_none())
             .map(|(u, _)| u.clone())
             .collect();
         // Small-corpus guard (09-08-2026): BM25 absolute
@@ -647,13 +687,10 @@ fn floor_survivors_ref(
         return survivors;
     }
     // Hybrid: cosine is the floor.
-    let top_c = vec.iter().map(|(_, s)| *s as f64).fold(ref_vec.unwrap_or(f64::NEG_INFINITY), f64::max);
+    let top_c = channel_top(vec.iter().map(|(_, s)| *s as f64), ref_vec);
     let mut keep: HashSet<String> = vec
         .iter()
-        .filter(|(_, s)| {
-            let s = *s as f64;
-            s >= f.abs_cosine && (top_c <= 0.0 || s >= f.rel_ratio * top_c)
-        })
+        .filter(|(_, s)| gate_fail(*s as f64, f.abs_cosine, f.rel_ratio, top_c).is_none())
         .map(|(u, _)| u.clone())
         .collect();
     // The empty/short-query sentinel (recent() boot rows) is never gated out.
@@ -663,6 +700,159 @@ fn floor_survivors_ref(
         }
     }
     keep
+}
+
+/// Why a channel member fails the relevance gate: below the absolute floor, or below `rel_ratio`
+/// of the channel's top.
+#[derive(Clone, Copy)]
+enum GateFail {
+    Absolute,
+    Relative,
+}
+
+/// The relevance gate for one member: `None` when it clears the absolute floor and, unless the
+/// channel's top is <= 0, `rel_ratio` of the top. Written so that a NaN score fails, as it always has.
+// The negated comparisons are deliberate: a NaN score must fail, which `<` would not give.
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
+fn gate_fail(score: f64, abs: f64, rel_ratio: f64, top: f64) -> Option<GateFail> {
+    if !(score >= abs) {
+        Some(GateFail::Absolute)
+    } else if !(top <= 0.0 || score >= rel_ratio * top) {
+        Some(GateFail::Relative)
+    } else {
+        None
+    }
+}
+
+/// A channel's reference top: its best magnitude, or the whole tenant's best when one is given.
+fn channel_top(scores: impl Iterator<Item = f64>, reference: Option<f64>) -> f64 {
+    scores.fold(reference.unwrap_or(f64::NEG_INFINITY), f64::max)
+}
+
+const SKILL_REASON: &str = "skill records are not recalled";
+#[cfg(feature = "zvec")]
+const NO_COSINE_REASON: &str = "no cosine hit: hybrid mode keeps only vector candidates that clear the cosine floor";
+const OUTRANKED_REASON: &str = "kept by the floor but cut by the limit or by another scope's copy of the same uri";
+
+fn keyword_reason(fail: GateFail, score: f64, f: &config::RecallFloor) -> String {
+    match fail {
+        GateFail::Absolute => format!("keyword -bm25 {score:.3} below the absolute floor {}", f.abs_keyword),
+        GateFail::Relative => format!("keyword -bm25 below {} of the top", f.rel_ratio),
+    }
+}
+
+#[cfg(feature = "zvec")]
+fn cosine_reason(fail: GateFail, score: f64, f: &config::RecallFloor) -> String {
+    match fail {
+        GateFail::Absolute => format!("cosine {score:.3} below the absolute floor {}", f.abs_cosine),
+        GateFail::Relative => format!("cosine below {} of the top cosine", f.rel_ratio),
+    }
+}
+
+/// The explain rows being built, each with its record's scope: the uri and scope identify the
+/// record when a result is matched back to its row.
+type ExplainRows = Vec<(String, HitExplain)>;
+
+fn explain_row(e: &Entry) -> (String, HitExplain) {
+    let h = HitExplain {
+        uri: e.uri.clone(),
+        title: e.title.clone(),
+        kind: e.kind.as_str().to_string(),
+        scope_is_global: e.scope.is_empty(),
+        ..Default::default()
+    };
+    (e.scope.clone(), h)
+}
+
+/// Explain rows of a keyword-only pool, in rank order. `keep` None = the floor is off.
+fn keyword_rows(scored: &[(Entry, f64)], keep: Option<&std::collections::HashSet<String>>, f: &config::RecallFloor, top: f64) -> ExplainRows {
+    scored
+        .iter()
+        .enumerate()
+        .map(|(i, (e, s))| {
+            let kept = keep.is_none_or(|k| k.contains(&e.uri));
+            let (scope, mut h) = explain_row(e);
+            h.kw_rank = Some(i + 1);
+            h.kw_score = s.is_finite().then_some(*s);
+            h.floor_kept = kept;
+            if !kept {
+                h.drop_reason = gate_fail(*s, f.abs_keyword, f.rel_ratio, top).map(|g| keyword_reason(g, *s, f)).unwrap_or_default();
+            }
+            (scope, h)
+        })
+        .collect()
+}
+
+/// Explain rows of a hybrid recall's two pools: one row per record in either pool. `tops` are
+/// the keyword and cosine references the floor used; with no vector pool the floor was the
+/// keyword gate, so a dropped record reads its keyword reason.
+#[cfg(feature = "zvec")]
+fn hybrid_rows(
+    kw: &[(String, f64)],
+    vec: &[(String, f32)],
+    entries: &std::collections::HashMap<String, Entry>,
+    keep: Option<&std::collections::HashSet<String>>,
+    f: &config::RecallFloor,
+    tops: (f64, f64),
+    score: &std::collections::HashMap<String, f64>,
+) -> ExplainRows {
+    use std::collections::HashMap;
+    let kw_at: HashMap<&str, (usize, f64)> = kw.iter().enumerate().map(|(i, (k, s))| (k.as_str(), (i + 1, *s))).collect();
+    let vec_at: HashMap<&str, (usize, f64)> = vec.iter().enumerate().map(|(i, (k, s))| (k.as_str(), (i + 1, *s as f64))).collect();
+    let keys = kw.iter().map(|(k, _)| k).chain(vec.iter().map(|(k, _)| k).filter(|k| !kw_at.contains_key(k.as_str())));
+    let mut rows = Vec::new();
+    for key in keys {
+        let Some(e) = entries.get(key) else { continue };
+        let (k_at, v_at) = (kw_at.get(key.as_str()).copied(), vec_at.get(key.as_str()).copied());
+        let kept = keep.is_none_or(|k| k.contains(key));
+        let (scope, mut h) = explain_row(e);
+        h.kw_rank = k_at.map(|x| x.0);
+        h.kw_score = k_at.and_then(|x| x.1.is_finite().then_some(x.1));
+        h.vec_rank = v_at.map(|x| x.0);
+        h.cosine = v_at.map(|x| x.1);
+        h.floor_kept = kept;
+        h.rrf = score.get(key).copied().unwrap_or(0.0);
+        if !kept {
+            h.drop_reason = match (vec.is_empty(), k_at, v_at) {
+                (true, Some((_, s)), _) => gate_fail(s, f.abs_keyword, f.rel_ratio, tops.0).map(|g| keyword_reason(g, s, f)).unwrap_or_default(),
+                (false, _, Some((_, c))) => gate_fail(c, f.abs_cosine, f.rel_ratio, tops.1).map(|g| cosine_reason(g, c, f)).unwrap_or_default(),
+                _ => NO_COSINE_REASON.to_string(),
+            };
+        }
+        rows.push((scope, h));
+    }
+    rows
+}
+
+/// Set the header of an explanation. A cosine gate that is switched off (`-inf`, the hash
+/// embedder) reports as cosine's lower bound, which admits every cosine.
+fn explain_header(ex: &mut RecallExplain, mode: &str, embedder: &str, f: &config::RecallFloor, pool: usize, keyword_hits: usize, vector_hits: usize) {
+    *ex = RecallExplain {
+        mode: mode.into(),
+        embedder: embedder.into(),
+        floor_enabled: f.enabled,
+        abs_cosine: f.abs_cosine.max(-1.0),
+        abs_keyword: f.abs_keyword,
+        rel_ratio: f.rel_ratio,
+        pool,
+        keyword_hits,
+        vector_hits,
+        hits: Vec::new(),
+    };
+}
+
+/// Fill `ex.hits` from the rows. A row's final rank is its place in `out`; a row that is not in
+/// the results and has no reason yet gets the skill reason or the outranked one.
+fn finish_explain(ex: &mut RecallExplain, mut rows: ExplainRows, out: &[Entry]) {
+    for (scope, h) in rows.iter_mut() {
+        h.final_rank = out.iter().position(|o| o.uri == h.uri && o.scope == *scope).map(|i| i + 1);
+        if h.final_rank.is_none() && h.drop_reason.is_empty() {
+            h.drop_reason = if h.kind == Kind::Skill.as_str() { SKILL_REASON } else { OUTRANKED_REASON }.to_string();
+        }
+    }
+    let best = |h: &HitExplain| h.kw_rank.into_iter().chain(h.vec_rank).min().unwrap_or(usize::MAX);
+    rows.sort_by_key(|(_, h)| (h.final_rank.is_none(), h.final_rank.unwrap_or(0), best(h)));
+    ex.hits = rows.into_iter().map(|(_, h)| h).collect();
 }
 
 /// The marker beside a tenant's vector directory recording that its index holds one slot per
@@ -1047,6 +1237,9 @@ fn one_per_uri(scored: Vec<(Entry, f64)>, own: Option<&str>) -> Vec<Entry> {
 fn record_key(uri: &str, scope: &str) -> String {
     format!("{}:{scope}{uri}", scope.len())
 }
+
+/// Per-kind ceiling for `persona_all`: every live persona/protocol record, not just the top few.
+pub(crate) const BOOT_ALL: usize = 200;
 
 impl LocalMemory {
     /// Open the embedded-mode tenant ($DM_TENANT, else "default"). `DM_WRITE_SCOPE` (the
@@ -1499,11 +1692,27 @@ impl LocalMemory {
     /// Import a record preserving its ORIGINAL creation/valid time (for v1->v2 migration).
     /// System time stays "now" (when we recorded it); valid/created time is the original.
     ///
-    /// A write-restricted identity (that is not scope-unbound) may not import persona or
-    /// protocol records, by either import path.
+    /// Persona, protocol and skill records are the operator's, by either import path. A
+    /// write-restricted identity (that is not scope-unbound) may import none of them. The operator
+    /// for a skill is a full-tenant identity with NO agent label (`dmem skills import`): an
+    /// agent-labelled token is refused even when it is full tenant, since a global skill is what
+    /// `sync` writes out.
     fn refuse_governance_kind(&self, kind: Kind) -> Result<()> {
-        if self.write_restricted() && !self.scope_unbound && matches!(kind, Kind::Persona | Kind::Protocol) {
-            return refuse(GOVERNANCE_KINDS_ARE_SET_BY_THE_OPERATOR);
+        // #42 (A): an agent label never imports the operator's persona or protocol, in any
+        // namespace, even when the token is full tenant (its boot injection reaches every agent).
+        if self.agent_view.is_some() && matches!(kind, Kind::Persona | Kind::Protocol) {
+            return refuse("agent-labelled identities cannot import persona or protocol records");
+        }
+        if self.write_restricted() && !self.scope_unbound {
+            if matches!(kind, Kind::Persona | Kind::Protocol) {
+                return refuse(GOVERNANCE_KINDS_ARE_SET_BY_THE_OPERATOR);
+            }
+            if kind == Kind::Skill {
+                return refuse(SKILL_RECORDS_ARE_SET_BY_THE_OPERATOR);
+            }
+        }
+        if kind == Kind::Skill && self.agent_view.is_some() {
+            return refuse(SKILL_RECORDS_ARE_SET_BY_THE_OPERATOR);
         }
         Ok(())
     }
@@ -1514,7 +1723,8 @@ impl LocalMemory {
     /// raise `importance` above the kind's default, which ranks the persona boot layer and
     /// recall. It may lower it. Full-tenant writers are unchanged, and so is a scope-unbound
     /// token that names a room (`set_scope_unbound`): it could write the same record global,
-    /// which reaches further, and the record still lands in the room it named.
+    /// which reaches further, and the record still lands in the room it named. Persona, protocol
+    /// and skill records are refused by `refuse_governance_kind`, on this path as on `import_record`.
     pub fn import_record_at(&self, kind: Kind, namespace: &str, title: &str, body: &str, created_ms: i64, importance: Option<i64>) -> Result<String> {
         require(title, "title")?;
         let namespace = namespace.trim_matches('/');
@@ -1637,22 +1847,32 @@ impl LocalMemory {
     }
 
     pub fn recall(&self, query: &str, limit: usize) -> Result<Vec<Entry>> {
-        self.recall_core(query, limit, &[], false)
+        self.recall_core(query, limit, &[], false, None)
+    }
+
+    /// `recall` with its explanation (`dmem recall --explain`): the same results, and every
+    /// candidate of both pools with its ranks, scores and why it was kept or dropped. Read-only:
+    /// it does not bump the access signals.
+    pub fn recall_explain(&self, query: &str, limit: usize) -> Result<(Vec<Entry>, RecallExplain)> {
+        let mut ex = RecallExplain::default();
+        let out = self.recall_core(query, limit, &[], false, Some(&mut ex))?;
+        Ok((out, ex))
     }
 
     /// The recall pipeline, optionally restricted to namespaces under any of `prefixes`
     /// (empty = the whole tenant). The restriction is applied inside both channels, before
     /// their pools are cut, so `limit` counts only records of those folders.
-    fn recall_core(&self, query: &str, limit: usize, prefixes: &[String], area_floor: bool) -> Result<Vec<Entry>> {
+    fn recall_core(&self, query: &str, limit: usize, prefixes: &[String], area_floor: bool, explain: Option<&mut RecallExplain>) -> Result<Vec<Entry>> {
         #[cfg(feature = "zvec")]
         if let Some(vindex) = &self.vindex {
-            return self.recall_hybrid(query, limit, vindex, prefixes, area_floor);
+            return self.recall_hybrid(query, limit, vindex, prefixes, area_floor, explain);
         }
         // Keyword-only: pull a deeper pool (so rescoring can promote beyond the top-`limit`
         // keyword hits), apply the relevance floor's keyword gate (drops the weak bm25 tail so a
         // 2-match query injects ~2, not the whole pool), then the modest runtime-signal rescoring.
         let pool = (limit * 2).max(10);
         let floor = config::recall_floor();
+        let mut rows: ExplainRows = Vec::new();
         let hits: Vec<Entry> = if floor.enabled {
             // No vector channel here, so the bm25 relative gate alone decides membership.
             // recall_scored preserves FTS-rank order and `filter` retains it, so rescore_keyword's
@@ -1661,6 +1881,9 @@ impl LocalMemory {
             let kw: Vec<(String, f64)> = scored.iter().map(|(e, s)| (e.uri.clone(), *s)).collect();
             let ref_kw = self.keyword_floor_reference(query, prefixes, area_floor)?;
             let keep = floor_survivors_ref(&kw, &[], &floor, limit, ref_kw, None);
+            if explain.is_some() {
+                rows = keyword_rows(&scored, Some(&keep), &floor, channel_top(kw.iter().map(|(_, s)| *s), ref_kw));
+            }
             let kept: Vec<Entry> = scored.into_iter().filter(|(e, _)| keep.contains(&e.uri)).map(|(e, _)| e).collect();
             // Operator visibility: a default-on floor that empties a non-empty pool must not look
             // like "matched nothing". Say so, with the top magnitude that was rejected.
@@ -1673,10 +1896,19 @@ impl LocalMemory {
             }
             kept
         } else {
-            self.store.recall_scored_in(query, pool, prefixes)?.into_iter().map(|(e, _)| e).collect()
+            let scored = self.store.recall_scored_in(query, pool, prefixes)?;
+            if explain.is_some() {
+                rows = keyword_rows(&scored, None, &floor, 0.0);
+            }
+            scored.into_iter().map(|(e, _)| e).collect()
         };
         let out = self.rescore_keyword(hits, limit);
-        self.bump_recalled(&out);
+        if let Some(ex) = explain {
+            explain_header(ex, "keyword-only", "none", &floor, pool, rows.len(), 0);
+            finish_explain(ex, rows, &out);
+        } else {
+            self.bump_recalled(&out);
+        }
         Ok(out)
     }
 
@@ -1699,7 +1931,7 @@ impl LocalMemory {
         if prefixes.is_empty() {
             return self.recall(query, limit);
         }
-        self.recall_core(query, limit, prefixes, area_floor)
+        self.recall_core(query, limit, prefixes, area_floor, None)
     }
 
     /// The best keyword magnitude of a whole-tenant recall, for a folder-scoped recall's relative
@@ -1714,7 +1946,7 @@ impl LocalMemory {
     /// Hybrid recall: SQLite FTS (keyword) + zvec (dense vector), fused by RRF, then nudged
     /// by runtime signals.
     #[cfg(feature = "zvec")]
-    fn recall_hybrid(&self, query: &str, limit: usize, vindex: &crate::zvec_index::ZvecIndex, prefixes: &[String], area_floor: bool) -> Result<Vec<Entry>> {
+    fn recall_hybrid(&self, query: &str, limit: usize, vindex: &crate::zvec_index::ZvecIndex, prefixes: &[String], area_floor: bool, mut explain: Option<&mut RecallExplain>) -> Result<Vec<Entry>> {
         use std::collections::HashMap;
         let pool = (limit * 2).max(10);
         // Pull both channels WITH their magnitudes: keyword hits carry -bm25 (and arrive already
@@ -1750,6 +1982,7 @@ impl LocalMemory {
         }
         let keep = if floor.enabled { Some(floor_survivors_ref(&kw, &vec, &floor, limit, ref_kw, ref_vec)) } else { None };
         let passes = |uri: &str| keep.as_ref().is_none_or(|k| k.contains(uri));
+        let read_only = explain.is_some();
 
         let k = 60.0_f64;
         let mut score: HashMap<String, f64> = HashMap::new();
@@ -1764,6 +1997,13 @@ impl LocalMemory {
             if passes(uri) {
                 *score.entry(uri.clone()).or_default() += 1.0 / (k + rank as f64 + 1.0);
             }
+        }
+        let mut rows: ExplainRows = Vec::new();
+        if let Some(ex) = explain.as_deref_mut() {
+            let tops = (channel_top(kw.iter().map(|(_, s)| *s), ref_kw), channel_top(vec.iter().map(|(_, s)| *s as f64), ref_vec));
+            rows = hybrid_rows(&kw, &vec, &entries, keep.as_ref(), &floor, tops, &score);
+            let mode = if vec.is_empty() { "keyword-only" } else { "hybrid" };
+            explain_header(ex, mode, self.embedder.name(), &floor, pool, kw.len(), vec.len());
         }
         // Every survivor is already hydrated (keyword hits by recall_scored, vector hits as their
         // own record above). Apply the modest runtime-signal multiplier AFTER RRF: a bounded
@@ -1786,6 +2026,9 @@ impl LocalMemory {
         }
         scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         let out: Vec<Entry> = one_per_uri(scored, self.write_scope.as_deref()).into_iter().take(limit).collect();
+        if let Some(ex) = explain {
+            finish_explain(ex, rows, &out);
+        }
         // Operator visibility: the floor emptied a non-empty pool (over-gating), distinct from a
         // genuine no-match. Report the top cosine that was rejected so the threshold can be judged.
         if floor.enabled && out.is_empty() && !(kw.is_empty() && vec.is_empty()) {
@@ -1795,7 +2038,9 @@ impl LocalMemory {
                 kw.len() + vec.len(), top_c, floor.abs_cosine, query.chars().take(50).collect::<String>()
             );
         }
-        self.bump_recalled(&out);
+        if !read_only {
+            self.bump_recalled(&out);
+        }
         Ok(out)
     }
 
@@ -2047,9 +2292,20 @@ impl LocalMemory {
     /// other agents' personas are excluded, so a token's identity decides which "I am ..." it is
     /// served. `None` = every record (exactly the pre-agent behaviour).
     pub fn persona_for(&self, agent: Option<&str>) -> Result<Vec<Entry>> {
-        let mut out = self.store.by_kind_for_agent("persona", agent, 5)?;
-        out.extend(self.store.by_kind_for_agent("protocol", agent, 5)?);
+        self.persona_for_limit(agent, 5)
+    }
+
+    /// `persona_for` with `limit` records per kind (persona and protocol each).
+    pub fn persona_for_limit(&self, agent: Option<&str>, limit: usize) -> Result<Vec<Entry>> {
+        let mut out = self.store.by_kind_for_agent("persona", agent, limit)?;
+        out.extend(self.store.by_kind_for_agent("protocol", agent, limit)?);
         Ok(out)
+    }
+
+    /// Every live persona and protocol record (agent-less, as `persona`): the session-start block
+    /// must not drop a rule, so it asks for all of them rather than the top 5 per kind.
+    pub fn persona_all(&self) -> Result<Vec<Entry>> {
+        self.persona_for_limit(None, BOOT_ALL)
     }
 
     /// Open reminders (kind=reminder), most important/recent first. The session-start greet
@@ -2115,7 +2371,9 @@ impl LocalMemory {
             }
         }
         if self.write_restricted() && !self.store.wholly_in_scope(from_uri, ws)? && !self.store.wholly_in_scope(to_uri, ws)? {
-            return refuse("an edge needs one endpoint that only this identity's write scope holds");
+            // same words as a missing endpoint: another audience holding the uri must not show
+            // (interim for #38; scope-keyed edges are the real fix)
+            return refuse(format!("edge endpoint not found (or not visible to this identity): {to_uri}"));
         }
         Ok(())
     }
@@ -2128,6 +2386,10 @@ impl LocalMemory {
     /// named no scope on a tenant that requires one) hears that reason first.
     fn guard_batch_graph_maintenance(&self) -> Result<()> {
         self.effective_write_scope()?;
+        // #42 (A): a labelled token is full tenant, but batch edges would bypass its agent tree.
+        if self.agent_view.is_some() {
+            return refuse("agent-labelled identities cannot run batch graph maintenance");
+        }
         if !self.full_tenant() {
             return refuse("batch graph maintenance needs a full-tenant token writing global");
         }
@@ -2430,6 +2692,14 @@ impl Memory {
             Memory::Remote(r) => r.recall(query, limit),
         }
     }
+    /// The explanation of a recall (`recall --explain`); the results are `recall`'s.
+    pub fn recall_explain(&self, query: &str, limit: usize) -> Result<RecallExplain> {
+        match self {
+            Memory::Local(l) => Ok(l.recall_explain(query, limit)?.1),
+            #[cfg(feature = "client")]
+            Memory::Remote(r) => r.recall_explain(query, limit),
+        }
+    }
     pub fn recall_as_of(&self, query: &str, limit: usize, as_of_ms: i64, valid_ms: i64) -> Result<Vec<Entry>> {
         match self {
             Memory::Local(l) => l.recall_as_of(query, limit, as_of_ms, valid_ms),
@@ -2471,6 +2741,13 @@ impl Memory {
             Memory::Local(l) => l.persona(),
             #[cfg(feature = "client")]
             Memory::Remote(r) => r.persona(),
+        }
+    }
+    pub fn persona_all(&self) -> Result<Vec<Entry>> {
+        match self {
+            Memory::Local(l) => l.persona_all(),
+            #[cfg(feature = "client")]
+            Memory::Remote(r) => r.persona_all(),
         }
     }
     pub fn reminders(&self, limit: usize) -> Result<Vec<Entry>> {
@@ -2668,18 +2945,15 @@ impl Memory {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::sqlite::SqliteStore;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    fn tmp_store() -> SqliteStore {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("dmtools-{}-{}-{}", std::process::id(), now_ms(), n));
+    pub(crate) fn tmp_store() -> SqliteStore {
+        let dir = crate::testutil::tmp_dir("tools");
         std::fs::create_dir_all(&dir).unwrap();
-        SqliteStore::open(&dir.join("t.db")).unwrap()
+        let store = SqliteStore::open(&dir.join("t.db")).unwrap();
+        crate::testutil::keep(dir);
+        store
     }
 
     fn ent(uri: &str, title: &str) -> Entry {
@@ -2770,6 +3044,27 @@ mod tests {
         let all: Vec<String> = m.persona().unwrap().into_iter().map(|e| e.title).collect();
         assert!(all.contains(&"Assistant Persona".to_string()) && all.contains(&"Analyst Persona".to_string()));
         assert_eq!(all.len(), 4);
+    }
+
+    #[test]
+    fn persona_for_limit_returns_every_live_persona_and_protocol() {
+        let m = LocalMemory::for_test(tmp_store());
+        for i in 0..7 {
+            m.import_record(Kind::Protocol, &format!("shared/protocol-{i}"), &format!("Protocol {i}"), "rule").unwrap();
+            let (ns, title) = (format!("shared/persona-{i}"), format!("Persona {i}"));
+            m.import_record(Kind::Persona, &ns, &title, "identity").unwrap();
+        }
+        assert_eq!(m.persona_for_limit(None, 200).unwrap().len(), 14, "every record reaches the list");
+        assert_eq!(m.persona_all().unwrap().len(), 14, "persona_all is the same full set");
+        assert_eq!(m.persona().unwrap().len(), 10, "persona() keeps its top 5 + 5");
+
+        m.import_record(Kind::Persona, "agents/assistant/persona", "Assistant Persona", "I am the assistant").unwrap();
+        m.import_record(Kind::Persona, "agents/analyst/persona", "Analyst Persona", "I am the analyst").unwrap();
+        let assistant: Vec<String> =
+            m.persona_for_limit(Some("assistant"), 200).unwrap().into_iter().map(|e| e.title).collect();
+        assert!(assistant.contains(&"Assistant Persona".to_string()), "own persona served");
+        assert!(!assistant.contains(&"Analyst Persona".to_string()), "another agent's tree stays hidden");
+        assert_eq!(assistant.len(), 15, "14 shared + the assistant's own");
     }
 
     #[test]
@@ -2917,7 +3212,10 @@ mod tests {
         // a leading '/' must not dodge the guard
         assert!(m.import_record(Kind::Persona, "/agents/analyst", "Fake", "slash bypass").is_err());
         assert!(m.remember("slash bypass", "/agents/analyst/notes", None, None, None).is_err());
-        assert!(m.import_record(Kind::Persona, "agents/assistant", "Assistant persona", "own tree ok").is_ok());
+        // #42 (A): a labelled identity imports no persona, even into its own tree; memory still does
+        let msg = refusal_of(m.import_record(Kind::Persona, "agents/assistant", "Assistant persona", "own tree ok"));
+        assert!(msg.starts_with("agent-labelled identities cannot"), "{msg}");
+        assert!(m.remember("own tree ok", "agents/assistant/notes", None, None, None).is_ok());
         assert!(m.remember("shared write ok", "resources/notes", None, None, None).is_ok());
         // retractions of the foreign record are rejected (reads as not-found)
         assert!(m.forget(&analyst_persona).is_err());
@@ -2950,7 +3248,7 @@ mod tests {
             m.import_record(Kind::Persona, "Agents/Analyst", "sneaky", "case bypass attempt").is_err(),
             "Agents/Analyst writes are guarded like agents/analyst"
         );
-        assert!(m.import_record(Kind::Persona, "Agents/ASSISTANT", "own tree, odd case", "fine").is_ok());
+        assert!(m.remember("fine", "Agents/ASSISTANT/notes", None, None, None).is_ok());
         m.set_agent_view(None);
         assert_eq!(m.edges_of(&analyst).unwrap().len(), 1, "unrestricted view unchanged");
     }
@@ -3097,8 +3395,10 @@ mod tests {
 
     #[cfg(feature = "zvec")]
     fn tmp_vdir() -> std::path::PathBuf {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        std::env::temp_dir().join(format!("dmtools-vec-{}-{}-{}", std::process::id(), now_ms(), n))
+        let d = crate::testutil::tmp_dir("tools-vec").with_siblings();
+        let p = d.path().to_path_buf();
+        crate::testutil::keep(d);
+        p
     }
 
     /// A purge that died after the database erase leaves the marker and the erased text's vectors;
@@ -3618,8 +3918,7 @@ mod tests {
         // vector index with ONE vector per uri under the bare-uri key - whichever scope saved
         // last. Here room a saved after the global record, so the global record's key holds
         // the room's text, and the room record has no slot of its own.
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("dmtools-mig-{}-{}-{}", std::process::id(), now_ms(), n));
+        let dir = crate::testutil::tmp_dir("tools-mig");
         std::fs::create_dir_all(&dir).unwrap();
         let (db, vdir) = (dir.join("t.db"), dir.join("vectors").join("t"));
         let embed = crate::embedder::HashEmbedder::new();
@@ -3728,7 +4027,7 @@ mod tests {
         let g2 = rec_as(&mut m, "", "Global two");
         as_scope(&mut m, "room:a");
         let msg = refusal_of(m.link(&g1, &g2, "about"));
-        assert!(msg.contains("only this identity's write scope holds"), "{msg}");
+        assert!(msg.contains("edge endpoint not found (or not visible to this identity)"), "{msg}");
         assert_eq!(m.store.raw_edge_count(&g1), 0, "nothing was linked");
         // nor may it cut the operator's edge between them
         as_full(&mut m);
@@ -3936,6 +4235,67 @@ mod tests {
     }
 
     #[test]
+    fn skill_records_are_refused_for_a_write_restricted_identity() {
+        let mut m = LocalMemory::for_test(tmp_store());
+        as_restricted_global_writer(&mut m, &["room:a"]);
+        let msg = refusal_of(m.import_record_at(Kind::Skill, "agent/skills", "Zs Skill", "x", 0, None));
+        assert_eq!(msg, SKILL_RECORDS_ARE_SET_BY_THE_OPERATOR);
+        assert_eq!(refusal_of(m.import_record(Kind::Skill, "agent/skills", "Zs Skill", "x")), SKILL_RECORDS_ARE_SET_BY_THE_OPERATOR);
+        assert!(all_rows(&m, &make_uri("agent/skills", Kind::Skill, "Zs Skill")).is_empty());
+        // the operator's full-tenant token (`dmem skills import`) still writes skills, by both paths
+        as_full(&mut m);
+        m.import_record_at(Kind::Skill, "agent/skills", "Zs Skill", "x", 0, None).unwrap();
+        m.import_record(Kind::Skill, "agent/skills", "Zs Skill Two", "x").unwrap();
+        assert_eq!(all_rows(&m, &make_uri("agent/skills", Kind::Skill, "Zs Skill")).len(), 1);
+        assert_eq!(all_rows(&m, &make_uri("agent/skills", Kind::Skill, "Zs Skill Two")).len(), 1);
+    }
+
+    #[test]
+    fn skill_records_are_refused_for_an_agent_labelled_identity() {
+        let mut m = LocalMemory::for_test(tmp_store());
+        // full tenant, but labelled with an agent: not the operator
+        as_full(&mut m);
+        m.set_agent_view(Some("analyst".into()));
+        assert_eq!(refusal_of(m.import_record_at(Kind::Skill, "agent/skills", "Ag Skill", "x", 0, None)), SKILL_RECORDS_ARE_SET_BY_THE_OPERATOR);
+        assert_eq!(refusal_of(m.import_record(Kind::Skill, "agent/skills", "Ag Skill", "x")), SKILL_RECORDS_ARE_SET_BY_THE_OPERATOR);
+        assert!(all_rows(&m, &make_uri("agent/skills", Kind::Skill, "Ag Skill")).is_empty());
+        // a protocol is refused for it too (#42 A): an agent label is not the operator
+        let msg = refusal_of(m.import_record_at(Kind::Protocol, "agent/protocol", "Ag Rule", "x", 0, None));
+        assert!(msg.starts_with("agent-labelled identities cannot"), "{msg}");
+        // the agent-less full identity still imports skills
+        m.set_agent_view(None);
+        m.import_record(Kind::Skill, "agent/skills", "Ag Skill", "x").unwrap();
+        assert_eq!(all_rows(&m, &make_uri("agent/skills", Kind::Skill, "Ag Skill")).len(), 1);
+    }
+
+    #[test]
+    fn agent_labelled_identity_cannot_import_governance_kinds_or_run_batch_maintenance() {
+        let mut m = LocalMemory::for_test(tmp_store());
+        as_full(&mut m);
+        m.set_agent_view(Some("assistant".into()));
+        for kind in [Kind::Persona, Kind::Protocol] {
+            let msg = refusal_of(m.import_record(kind, "agent/protocol", "Labelled rule", "x"));
+            assert!(msg.starts_with("agent-labelled identities cannot"), "{msg}");
+        }
+        // any namespace, and the migration form too
+        let msg = refusal_of(m.import_record_at(Kind::Protocol, "resources/notes", "Labelled rule two", "x", 0, None));
+        assert!(msg.starts_with("agent-labelled identities cannot"), "{msg}");
+        assert!(all_rows(&m, &make_uri("agent/protocol", Kind::Protocol, "Labelled rule")).is_empty());
+        let msg = refusal_of(m.reindex_links());
+        assert!(msg.starts_with("agent-labelled identities cannot"), "{msg}");
+        let msg = refusal_of(m.reindex_mentions(true));
+        assert!(msg.starts_with("agent-labelled identities cannot"), "{msg}");
+        // positive control: an ordinary record still imports for the labelled identity
+        m.import_record(Kind::Memory, "resources/notes", "Labelled note", "x").unwrap();
+        assert_eq!(all_rows(&m, &make_uri("resources/notes", Kind::Memory, "Labelled note")).len(), 1);
+        // positive control: the unlabelled full-tenant identity keeps the protocol import and both jobs
+        m.set_agent_view(None);
+        m.import_record(Kind::Protocol, "agent/protocol", "Operator rule", "x").unwrap();
+        m.reindex_links().unwrap();
+        m.reindex_mentions(true).unwrap();
+    }
+
+    #[test]
     fn restricted_global_writer_cannot_import_governance_kinds() {
         let mut m = LocalMemory::for_test(tmp_store());
         as_restricted_global_writer(&mut m, &["room:a"]);
@@ -4054,7 +4414,7 @@ mod tests {
         m.import_record(Kind::Runbook, "resources/workspace", "Shared two", "global again").unwrap();
         let ra = rec_as(&mut m, "room:a", "Room a only");
         as_restricted_global_writer(&mut m, &["room:a"]);
-        assert!(refusal_of(m.link(&shared, &ra, "about")).contains("only this identity's write scope holds"));
+        assert!(refusal_of(m.link(&shared, &ra, "about")).contains("edge endpoint not found (or not visible to this identity)"));
         m.link(&ra, &anchor, "about").unwrap();
         m.link(&shared, &anchor, "about").unwrap();
 
@@ -4207,7 +4567,7 @@ mod tests {
             self.1.embed(text)
         }
         fn embed_chunks(&self, text: &str) -> Vec<Vec<f32>> {
-            self.0.fetch_add(1, Ordering::SeqCst);
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.1.embed_chunks(text)
         }
         fn name(&self) -> &'static str {
@@ -4221,7 +4581,7 @@ mod tests {
         let counter = std::sync::Arc::new(CountingEmbedder(Default::default(), crate::embedder::HashEmbedder::new()));
         let mut m = LocalMemory::for_test_vec(tmp_store(), &tmp_vdir());
         m.embedder = counter.clone();
-        let embeds = || counter.0.load(Ordering::SeqCst);
+        let embeds = || counter.0.load(std::sync::atomic::Ordering::SeqCst);
         let uri = save_as(&mut m, "", "kestrel mounts: global procedure");
         save_as(&mut m, "room:a", "kestrel mounts: room a notes");
         as_full(&mut m);
@@ -4290,8 +4650,7 @@ mod tests {
         // Two shadowed uris in a pre-slot index; a checkpoint says the first is done (a run was
         // interrupted after it). The resumed migration does the second only, then records
         // completion and drops the checkpoint.
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("dmtools-resume-{}-{}-{}", std::process::id(), now_ms(), n));
+        let dir = crate::testutil::tmp_dir("tools-resume");
         std::fs::create_dir_all(&dir).unwrap();
         let (db, vdir) = (dir.join("t.db"), dir.join("vectors").join("t"));
         let embed = crate::embedder::HashEmbedder::new();
@@ -4602,6 +4961,144 @@ mod tests {
         assert_eq!(whole, all);
     }
 
+    // Pins today's recall ORDER for one fixture (a clear winner, a middling hit, a long diluted hit,
+    // an off-topic record), so the explain path can be shown not to reorder normal recall.
+    fn recall_order_fixture(m: &LocalMemory) {
+        m.import_record_at(Kind::Chunk, "Pin/strong.docx", "strong", "tender evaluation tender evaluation criteria", 1000, None).unwrap();
+        m.import_record_at(Kind::Chunk, "Pin/mid.docx", "mid", "tender evaluation notes", 1000, None).unwrap();
+        m.import_record_at(Kind::Chunk, "Pin/diluted.docx", "diluted", "a tender once in a long passage about lunch rosters parking permits printer toner and the evaluation of nothing", 1000, None).unwrap();
+        m.import_record_at(Kind::Chunk, "Pin/off.docx", "off", "gardening notes about roses", 1000, None).unwrap();
+    }
+
+    #[test]
+    fn recall_order_is_pinned_keyword_only() {
+        let _g = RECALL_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let m = LocalMemory::for_test(tmp_store());
+        recall_order_fixture(&m);
+        let titles: Vec<String> = m.recall("tender evaluation", 10).unwrap().into_iter().map(|e| e.title).collect();
+        assert_eq!(titles, ["strong", "mid"]);
+    }
+
+    #[cfg(feature = "zvec")]
+    #[test]
+    fn recall_order_is_pinned_hybrid() {
+        let _g = RECALL_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let m = LocalMemory::for_test_vec(tmp_store(), &tmp_vdir());
+        recall_order_fixture(&m);
+        let titles: Vec<String> = m.recall("tender evaluation", 10).unwrap().into_iter().map(|e| e.title).collect();
+        assert_eq!(titles, ["strong", "mid"]);
+    }
+
+    #[test]
+    fn recall_explain_matches_recall_and_explains_the_relative_drop_keyword_only() {
+        let _g = RECALL_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let m = LocalMemory::for_test(tmp_store());
+        recall_order_fixture(&m);
+        let plain: Vec<String> = m.recall("tender evaluation", 10).unwrap().into_iter().map(|e| e.uri).collect();
+        let (hits, ex) = m.recall_explain("tender evaluation", 10).unwrap();
+        assert_eq!(hits.into_iter().map(|e| e.uri).collect::<Vec<_>>(), plain);
+        assert_eq!((ex.mode.as_str(), ex.embedder.as_str(), ex.floor_enabled), ("keyword-only", "none", true));
+        let strong = ex.hits.iter().find(|h| h.title == "strong").unwrap();
+        assert_eq!((strong.final_rank, strong.kw_rank, strong.floor_kept, strong.drop_reason.as_str()), (Some(1), Some(1), true, ""));
+        let diluted = ex.hits.iter().find(|h| h.title == "diluted").unwrap();
+        assert!(diluted.kw_score.is_some() && diluted.final_rank.is_none() && !diluted.floor_kept);
+        assert_eq!(diluted.drop_reason, "keyword -bm25 below 0.45 of the top");
+        assert_eq!(ex.hits.len(), 3, "every keyword candidate is listed; the off-topic record is in no pool");
+    }
+
+    #[test]
+    fn recall_explain_with_the_floor_off_keeps_every_candidate() {
+        let _g = RECALL_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        std::env::set_var("DM_RECALL_FLOOR", "0");
+        let m = LocalMemory::for_test(tmp_store());
+        recall_order_fixture(&m);
+        let (hits, ex) = m.recall_explain("tender evaluation", 10).unwrap();
+        std::env::remove_var("DM_RECALL_FLOOR");
+        assert!(!ex.floor_enabled);
+        assert_eq!(hits.len(), 3, "the pre-floor pool, all three keyword matches");
+        assert!(ex.hits.iter().all(|h| h.floor_kept && h.final_rank.is_some() && h.drop_reason.is_empty()), "{ex:?}");
+    }
+
+    #[test]
+    fn gate_reasons_name_the_clause_that_failed() {
+        let f = floor(0.62, 0.3, 0.45);
+        assert!(gate_fail(0.2, 0.3, 0.45, 1.0).is_some_and(|g| matches!(g, GateFail::Absolute)));
+        assert!(gate_fail(0.4, 0.3, 0.45, 1.0).is_some_and(|g| matches!(g, GateFail::Relative)));
+        assert!(gate_fail(0.5, 0.3, 0.45, 0.6).is_none());
+        assert_eq!(keyword_reason(GateFail::Absolute, 0.2, &f), "keyword -bm25 0.200 below the absolute floor 0.3");
+        #[cfg(feature = "zvec")]
+        {
+            assert_eq!(cosine_reason(GateFail::Absolute, 0.3, &f), "cosine 0.300 below the absolute floor 0.62");
+            assert_eq!(cosine_reason(GateFail::Relative, 0.3, &f), "cosine below 0.45 of the top cosine");
+        }
+    }
+
+    /// An embedder whose vectors are fixed by content, so cosine is known: the query and the
+    /// strong record sit on one axis, a paraphrase ("panel scores bids", no word in common with
+    /// the query) at cosine 0.3, and everything else orthogonal.
+    #[cfg(feature = "zvec")]
+    struct ParaphraseEmbedder(crate::embedder::HashEmbedder);
+
+    #[cfg(feature = "zvec")]
+    impl crate::embedder::Embedder for ParaphraseEmbedder {
+        fn dim(&self) -> usize {
+            self.0.dim()
+        }
+        fn name(&self) -> &'static str {
+            "test-bge"
+        }
+        fn embed(&self, text: &str) -> Vec<f32> {
+            let mut v = vec![0f32; self.0.dim()];
+            if text.contains("panel scores bids") {
+                v[0] = 0.3;
+                v[1] = (1.0f32 - 0.09).sqrt();
+            } else if text.contains("tender evaluation") {
+                v[0] = 1.0;
+            } else {
+                v[2] = 1.0;
+            }
+            v
+        }
+    }
+
+    #[cfg(feature = "zvec")]
+    #[test]
+    fn recall_explain_lists_a_paraphrase_below_the_cosine_floor_as_dropped() {
+        let _g = RECALL_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let mut m = LocalMemory::for_test_vec(tmp_store(), &tmp_vdir());
+        m.embedder = std::sync::Arc::new(ParaphraseEmbedder(crate::embedder::HashEmbedder::new()));
+        m.import_record_at(Kind::Chunk, "Para/strong.docx", "strong", "tender evaluation criteria for the bid", 1000, None).unwrap();
+        m.import_record_at(Kind::Chunk, "Para/paraphrase.docx", "paraphrase", "the panel scores bids each week", 1000, None).unwrap();
+        m.import_record_at(Kind::Chunk, "Para/other.docx", "other", "gardening notes about roses", 1000, None).unwrap();
+        let (hits, ex) = m.recall_explain("tender evaluation", 10).unwrap();
+        assert_eq!((ex.mode.as_str(), ex.embedder.as_str()), ("hybrid", "test-bge"));
+        assert_eq!(hits.iter().map(|e| e.title.as_str()).collect::<Vec<_>>(), ["strong"]);
+        let para = ex.hits.iter().find(|h| h.title == "paraphrase").unwrap();
+        assert!(para.kw_rank.is_none() && para.final_rank.is_none() && !para.floor_kept);
+        assert!(para.cosine.is_some_and(|c| (c - 0.3).abs() < 1e-3), "{para:?}");
+        assert_eq!(para.drop_reason, "cosine 0.300 below the absolute floor 0.62");
+        let strong = ex.hits.iter().find(|h| h.title == "strong").unwrap();
+        assert_eq!((strong.final_rank, strong.kw_rank.is_some(), strong.drop_reason.as_str()), (Some(1), true, ""));
+        assert!(strong.vec_rank.is_some() && strong.cosine.is_some_and(|c| c > 0.99) && strong.rrf > 0.0);
+    }
+
+    #[cfg(feature = "zvec")]
+    #[test]
+    fn recall_explain_matches_recall_hybrid() {
+        let _g = RECALL_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let m = LocalMemory::for_test_vec(tmp_store(), &tmp_vdir());
+        recall_order_fixture(&m);
+        let plain: Vec<String> = m.recall("tender evaluation", 10).unwrap().into_iter().map(|e| e.uri).collect();
+        let (hits, ex) = m.recall_explain("tender evaluation", 10).unwrap();
+        assert_eq!(hits.into_iter().map(|e| e.uri).collect::<Vec<_>>(), plain);
+        assert_eq!(ex.mode, "hybrid");
+        for h in ex.hits.iter().filter(|h| h.final_rank.is_some()) {
+            assert!(h.vec_rank.is_some() && h.cosine.is_some() && h.rrf > 0.0 && h.floor_kept, "{h:?}");
+        }
+        let finals: Vec<usize> = ex.hits.iter().filter_map(|h| h.final_rank).collect();
+        assert_eq!(finals, (1..=plain.len()).collect::<Vec<_>>(), "results first, in rank order");
+    }
+
     // The relative gate (a hit must reach 45% of the best hit) is the part of the floor that
     // depends on the pool. A folder whose matches are all much weaker than the tenant's best is
     // gated by default (as a whole-tenant recall gates them) and found with the per-area floor.
@@ -4674,9 +5171,9 @@ mod tests {
     #[ignore]
     fn real_embedder_folder_recall() {
         let _g = crate::config::TEST_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let dir = std::env::temp_dir().join(format!("dmreal-{}-{}", std::process::id(), now_ms()));
+        let dir = crate::testutil::tmp_dir("real");
         let _ = std::fs::remove_dir_all(&dir);
-        std::env::set_var("DM_DATA_DIR", &dir);
+        std::env::set_var("DM_DATA_DIR", dir.path());
         let m = LocalMemory::open_tenant("realcheck").expect("open tenant");
         assert_ne!(m.embedder.name(), "hash", "this check needs the real embedder");
         eprintln!("REAL embedder = {} (dim {})", m.embedder.name(), m.embedder.dim());
@@ -4974,9 +5471,9 @@ mod floor_eval {
     #[test]
     fn floor_eval_calibrate() {
         let _g = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let dir = std::env::temp_dir().join(format!("dmeval-{}-{}", std::process::id(), now_ms()));
+        let dir = crate::testutil::tmp_dir("eval");
         let _ = std::fs::remove_dir_all(&dir);
-        std::env::set_var("DM_DATA_DIR", &dir);
+        std::env::set_var("DM_DATA_DIR", dir.path());
         let m = LocalMemory::open_tenant("eval").expect("open eval tenant");
         // HIGH-2 guard: a silent HashEmbedder fallback would make every cosine number bogus.
         assert_ne!(m.embedder.name(), "hash", "calibration needs a real embedder; build --features candle");

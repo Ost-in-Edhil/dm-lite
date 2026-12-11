@@ -1974,7 +1974,7 @@ mod tests {
     #[test]
     fn write_atomic_keeps_the_target_mode_and_never_leaves_a_temp_file() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("dmwa-{}-{}", std::process::id(), crate::entry::now_ms()));
+        let dir = crate::testutil::tmp_dir("wa");
         std::fs::create_dir_all(&dir).unwrap();
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         let f = dir.join("c.yaml");
@@ -2020,7 +2020,7 @@ mod tests {
 
     #[test]
     fn install_is_idempotent_and_remove_restores() {
-        let dir = std::env::temp_dir().join(format!("dmboot-{}-{}", std::process::id(), crate::entry::now_ms()));
+        let dir = crate::testutil::tmp_dir("boot");
         std::fs::create_dir_all(&dir).unwrap();
         let cfg = dir.join("config.json");
         // pre-existing UNRELATED hook must survive everything
@@ -2078,7 +2078,7 @@ mod tests {
 
     #[test]
     fn install_refuses_unparseable_config_and_backs_up_valid_ones() {
-        let dir = std::env::temp_dir().join(format!("dmboot3-{}-{}", std::process::id(), crate::entry::now_ms()));
+        let dir = crate::testutil::tmp_dir("boot3");
         std::fs::create_dir_all(&dir).unwrap();
         let cfg = dir.join("config.json");
         // a trailing comma (the classic hand-edit slip) must refuse, byte-identical
@@ -2145,7 +2145,7 @@ mod tests {
 
     #[test]
     fn opencode_write_config_refuses_jsonc_but_creates_missing() {
-        let dir = std::env::temp_dir().join(format!("dmoc-{}-{}", std::process::id(), crate::entry::now_ms()));
+        let dir = crate::testutil::tmp_dir("oc");
         std::fs::create_dir_all(&dir).unwrap();
         // a commented (JSONC) config must be refused and left byte-identical
         let jsonc = dir.join("opencode.jsonc");
@@ -2169,7 +2169,7 @@ mod tests {
 
     #[test]
     fn workbuddy_settings_wires_hooks_and_disables_auto_memory() {
-        let dir = std::env::temp_dir().join(format!("dmwb-{}-{}", std::process::id(), crate::entry::now_ms()));
+        let dir = crate::testutil::tmp_dir("wb");
         std::fs::create_dir_all(&dir).unwrap();
         let cfg = dir.join("settings.json");
         // pre-existing user state: an unrelated hook, an unrelated memory subkey, a sibling key
@@ -2236,7 +2236,7 @@ mod tests {
 
     #[test]
     fn workbuddy_plugin_and_marketplace_roundtrip() {
-        let home = std::env::temp_dir().join(format!("dmwbp-{}-{}", std::process::id(), crate::entry::now_ms()));
+        let home = crate::testutil::tmp_dir("wbp");
         std::fs::create_dir_all(&home).unwrap();
         let mp = home.join("plugins/marketplaces/dmem");
         workbuddy_write_plugin(&mp, "/abs/dmem").unwrap();
@@ -2268,7 +2268,7 @@ mod tests {
 
     #[test]
     fn workbuddy_mcp_prefers_existing_file_and_defaults_to_dotfile() {
-        let dir = std::env::temp_dir().join(format!("dmwbm-{}-{}", std::process::id(), crate::entry::now_ms()));
+        let dir = crate::testutil::tmp_dir("wbm");
         std::fs::create_dir_all(&dir).unwrap();
         // no file yet -> the runtime's default (.mcp.json) is created
         let p = workbuddy_mcp_install(&dir, "/abs/dmem", false).unwrap().unwrap();
@@ -2298,7 +2298,7 @@ mod tests {
 
     #[test]
     fn upsert_managed_block_inserts_replaces_and_removes_preserving_user_content() {
-        let dir = std::env::temp_dir().join(format!("dmblk-{}-{}", std::process::id(), crate::entry::now_ms()));
+        let dir = crate::testutil::tmp_dir("blk");
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("SOUL.md");
         std::fs::write(&f, "# My Soul\n\nUser prose stays.\n").unwrap();
@@ -2328,7 +2328,7 @@ mod tests {
 
     #[test]
     fn install_cleans_stale_session_end_from_older_versions() {
-        let dir = std::env::temp_dir().join(format!("dmboot2-{}-{}", std::process::id(), crate::entry::now_ms()));
+        let dir = crate::testutil::tmp_dir("boot2");
         std::fs::create_dir_all(&dir).unwrap();
         let cfg = dir.join("config.json");
         // an older dmem wired a SessionEnd hook; a re-bootstrap must drop it (CC rejects it)

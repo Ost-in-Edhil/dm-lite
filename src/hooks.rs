@@ -8,6 +8,7 @@
 //! envelope) for hosts that inject strings directly - the OpenCode plugin pushes hook output
 //! onto the system prompt as-is.
 
+use crate::entry::Entry;
 use crate::render;
 use crate::tools::Memory;
 use anyhow::Result;
@@ -33,6 +34,57 @@ fn emit(event: &str, text: &str, hermes: bool, raw: bool) {
     if let Some(out) = format_output(event, text, hermes, raw) {
         println!("{}", out);
     }
+}
+
+/// Claude Code persists a hook's stdout past 10,000 chars. The printed JSON is held to this many
+/// bytes, the stricter reading (bytes, not chars: the cap may count bytes).
+const HOOK_OUTPUT_CAP: usize = 9900;
+
+/// Whether a printed hook output of `printed` bytes is over HOOK_OUTPUT_CAP.
+fn still_over(printed: usize) -> bool {
+    printed > HOOK_OUTPUT_CAP
+}
+
+/// Renders at `budget`, then, while the printed hook output is over HOOK_OUTPUT_CAP, renders again
+/// with the budget lowered by the overshoot (overshoot plus 3% of the budget, never below 1000, at most 6 retries).
+/// Returns the text to emit; at the floor it returns the last render even when still over, and
+/// logs that it is over.
+fn fit_hook_output(
+    mut budget: usize,
+    event: &str,
+    hermes: bool,
+    raw: bool,
+    render: impl Fn(usize) -> Option<String>,
+) -> Option<String> {
+    const FLOOR: usize = 1000;
+    const MAX_RETRIES: usize = 6;
+    let start = budget;
+    let printed_of = |text: &str| format_output(event, text, hermes, raw).map_or(0, |s| s.len());
+    let mut text = render(budget)?;
+    let mut printed = printed_of(&text);
+    for _ in 0..MAX_RETRIES {
+        if !still_over(printed) || budget <= FLOOR {
+            break;
+        }
+        // Overshoot plus 3% of the budget: records load whole, so a render can stay the same size
+        // across a small cut; the extra step carries the budget past such a plateau.
+        budget = budget.saturating_sub((printed - HOOK_OUTPUT_CAP).max(1) + budget / 32).max(FLOOR);
+        text = render(budget)?;
+        printed = printed_of(&text);
+    }
+    if budget < start {
+        eprintln!(
+            "dmem hook: {event} block over the {HOOK_OUTPUT_CAP}-byte hook output cap; \
+             budget lowered {start} -> {budget}"
+        );
+    }
+    if still_over(printed) {
+        eprintln!(
+            "dmem hook: {event} output is still {printed} bytes, over the {HOOK_OUTPUT_CAP} cap after \
+             lowering the budget to {budget}; Claude Code will persist it"
+        );
+    }
+    Some(text)
 }
 
 /// Read the hook event JSON from stdin once (best-effort), returning both the raw text (for
@@ -77,28 +129,69 @@ fn debug_log(event: &str, hermes: bool, raw_stdin: &str, prompt: &str, first_tur
     }
 }
 
+/// The persona/protocol records the session-start block is built from: every live record, or
+/// (raw, the uncapped bootstrap consumers) the top 5 per kind as before.
+fn boot_records(m: &Memory, raw: bool) -> Result<Vec<Entry>> {
+    if raw { m.persona() } else { m.persona_all() }
+}
+
+/// True when persona or protocol holds exactly 5 records: the fixed answer of a server older than
+/// this client, which caps every kind at 5.
+fn looks_capped(records: &[Entry]) -> bool {
+    ["persona", "protocol"].iter().any(|kind| records.iter().filter(|e| e.kind.as_str() == *kind).count() == 5)
+}
+
 /// SessionStart: inject persona/protocol + a lean open-reminders greet. Recent/recalled memory
 /// rides the per-prompt UserPromptSubmit hook, NOT here, so the payload stays under Claude Code's
-/// 10,000-char hook-stdout cap (see render::SESSION_BUDGET; over the cap CC persists the block to
-/// a file and injects only a ~2KB preview, dropping the protocols from live context).
+/// 10,000-char hook-stdout cap. render::SESSION_BUDGET bounds the whole block; records that do not
+/// fit are listed by title (never cut mid-body), so no rule vanishes silently.
 pub fn session_start(hermes: bool, raw: bool) -> Result<()> {
     let (_, input) = read_stdin();
     let m = Memory::open()?;
-    let persona = m.persona();
+    let persona = boot_records(&m, raw);
     // A failed persona means the server is unreachable or stalled: skip the second remote call.
     let reminders = if persona.is_ok() { m.reminders(5).unwrap_or_default() } else { Default::default() };
     let persona = persona.unwrap_or_default();
-    // Raw consumers inject straight into a system prompt, so use the plain-markdown bootstrap
-    // projection (no injection fence); hook-JSON consumers keep the fenced session block.
-    let text = if raw {
-        render::render_bootstrap(&persona, &reminders)
-    } else {
-        render::render_session(&persona, &reminders)
-    };
-    let text = match work_state_line(input.as_ref()) {
+    if !raw {
+        for kind in ["persona", "protocol"] {
+            if persona.iter().filter(|e| e.kind.as_str() == kind).count() >= crate::tools::BOOT_ALL {
+                let ceiling = crate::tools::BOOT_ALL;
+                eprintln!("dmem hook: {kind} records reached the {ceiling} ceiling; some are not listed");
+            }
+        }
+        // Only a remote server can be old; a local store with 5 records is simply that many.
+        if crate::config::server_link().is_some() && looks_capped(&persona) {
+            eprintln!(
+                "dmem hook: the server returned exactly 5 persona or protocol records; a server older \
+                 than this client caps the answer at 5 per kind, so rules beyond the fifth may be missing \
+                 (upgrade the server)"
+            );
+        }
+    }
+    let work = work_state_line(input.as_ref());
+    let with_work = |text: String| match &work {
         Some(line) if !text.trim().is_empty() => format!("{text}\n{line}"),
-        Some(line) => line,
+        Some(line) => line.clone(),
         None => text,
+    };
+    // Raw consumers inject straight into a system prompt, so use the plain-markdown bootstrap
+    // projection (no injection fence); hook-JSON consumers keep the fenced session block, fitted
+    // so the printed hook output stays under the cap.
+    let text = if raw {
+        with_work(render::render_bootstrap(&persona, &reminders))
+    } else {
+        let note = std::cell::RefCell::new(None);
+        let text = fit_hook_output(render::SESSION_BUDGET, "SessionStart", hermes, raw, |budget| {
+            let (text, n) = render::render_session_noted(&persona, &reminders, budget);
+            *note.borrow_mut() = n;
+            Some(with_work(text))
+        })
+        .unwrap_or_default();
+        // The note of the render that stands, printed once (not once per retry).
+        if let Some(n) = note.into_inner() {
+            eprintln!("{n}");
+        }
+        text
     };
     emit("SessionStart", &text, hermes, raw);
     Ok(())
@@ -193,12 +286,15 @@ fn first_turn_from_hook_input(v: &serde_json::Value) -> bool {
         .unwrap_or(false)
 }
 
-/// The recall blocks (graph recall + optional save nudge) for one prompt. Runs on a worker
-/// thread so `user_prompt_submit` can enforce a deadline; it opens its own memory handle.
-fn recall_blocks(prompt: &str, input: Option<&serde_json::Value>) -> Result<Vec<String>> {
+/// The recall graph and the optional save nudge for one prompt; the caller renders and fits them.
+/// Runs on a worker thread so `user_prompt_submit` can enforce a deadline; it opens its own handle.
+fn recall_blocks(
+    prompt: &str,
+    input: Option<&serde_json::Value>,
+) -> Result<(crate::tools::RecallGraph, Option<String>)> {
     let mut m = Memory::open()?;
     m.set_project(project_from_hook_input(input));
-    let mut blocks: Vec<String> = Vec::new();
+    let mut nudge = None;
     // Persona/protocols are NOT injected here for Hermes: they live in SOUL.md (the always-on
     // system prompt, written by `dmem bootstrap --hermes`), so identity survives session resume
     // and compaction. This hook carries only the dynamic per-prompt layer: recall + save nudge.
@@ -232,10 +328,6 @@ fn recall_blocks(prompt: &str, input: Option<&serde_json::Value>) -> Result<Vec<
             }
         }
     };
-    let recall = render::render_recall_graph(&graph);
-    if !recall.trim().is_empty() {
-        blocks.push(recall);
-    }
     // cadence backstop: if nothing has been saved recently, remind to capture durable work.
     // Use the newest SAVE time (latest_save_ms), not recent(1): recent() orders by importance, so
     // it returns a persona/protocol record (importance 95) whose old timestamp made the nudge fire
@@ -244,10 +336,10 @@ fn recall_blocks(prompt: &str, input: Option<&serde_json::Value>) -> Result<Vec<
     if crate::config::save_nudge_enabled() {
         let latest = m.latest_save_ms().ok().flatten();
         if should_nudge(latest, crate::entry::now_ms()) {
-            blocks.push(render::render_nudge());
+            nudge = Some(render::render_nudge());
         }
     }
-    Ok(blocks)
+    Ok((graph, nudge))
 }
 
 /// A transport failure that a second call to the same server cannot fix: connect or timeout.
@@ -284,7 +376,7 @@ pub fn user_prompt_submit(arg: Option<String>, hermes: bool, raw: bool) -> Resul
     // The host kills the hook at ~8s, so a REMOTE recall runs on a worker with a deadline and an
     // unreachable server injects nothing instead of stalling every prompt. A local (embedded)
     // recall has no network to wait on, and its first run may need longer to load the model.
-    let blocks = if crate::config::server_link().is_some() {
+    let (graph, nudge) = if crate::config::server_link().is_some() {
         let (tx, rx) = std::sync::mpsc::channel();
         {
             let (prompt, input) = (prompt.clone(), input.clone());
@@ -303,7 +395,20 @@ pub fn user_prompt_submit(arg: Option<String>, hermes: bool, raw: bool) -> Resul
     } else {
         recall_blocks(&prompt, input.as_ref())?
     };
-    let text = blocks.join("\n");
+    // The recall graph is capped first; the save nudge (a whole block) rides on top of it.
+    let note = std::cell::RefCell::new(None);
+    let text = fit_hook_output(render::RECALL_TOTAL_CAP, "UserPromptSubmit", hermes, raw, |cap| {
+        let (recall, n) = render::render_recall_graph_noted(&graph, cap);
+        *note.borrow_mut() = n;
+        let mut blocks = vec![recall];
+        blocks.extend(nudge.clone());
+        let text = blocks.into_iter().filter(|b| !b.trim().is_empty()).collect::<Vec<_>>().join("\n");
+        (!text.trim().is_empty()).then_some(text)
+    })
+    .unwrap_or_default();
+    if let Some(n) = note.into_inner() {
+        eprintln!("{n}");
+    }
     debug_log("user_prompt_submit", hermes, &raw_in, &prompt, first_turn, text.len());
     emit("UserPromptSubmit", &text, hermes, raw);
     Ok(())
@@ -422,7 +527,7 @@ mod tests {
 
     #[test]
     fn the_events_cwd_names_the_project() {
-        let base = std::env::temp_dir().join(format!("dmhookproj-{}-{}", std::process::id(), crate::entry::now_ms()));
+        let base = crate::testutil::tmp_dir("hookproj");
         let repo = base.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         let git = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&repo).args(args).output().map(|o| o.status.success()).unwrap_or(false);
@@ -496,5 +601,110 @@ mod tests {
     fn claude_prompt_still_prefers_top_level_prompt() {
         let v = serde_json::json!({"prompt": "cc prompt", "user_message": "ignored"});
         assert_eq!(prompt_from_hook_input(&v, false).as_deref(), Some("cc prompt"));
+    }
+
+    #[test]
+    fn fit_hook_output_converges_under_the_cap() {
+        // The printed output grows 1:1 with the budget plus 500 chars: one retry brings it under.
+        let out = fit_hook_output(9500, "SessionStart", false, false, |b| Some("x".repeat(b + 500))).unwrap();
+        let printed = format_output("SessionStart", &out, false, false).unwrap();
+        assert!(printed.len() <= HOOK_OUTPUT_CAP, "{} bytes", printed.len());
+        assert!(out.len() < 9500 + 500, "the budget was lowered");
+    }
+
+    #[test]
+    fn hook_output_is_measured_in_bytes() {
+        // 5,000 two-byte chars: under the cap in chars, over it in bytes.
+        let printed = format_output("SessionStart", &"é".repeat(5000), false, false).unwrap();
+        assert!(still_over(printed.len()), "{} bytes", printed.len());
+        assert!(!still_over(HOOK_OUTPUT_CAP));
+        assert!(still_over(HOOK_OUTPUT_CAP + 1));
+    }
+
+    #[test]
+    fn fit_hook_output_returns_the_text_and_is_still_over_at_the_floor() {
+        let text = "x".repeat(20_000);
+        let out = fit_hook_output(9500, "SessionStart", false, false, |_| Some(text.clone()));
+        assert_eq!(out.as_deref(), Some(text.as_str()), "the text is returned, not dropped");
+        let printed = format_output("SessionStart", &text, false, false).unwrap();
+        assert!(still_over(printed.len()), "the still-over line is logged");
+    }
+
+    #[test]
+    fn fit_hook_output_crosses_a_plateau() {
+        // Whole records load or not, so the render stays at 9,950 bytes for every budget from
+        // 8,000 up: a cut by the overshoot alone (about 135 a retry) never leaves the plateau.
+        let render = |b: usize| Some("x".repeat(if b >= 8000 { 9950 } else { b + 1000 }));
+        let out = fit_hook_output(9500, "SessionStart", false, false, render).unwrap();
+        let printed = format_output("SessionStart", &out, false, false).unwrap();
+        assert!(printed.len() <= HOOK_OUTPUT_CAP, "{} bytes", printed.len());
+    }
+
+    #[test]
+    fn fit_hook_output_stops_at_the_floor() {
+        let seen = std::cell::RefCell::new(Vec::new());
+        let out = fit_hook_output(9500, "SessionStart", false, false, |b| {
+            seen.borrow_mut().push(b);
+            Some("x".repeat(20_000))
+        });
+        let seen = seen.into_inner();
+        assert!(seen.len() <= 7, "at most 6 retries: {seen:?}");
+        assert_eq!(seen.last().copied(), Some(1000), "never below the floor: {seen:?}");
+        assert_eq!(out.map(|s| s.len()), Some(20_000), "the last render is returned even over the cap");
+    }
+
+    #[test]
+    fn fit_hook_output_renders_once_when_under_the_cap() {
+        let calls = std::cell::Cell::new(0);
+        let out = fit_hook_output(9500, "UserPromptSubmit", false, false, |_| {
+            calls.set(calls.get() + 1);
+            Some("short".into())
+        });
+        assert_eq!(calls.get(), 1);
+        assert_eq!(out.as_deref(), Some("short"));
+    }
+
+    #[test]
+    fn fit_hook_output_lowers_the_budget_for_bytes_not_chars() {
+        // 9,500 two-byte chars are 19,000 bytes: over the cap in bytes, so the budget drops (in chars it would not).
+        let out = fit_hook_output(9500, "UserPromptSubmit", false, false, |b| Some("é".repeat(b))).unwrap();
+        assert!(out.chars().count() < 9500, "{} chars", out.chars().count());
+        let printed = format_output("UserPromptSubmit", &out, false, false).unwrap();
+        assert!(printed.len() <= HOOK_OUTPUT_CAP, "{} bytes", printed.len());
+    }
+
+    #[test]
+    fn fit_hook_output_nothing_to_render_is_none() {
+        assert!(fit_hook_output(9500, "SessionStart", false, false, |_| None).is_none());
+    }
+
+    #[test]
+    fn looks_capped_only_at_exactly_five_per_kind() {
+        use crate::entry::Kind;
+        let recs = |kind: Kind, n: usize| -> Vec<Entry> {
+            (0..n)
+                .map(|i| {
+                    let (uri, title) = (format!("daimon://t/{i}"), format!("t{i}"));
+                    Entry::new_now(uri, kind, "t".into(), title, String::new(), vec![], 50, "dk".into())
+                })
+                .collect()
+        };
+        assert!(!looks_capped(&recs(Kind::Protocol, 4)));
+        assert!(looks_capped(&recs(Kind::Persona, 5)));
+        assert!(looks_capped(&recs(Kind::Protocol, 5)));
+        assert!(!looks_capped(&recs(Kind::Protocol, 7)));
+        assert!(!looks_capped(&[]));
+    }
+
+    #[test]
+    fn boot_records_loads_every_protocol_and_raw_keeps_five() {
+        use crate::entry::Kind;
+        let l = crate::tools::LocalMemory::for_test(crate::tools::tests::tmp_store());
+        for i in 0..7 {
+            l.import_record(Kind::Protocol, &format!("shared/protocol-{i}"), &format!("Protocol {i}"), "rule").unwrap();
+        }
+        let m = Memory::Local(l);
+        assert_eq!(boot_records(&m, false).unwrap().len(), 7, "the session block asks for every record");
+        assert_eq!(boot_records(&m, true).unwrap().len(), 5, "raw keeps the top 5 per kind");
     }
 }

@@ -235,7 +235,7 @@ mod tests {
         let long = "t".repeat(80);
         assert_eq!(skip_line(7, Some(&long), "why"), format!("skip line 7 ({}): why", "t".repeat(60)));
 
-        let dir = std::env::temp_dir().join(format!("dmmigrate-{}-{}", std::process::id(), crate::entry::now_ms()));
+        let dir = crate::testutil::tmp_dir("migrate");
         std::fs::create_dir_all(&dir).unwrap();
         let mut l = crate::tools::LocalMemory::for_test(crate::sqlite::SqliteStore::open(&dir.join("t.db")).unwrap());
         // a scope-bound identity: its backdated record is refused, the others import
@@ -275,7 +275,7 @@ mod tests {
                 params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
             }
             let cert = params.self_signed(&key).unwrap();
-            let pem = std::env::temp_dir().join(format!("dmpin-{}-{}-{is_ca}.pem", std::process::id(), crate::entry::now_ms()));
+            let pem = crate::testutil::tmp_path(&format!("pin-{is_ca}"));
             std::fs::write(&pem, cert.pem()).unwrap();
             crate::tls::install_provider();
             let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der());

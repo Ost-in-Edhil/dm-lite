@@ -4,6 +4,8 @@
 //! of its own; `main.rs` is the CLI over these modules.
 
 pub mod bootstrap;
+#[cfg(test)]
+pub(crate) mod testutil;
 #[cfg(feature = "client")]
 pub mod client;
 #[cfg(feature = "client")]

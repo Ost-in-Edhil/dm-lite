@@ -17,7 +17,8 @@ use crate::sqlite::SqliteStore;
 use crate::store::MemoryStore;
 use crate::tools::Memory;
 use anyhow::{anyhow, Result};
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Component, Path};
 
 /// Namespace all skill records share.
 const SKILLS_NS: &str = "agent/skills";
@@ -55,13 +56,23 @@ fn parse_skill_frontmatter(text: &str) -> Result<(String, String)> {
 
 /// Reject names that could escape the skills root on `sync` or create a hidden/dotfile dir (path
 /// traversal, separators, or a leading dot like `.git` / `.ssh` / `.env` from attacker-set
-/// frontmatter when importing an untrusted SKILL.md).
+/// frontmatter when importing an untrusted SKILL.md). Only a single normal path component passes;
+/// `:` is refused too, since a Windows drive prefix would escape the root.
 fn safe_skill_name(name: &str) -> bool {
-    !name.is_empty()
-        && !name.starts_with('.')
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.contains("..")
+    let mut parts = Path::new(name).components();
+    let one_normal = matches!(parts.next(), Some(Component::Normal(p)) if p.to_str() == Some(name)) && parts.next().is_none();
+    one_normal && !name.starts_with('.') && !name.contains("..") && !name.contains([':', '\0', '\\'])
+}
+
+/// Is this record one `sync` may project? Only the skills namespace in the global scope: a record
+/// planted anywhere else must never reach a client's `~/.claude/skills`.
+pub fn is_servable(e: &Entry) -> bool {
+    e.namespace == SKILLS_NS && e.scope.is_empty()
+}
+
+/// `symlink_metadata`, so a link is seen as a link and never followed.
+fn is_symlink(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).map(|m| m.file_type().is_symlink()).unwrap_or(false)
 }
 
 /// CORE (testable): import every `<dir>/<name>/SKILL.md` as a `skill` record. Idempotent: the
@@ -111,20 +122,36 @@ pub fn import_dir(mem: &Memory, dir: &Path) -> Result<(usize, usize)> {
 }
 
 /// CORE (testable): materialize skill records to `<root>/<name>/SKILL.md` (overwrite). The body is
-/// written verbatim. Names failing `safe_skill_name` are skipped. Returns the count written.
+/// written verbatim. Names failing `safe_skill_name` are skipped, and so is every title carried by
+/// more than one safe record (which one is the skill would be arbitrary), as is a target that is
+/// already a symlink (a write would follow it out of the root). Returns the count written.
 pub fn sync_to(records: &[Entry], root: &Path) -> Result<usize> {
+    // Case-insensitive: on a case-insensitive file system "Foo" and "foo" are one directory.
+    let key = |r: &Entry| r.title.trim().to_lowercase();
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for r in records.iter().filter(|r| safe_skill_name(r.title.trim())) {
+        *counts.entry(key(r)).or_insert(0) += 1;
+    }
+    for (title, c) in counts.iter().filter(|(_, c)| **c > 1) {
+        let shown: String = title.chars().take(80).collect();
+        eprintln!("dmem: skills sync: title {shown:?} appears {c} times (case-insensitive); not written");
+    }
     let mut n = 0usize;
     for r in records {
         let name = r.title.trim();
-        if !safe_skill_name(name) {
+        if !safe_skill_name(name) || counts.get(&key(r)).copied().unwrap_or(0) > 1 {
             continue;
         }
         let dir = root.join(name);
+        let target = dir.join("SKILL.md");
+        if is_symlink(&dir) || is_symlink(&target) {
+            eprintln!("dmem: skills sync: {name:?} is a symlink under {}; not written", root.display());
+            continue;
+        }
         std::fs::create_dir_all(&dir).map_err(|e| anyhow!("create {}: {e}", dir.display()))?;
         // Atomic write: a crash mid-write must not leave a 0-byte / partial SKILL.md that Claude
         // Code then loads. Write a temp sibling, fsync, then rename (POSIX rename is atomic, so the
         // target is always either the old full file or the new full file).
-        let target = dir.join("SKILL.md");
         let tmp = dir.join(format!(".SKILL.md.tmp.{}", std::process::id()));
         {
             use std::io::Write;
@@ -189,24 +216,24 @@ fn local_skills() -> Result<Vec<Entry>> {
     if let Some(s) = config::scope() {
         store.set_read_scopes(Some(vec![s]));
     }
-    store.by_kind("skill", 100_000)
+    Ok(servable_from(store.by_kind("skill", 100_000)?))
+}
+
+/// The records `sync` may project: only the servable ones (`is_servable`).
+fn servable_from(records: Vec<Entry>) -> Vec<Entry> {
+    records.into_iter().filter(is_servable).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::entry::now_ms;
     use crate::sqlite::SqliteStore;
     use crate::tools::LocalMemory;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    fn uniq(tag: &str) -> PathBuf {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let p = std::env::temp_dir().join(format!("dmskills-{tag}-{}-{}-{}", std::process::id(), now_ms(), n));
-        std::fs::create_dir_all(&p).unwrap();
+    fn uniq(tag: &str) -> std::path::PathBuf {
+        let d = crate::testutil::tmp_dir(&format!("skills-{tag}"));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.path().to_path_buf();
+        crate::testutil::keep(d);
         p
     }
 
@@ -241,6 +268,74 @@ mod tests {
         for bad in ["", ".", "..", ".git", ".ssh", ".env", "../evil", "a/b", "a\\b", "x..y"] {
             assert!(!safe_skill_name(bad), "{bad} must be rejected");
         }
+    }
+
+    #[test]
+    fn safe_skill_name_accepts_one_normal_component_only() {
+        for bad in ["a:b", "C:x", "a\\b", "x\0y", "..", "a/b", ".", ""] {
+            assert!(!safe_skill_name(bad), "{bad:?} must be rejected");
+        }
+        for good in ["acme-sop-merge", "skill_1.v2"] {
+            assert!(safe_skill_name(good), "{good} must be accepted");
+        }
+    }
+
+    #[test]
+    fn is_servable_only_the_skills_namespace_in_global_scope() {
+        let rec = |ns: &str, scope: &str| {
+            let mut e = Entry::new_now("daimon://x".into(), Kind::Skill, ns.into(), "s".into(), "b".into(), vec![], 75, "daimon://x".into());
+            e.scope = scope.into();
+            e
+        };
+        assert!(is_servable(&rec(SKILLS_NS, "")));
+        assert!(!is_servable(&rec("resources/notes", "")), "another namespace");
+        assert!(!is_servable(&rec(SKILLS_NS, "room:a")), "a room-scoped skill");
+    }
+
+    #[test]
+    fn servable_from_drops_another_namespace_and_a_room_scoped_skill() {
+        let rec = |ns: &str, scope: &str| {
+            let mut e = Entry::new_now("daimon://x".into(), Kind::Skill, ns.into(), "s".into(), "b".into(), vec![], 75, "daimon://x".into());
+            e.scope = scope.into();
+            e
+        };
+        let kept = servable_from(vec![rec("resources/notes", ""), rec(SKILLS_NS, "room:a"), rec(SKILLS_NS, "")]);
+        assert_eq!(kept.len(), 1, "only the global skills-namespace record stays");
+        assert!(kept[0].namespace == SKILLS_NS && kept[0].scope.is_empty());
+    }
+
+    #[test]
+    fn sync_writes_nothing_for_a_duplicate_title() {
+        let out = uniq("home");
+        let rec = |title: &str, body: &str| {
+            Entry::new_now("daimon://x".into(), Kind::Skill, SKILLS_NS.into(), title.into(), body.into(), vec![], 75, "daimon://x".into())
+        };
+        // a case-variant pair is a duplicate too: both pass safe_skill_name, and one directory
+        // would hold both on a case-insensitive file system
+        let recs = [rec("dup-skill", "one"), rec("dup-skill", "two"), rec("Dup-Skill", "three"), rec("ok-skill", "fine")];
+        assert_eq!(sync_to(&recs, &out).unwrap(), 1, "only the unique title is written");
+        assert!(!out.join("dup-skill").exists(), "no file for any of the duplicates");
+        assert!(!out.join("Dup-Skill").exists(), "no file for the case variant either");
+        assert_eq!(std::fs::read_to_string(out.join("ok-skill").join("SKILL.md")).unwrap(), "fine");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_refuses_an_existing_symlink_target() {
+        let out = uniq("home");
+        let outside = uniq("outside");
+        std::fs::write(outside.join("SKILL.md"), "keep").unwrap();
+        // a skill directory that is a symlink out of the root
+        std::os::unix::fs::symlink(&outside, out.join("linked-dir")).unwrap();
+        // a real skill directory whose SKILL.md is a symlink out of the root
+        std::fs::create_dir_all(out.join("linked-file")).unwrap();
+        std::os::unix::fs::symlink(outside.join("SKILL.md"), out.join("linked-file").join("SKILL.md")).unwrap();
+        let rec = |title: &str| {
+            Entry::new_now("daimon://x".into(), Kind::Skill, SKILLS_NS.into(), title.into(), "new body".into(), vec![], 75, "daimon://x".into())
+        };
+        assert_eq!(sync_to(&[rec("linked-dir"), rec("linked-file")], &out).unwrap(), 0, "both are refused");
+        assert_eq!(std::fs::read_to_string(outside.join("SKILL.md")).unwrap(), "keep", "nothing written through the links");
+        assert!(std::fs::symlink_metadata(out.join("linked-file").join("SKILL.md")).unwrap().file_type().is_symlink());
     }
 
     #[test]
@@ -332,5 +427,46 @@ mod tests {
         );
         assert_eq!(sync_to(&[evil], &out).unwrap(), 0, "traversal name must be skipped");
         assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0, "nothing written under root");
+    }
+
+    #[test]
+    fn sync_skips_unsafe_names_and_writes_nothing_outside_root() {
+        let out = uniq("home");
+        let esc = format!("dmskills-esc-{}", out.file_name().unwrap().to_string_lossy());
+        let rec = |title: &str| {
+            Entry::new_now(
+                "daimon://x".into(), Kind::Skill, SKILLS_NS.into(), title.into(),
+                "body".into(), vec![], 75, "daimon://x".into(),
+            )
+        };
+        let recs = [rec(&format!("../{esc}")), rec(".hidden"), rec("a/b")];
+        assert_eq!(sync_to(&recs, &out).unwrap(), 0, "every unsafe name must be skipped");
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0, "nothing written under root");
+        assert!(!out.parent().unwrap().join(&esc).exists(), "nothing written outside root");
+    }
+
+    #[test]
+    fn sync_overwrites_skill_atomically_and_leaves_non_skill_dirs_alone() {
+        let out = uniq("home");
+        let skill = out.join("skill-alpha");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "stale").unwrap();
+        let other = out.join("hand-made");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("notes.txt"), "keep").unwrap();
+        let body = "---\nname: skill-alpha\ndescription: \"fresh\"\n---\n\nnew body\n";
+        let rec = Entry::new_now(
+            "daimon://x".into(), Kind::Skill, SKILLS_NS.into(), "skill-alpha".into(),
+            body.into(), vec![], 75, "daimon://x".into(),
+        );
+        assert_eq!(sync_to(&[rec], &out).unwrap(), 1);
+        assert_eq!(std::fs::read_to_string(skill.join("SKILL.md")).unwrap(), body, "overwritten with the record body");
+        let stray = std::fs::read_dir(&skill)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with(".SKILL.md.tmp"))
+            .count();
+        assert_eq!(stray, 0, "no temp file left behind");
+        assert_eq!(std::fs::read_to_string(other.join("notes.txt")).unwrap(), "keep", "non-skill sibling untouched");
+        assert!(!other.join("SKILL.md").exists(), "no SKILL.md created in a non-record sibling");
     }
 }

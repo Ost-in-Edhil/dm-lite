@@ -141,11 +141,25 @@ container and caps the container at that many CPUs. `nice` alone does not slow t
 because the container's processes belong to dockerd, not to the shell that started them. The
 job count does not change the binary.
 
+The build keeps no cargo cache between runs (no Docker volumes): it downloads every crate fresh, which adds
+a few minutes, so a release build is never one that an earlier build could have prepared.
+
 It builds the image in `contrib/release-builder` (Ubuntu 24.04 by digest, so glibc 2.39; Rust
 1.99.1 with `rust-src`) and runs the commands below in it, with the checkout mounted read-only
 at `/dm-lite`, `CARGO_HOME=/cargo` and a fresh target directory on the host (printed at the end,
-default `/var/tmp/dmem-build.XXXXXX`) and writes `BUILD` there (the commit and the sha256 of the
-library); `package-release.sh` refuses a binary whose `BUILD` names another commit or library. Inside, the remapped directories already have the names
+default `/var/tmp/dmem-build.XXXXXX`) and writes `BUILD` there: `commit` (HEAD) and `lib` (the sha256
+of the library), both taken before the build starts, and `bin` (the sha256 of `release/dmem`) after it.
+`package-release.sh` refuses a binary with no `BUILD` beside it, or whose `BUILD` names another commit
+or library, has no `bin` line, or names another binary.
+
+The script passes only `UID` and `GID` as `--build-arg`; it never passes `RUSTUP_VERSION` or
+`RUSTUP_INIT_SHA256`, so the image always uses the two values written in the Dockerfile
+(`rustup-init` is fetched at build time and checked against that sha256 before it runs). When rustup
+is updated, bump both ARGs together in `contrib/release-builder/Dockerfile`; changing one alone
+makes the image build fail at the checksum. The release container is for Linux x86_64 hosts only
+(the Dockerfile fetches the `x86_64-unknown-linux-gnu` `rustup-init`).
+
+Inside, the remapped directories already have the names
 the remapping gives them, so the host's own paths cannot reach the binary, and the binary does
 not depend on the host's glibc. Its build of 0.4.3 on a glibc 2.41 host gave the same bytes as
 the hand build on a 2.39 host, archive and signature included. To build a tag older than the
@@ -184,7 +198,9 @@ result and refuses a binary that still has either.
 
 The binary is `$CARGO_TARGET_DIR/release/dmem`. The same compiler, flags and dependencies give
 the same binary; a different toolchain does not promise it. The image's apt toolchain (gcc, binutils, cmake) is not pinned: the build prints the gcc version and the image id, so record them with the release. What the script makes reproducible
-is the archive, from a given binary.
+is the archive, from a given binary. A hand build has no `BUILD`, so `package-release.sh` refuses it
+unless it is given `--hand-build`, which packages it with a warning and says in its summary that the
+commit, library and binary were not verified.
 
 ## 4. Package
 
@@ -193,7 +209,9 @@ scripts/package-release.sh --binary $CARGO_TARGET_DIR/release/dmem \
     --lib $ZVEC_LIB_DIR/libzvec_c_api.so          # --out DIR; default ~/staging/dm-lite-vX.Y.Z
 ```
 
-It refuses a dirty tree (untracked files included), a version with no changelog section, a tag
+It refuses a binary with no `BUILD` beside it (`<out>/BUILD` for `<out>/release/dmem`), or a `BUILD`
+whose `commit`, `lib` or `bin` does not match HEAD, `--lib` or the binary, unless `--hand-build` is
+given for a hand build (section 3). It refuses a dirty tree (untracked files included), a version with no changelog section, a tag
 on another commit, an existing archive, a binary that is not a 64-bit x86-64 ELF, whose RUNPATH
 is not exactly `$ORIGIN:$ORIGIN/../lib`, that does not run with an empty environment from a
 `bin/` + `lib/` layout (`--version` and `login --help` from `/`, as the installer probes it), that embeds a path under `/home`, `/Users` or `/root`, that is not the
@@ -202,7 +220,8 @@ is not exactly `$ORIGIN:$ORIGIN/../lib`, that does not run with an empty environ
 or notice that is not current, and a library whose soname is not `libzvec_c_api.so`. It then
 writes `dmem-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz`, `SHA256SUMS` (the archive) and `COMMIT`
 (the commit) into the output directory, and prints the binary's sha256 and the rsign command.
-It never builds, signs, tags, uploads or pushes.
+With `--hand-build` and no `BUILD`, it also writes `HAND-BUILD` there, a text file that says the archive is not a
+container build. Ship `HAND-BUILD` beside the archive, never inside it. It never builds, signs, tags, uploads or pushes.
 
 Same inputs give the same bytes: members in the byte order of an explicit list, owner 0, fixed
 modes, the commit's time, gzip without name or timestamp. To check, delete the archive and run

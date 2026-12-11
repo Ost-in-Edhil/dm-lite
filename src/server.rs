@@ -1356,6 +1356,12 @@ struct RecentReq {
 }
 
 #[derive(Deserialize)]
+struct PersonaReq {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
 struct HistoryReq {
     uri: String,
     #[serde(default)]
@@ -1767,14 +1773,31 @@ async fn recall_h(State(st): State<AppState>, headers: HeaderMap, Json(req): Jso
     .await
 }
 
+/// `/recall` with its explanation (`dmem recall --explain`). Takes the `/recall` body; only
+/// `query` and `limit` are used, and the reader's gates are those of `/recall`.
+async fn recall_explain_h(State(st): State<AppState>, headers: HeaderMap, Json(req): Json<RecallReq>) -> ApiResp {
+    let plan = EmbedPlan::query(req.query.clone());
+    with_tenant_plan(&st, &headers, false, move || plan, move |m, _agent| {
+        let (_, ex) = m.recall_explain(&req.query, req.limit.unwrap_or(6).min(MAX_LIMIT))?;
+        Ok(json!(ex))
+    })
+    .await
+}
+
 async fn recent_h(State(st): State<AppState>, headers: HeaderMap, Json(req): Json<RecentReq>) -> ApiResp {
     with_tenant(&st, &headers, false, move |m, _agent| Ok(json!(m.recent(req.limit.unwrap_or(10).min(MAX_LIMIT))?))).await
 }
 
-async fn persona_h(State(st): State<AppState>, headers: HeaderMap) -> ApiResp {
+async fn persona_h(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResp {
     // The token's agent identity picks the persona set: an agent gets shared governance + its
     // own agents/<agent>/ records; an agent-less token keeps the legacy everything.
-    with_tenant(&st, &headers, false, |m, agent| Ok(json!(m.persona_for(agent.as_deref())?))).await
+    // Optional `limit` per kind; no body or no field keeps the old top 5.
+    let limit = serde_json::from_slice::<PersonaReq>(&body)
+        .ok()
+        .and_then(|r| r.limit)
+        .unwrap_or(5)
+        .clamp(1, crate::tools::BOOT_ALL);
+    with_tenant(&st, &headers, false, move |m, agent| Ok(json!(m.persona_for_limit(agent.as_deref(), limit)?))).await
 }
 
 async fn reminders_h(State(st): State<AppState>, headers: HeaderMap, Json(req): Json<RecentReq>) -> ApiResp {
@@ -2051,6 +2074,9 @@ struct AdminAddReq {
     scope_write: Option<String>,
     #[serde(default)]
     adapter: bool,
+    /// With `adapter` and no `scope_read`: the adapter is uncapped on purpose (#42 F2).
+    #[serde(default)]
+    adapter_uncapped: bool,
 }
 
 #[derive(Deserialize)]
@@ -2071,6 +2097,7 @@ async fn admin_add_h(State(st): State<AppState>, headers: HeaderMap, Json(req): 
                 req.scope_read.as_deref().unwrap_or(&[]),
                 req.scope_write.as_deref(),
                 req.adapter,
+                req.adapter_uncapped,
             )?;
             (t, tok)
         } else {
@@ -2382,6 +2409,7 @@ fn router_with_state(state: AppState) -> Router {
         .route("/metrics", get(metrics_h))
         .route("/capabilities", get(capabilities_h))
         .route("/recall", post(recall_h))
+        .route("/recall_explain", post(recall_explain_h))
         .route("/recent", post(recent_h))
         .route("/persona", post(persona_h))
         .route("/reminders", post(reminders_h))
@@ -2856,8 +2884,8 @@ mod tests {
     #[test]
     fn generated_cert_is_reused_across_restarts_until_the_sans_change() {
         let _g = env_lock();
-        let dir = std::env::temp_dir().join(format!("dmtls-{}-{}", std::process::id(), crate::entry::now_ms()));
-        std::env::set_var("DM_DATA_DIR", &dir);
+        let dir = crate::testutil::tmp_dir("tls");
+        std::env::set_var("DM_DATA_DIR", dir.path());
         let first = generate_self_signed("127.0.0.1:8077", &[]).unwrap();
         let again = generate_self_signed("127.0.0.1:8077", &[]).unwrap();
         assert_eq!(first, again, "a restart keeps the pinned certificate");
@@ -2922,12 +2950,12 @@ mod tests {
 
     /// A fresh isolated data dir + IAM with one tenant: (dir, iam, full-tenant token, adapter token).
     fn scope_fixture(tag: &str) -> (std::path::PathBuf, crate::iam::Iam, String, String) {
-        let dir = std::env::temp_dir().join(format!("dm{tag}-{}-{}", std::process::id(), crate::entry::now_ms()));
+        let dir = crate::testutil::tmp_path(tag);
         std::env::set_var("DM_DATA_DIR", &dir);
         std::fs::create_dir_all(&dir).unwrap();
         let iam = crate::iam::Iam::open_at(&dir.join("iam.db")).unwrap();
         let (_t, full) = iam.create_tenant(tag, "", "", None).unwrap();
-        let adapter = iam.mint_scoped_token(tag, "bridge", None, &[], None, true).unwrap();
+        let adapter = iam.mint_scoped_token(tag, "bridge", None, &[], None, true, true).unwrap();
         (dir, iam, full, adapter)
     }
 
@@ -2936,6 +2964,43 @@ mod tests {
         let c = rusqlite::Connection::open(dir.join("tenants").join(format!("{tenant}.db"))).unwrap();
         let mut st = c.prepare("SELECT scope FROM entries WHERE uri=?1 AND system_to_ms IS NULL ORDER BY scope").unwrap();
         st.query_map([uri], |r| r.get::<_, String>(0)).unwrap().map(|r| r.unwrap()).collect()
+    }
+
+    /// `/recall_explain` reads through `/recall`'s gates and explains that recall: its kept hits,
+    /// in final-rank order, are `/recall`'s results; another room never sees a room's record (in
+    /// its title, uri or scope); and no token is refused.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn recall_explain_reads_through_the_same_gates_over_http() {
+        let _g = env_lock();
+        let (_dir, iam, full, bridge) = scope_fixture("explainx");
+        let app = router(Arc::new(BearerAuth::from_env().unwrap()), Some(iam));
+        let (st, v) = post_as(&app, "/import", &full, json!({"kind": "runbook", "namespace": "resources/workspace", "title": "zxq shared runbook", "body": "zxq shared runbook: operator curated steps"}), &[]).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let room_a = [("x-dm-scopes", "room:abc123"), ("x-dm-write-scope", "room:abc123")];
+        let (st, v) = post_as(&app, "/import", &bridge, json!({"kind": "runbook", "namespace": "resources/workspace", "title": "zxq secret salary", "body": "zxq secret salary band for the lead role"}), &room_a).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+
+        let room_b = [("x-dm-scopes", "room:other")];
+        let (st, ex) = post_as(&app, "/recall_explain", &bridge, json!({"query": "zxq", "limit": 10}), &room_b).await;
+        assert_eq!(st, StatusCode::OK, "{ex}");
+        assert!(!ex.to_string().contains("secret") && !ex.to_string().contains("abc123"), "room a's record never reaches room b: {ex}");
+        let (st, plain) = post_as(&app, "/recall", &bridge, json!({"query": "zxq", "limit": 10}), &room_b).await;
+        assert_eq!(st, StatusCode::OK);
+        let mut kept: Vec<&serde_json::Value> = ex["hits"].as_array().unwrap().iter().filter(|h| !h["final_rank"].is_null()).collect();
+        kept.sort_by_key(|h| h["final_rank"].as_u64().unwrap());
+        let kept_uris: Vec<&str> = kept.iter().map(|h| h["uri"].as_str().unwrap()).collect();
+        let plain_uris: Vec<&str> = plain.as_array().unwrap().iter().map(|h| h["uri"].as_str().unwrap()).collect();
+        assert_eq!(kept_uris, plain_uris);
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/recall_explain")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(r#"{"query":"zxq"}"#))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 
     // E4 over the wire, on the release embedder when built with it: the gateway integration
@@ -3040,7 +3105,7 @@ mod tests {
         assert_eq!((st, &v["linked"]), (StatusCode::OK, &json!(1)), "own -> global is allowed: {v}");
         let (st, v) = post_as(&app, "/link", &bridge, json!({"from": g1, "to": g2, "rel": "about"}), &room_a).await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
-        assert!(v["error"].as_str().is_some_and(|m| m.contains("only this identity's write scope holds")), "{v}");
+        assert!(v["error"].as_str().is_some_and(|m| m.contains("edge endpoint not found (or not visible to this identity)")), "{v}");
         let (st, v) = post_as(&app, "/link", &bridge, json!({"from": own, "to": g2, "rel": "Relates To"}), &room_a).await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
         assert!(v["error"].as_str().is_some_and(|m| m.starts_with("invalid rel")), "{v}");
@@ -3297,7 +3362,7 @@ mod tests {
         let _g = env_lock();
         let (dir, iam, full, bridge) = scope_fixture("importx");
         let alice = iam
-            .mint_scoped_token("importx", "alice", None, &["user:alice".to_string()], Some("user:alice"), false)
+            .mint_scoped_token("importx", "alice", None, &["user:alice".to_string()], Some("user:alice"), false, false)
             .unwrap();
         let app = router(Arc::new(BearerAuth::from_env().unwrap()), Some(iam));
         let room_a = [("x-dm-scopes", "room:a"), ("x-dm-write-scope", "room:a")];
@@ -3393,7 +3458,7 @@ mod tests {
     async fn operator_import_keeps_the_migration_levers_in_a_named_scope_over_http() {
         let _g = env_lock();
         let (dir, iam, full, bridge) = scope_fixture("importo");
-        let alice = iam.mint_scoped_token("importo", "alice", None, &["room:a".to_string()], Some("room:a"), false).unwrap();
+        let alice = iam.mint_scoped_token("importo", "alice", None, &["room:a".to_string()], Some("room:a"), false, false).unwrap();
         let app = router(Arc::new(BearerAuth::from_env().unwrap()), Some(iam));
         use crate::entry::Kind;
         let imp = |kind: &str, ns: &str, title: &str, extra: serde_json::Value| {
@@ -3512,7 +3577,7 @@ mod tests {
     async fn read_restricted_global_writers_are_bounded_over_http() {
         let _g = env_lock();
         let (dir, iam, full, bridge) = scope_fixture("rgwx");
-        let alice_g = iam.mint_scoped_token("rgwx", "alice-global", None, &["user:alice".to_string()], Some(""), false).unwrap();
+        let alice_g = iam.mint_scoped_token("rgwx", "alice-global", None, &["user:alice".to_string()], Some(""), false, false).unwrap();
         let app = router(Arc::new(BearerAuth::from_env().unwrap()), Some(iam));
         let rec = |title: &str, body: &str| json!({"kind": "runbook", "namespace": "resources/workspace", "title": title, "body": body});
         let room_b = [("x-dm-scopes", "room:b"), ("x-dm-write-scope", "room:b")];
@@ -3571,7 +3636,7 @@ mod tests {
     async fn a_capped_adapter_stays_inside_its_cap_over_http() {
         let _g = env_lock();
         let (dir, iam, full, _bridge) = scope_fixture("capx");
-        let capped = iam.mint_scoped_token("capx", "capped", None, &["room:a".to_string()], None, true).unwrap();
+        let capped = iam.mint_scoped_token("capx", "capped", None, &["room:a".to_string()], None, true, false).unwrap();
         let app = router(Arc::new(BearerAuth::from_env().unwrap()), Some(iam));
         let (st, _) = post_as(&app, "/remember", &full, json!({"text": "zc bob private salary"}), &[("x-dm-write-scope", "user:bob")]).await;
         assert_eq!(st, StatusCode::OK);
@@ -3671,8 +3736,8 @@ mod tests {
         use crate::embedder::Embedder;
         use crate::store::MemoryStore;
         let _g = env_lock();
-        let dir = std::env::temp_dir().join(format!("dmmigr-{}-{}", std::process::id(), crate::entry::now_ms()));
-        std::env::set_var("DM_DATA_DIR", &dir);
+        let dir = crate::testutil::tmp_dir("migr");
+        std::env::set_var("DM_DATA_DIR", dir.path());
         // a 0.3.6-format tenant: a room row after a global row under one uri, and ONE vector for
         // the uri under the bare key, holding the room's text
         let vdir = crate::config::vector_dir("migr").unwrap();
@@ -3718,7 +3783,7 @@ mod tests {
     async fn capabilities_route_reports_write_scope_support_per_token() {
         let _g = env_lock();
         let (_dir, iam, full, bridge) = scope_fixture("capsx");
-        let alice = iam.mint_scoped_token("capsx", "alice", None, &["user:alice".to_string()], Some("user:alice"), false).unwrap();
+        let alice = iam.mint_scoped_token("capsx", "alice", None, &["user:alice".to_string()], Some("user:alice"), false, false).unwrap();
         let app = router(Arc::new(BearerAuth::from_env().unwrap()), Some(iam));
         let get = |tok: Option<&str>| {
             let mut b = Request::builder().method("GET").uri("/capabilities");
@@ -3858,7 +3923,7 @@ mod tests {
     fn client_refuses_scope_for_a_scope_bound_token() {
         let _g = env_lock();
         let (dir, iam, _full, _bridge) = scope_fixture("boundc");
-        let alice = iam.mint_scoped_token("boundc", "alice", None, &["user:alice".to_string()], Some("user:alice"), false).unwrap();
+        let alice = iam.mint_scoped_token("boundc", "alice", None, &["user:alice".to_string()], Some("user:alice"), false, false).unwrap();
         let (url, stop, join) = serve_on_loopback(router(Arc::new(BearerAuth::from_env().unwrap()), Some(iam)));
         let link = crate::config::ServerLink { url, token: alice, insecure: false, ca_cert: None, client_cert: None, client_key: None };
         let e = crate::client::RemoteClient::new(&link).unwrap().with_write_scope(Some("room:x".into())).unwrap()
@@ -3949,8 +4014,8 @@ mod tests {
     #[test]
     fn memory_cache_reuses_one_handle_per_tenant() {
         let _g = env_lock();
-        let dir = std::env::temp_dir().join(format!("dmcache-{}-{}", std::process::id(), crate::entry::now_ms()));
-        std::env::set_var("DM_DATA_DIR", &dir);
+        let dir = crate::testutil::tmp_dir("cache");
+        std::env::set_var("DM_DATA_DIR", dir.path());
         let st = app_state(Arc::new(BearerAuth::from_env().unwrap()), None);
         let a1 = st.memory_for("tenant_a").unwrap();
         let a2 = st.memory_for("tenant_a").unwrap();
@@ -3963,8 +4028,8 @@ mod tests {
     #[tokio::test]
     async fn recall_route_authorizes_and_returns_hits() {
         let _g = env_lock();
-        let dir = std::env::temp_dir().join(format!("dmsrv-{}-{}", std::process::id(), crate::entry::now_ms()));
-        std::env::set_var("DM_DATA_DIR", &dir);
+        let dir = crate::testutil::tmp_dir("srv");
+        std::env::set_var("DM_DATA_DIR", dir.path());
         std::env::set_var("DM_TOKEN_T1SRV", "tok1-0123456789abcde");
         // seed a record into tenant t1srv
         let m = Memory::open_tenant("t1srv").unwrap();
@@ -4015,8 +4080,8 @@ mod tests {
     #[tokio::test]
     async fn remember_then_recall_round_trip_over_http() {
         let _g = env_lock();
-        let dir = std::env::temp_dir().join(format!("dmrt-{}-{}", std::process::id(), crate::entry::now_ms()));
-        std::env::set_var("DM_DATA_DIR", &dir);
+        let dir = crate::testutil::tmp_dir("rt");
+        std::env::set_var("DM_DATA_DIR", dir.path());
         std::env::set_var("DM_TOKEN_RT1", "rttok-0123456789abcd");
         let app = router(Arc::new(BearerAuth::from_env().unwrap()), None);
 
@@ -4068,16 +4133,16 @@ mod tests {
     #[tokio::test]
     async fn scoped_tokens_over_http_stamp_filter_and_guard() {
         let _g = env_lock();
-        let dir = std::env::temp_dir().join(format!("dmscope-{}-{}", std::process::id(), crate::entry::now_ms()));
-        std::env::set_var("DM_DATA_DIR", &dir);
+        let dir = crate::testutil::tmp_dir("scope");
+        std::env::set_var("DM_DATA_DIR", dir.path());
         std::fs::create_dir_all(&dir).unwrap();
         let iam = crate::iam::Iam::open_at(&dir.join("iam.db")).unwrap();
         let (_t, full) = iam.create_tenant("scopetest", "", "", None).unwrap();
         let user_a = iam
-            .mint_scoped_token("scopetest", "a", None, &["user:a".to_string()], Some("user:a"), false)
+            .mint_scoped_token("scopetest", "a", None, &["user:a".to_string()], Some("user:a"), false, false)
             .unwrap();
-        let readonly = iam.mint_scoped_token("scopetest", "ro", None, &["user:a".to_string()], None, false).unwrap();
-        let bridge = iam.mint_scoped_token("scopetest", "bridge", None, &[], None, true).unwrap();
+        let readonly = iam.mint_scoped_token("scopetest", "ro", None, &["user:a".to_string()], None, false, false).unwrap();
+        let bridge = iam.mint_scoped_token("scopetest", "bridge", None, &[], None, true, true).unwrap();
         let app = router(Arc::new(BearerAuth::from_env().unwrap()), Some(iam));
 
         let call = |app: Router, uri: &'static str, tok: String, body: String, hdrs: Vec<(&'static str, String)>| async move {
@@ -4188,8 +4253,8 @@ mod tests {
     #[tokio::test]
     async fn recall_expanded_returns_riders_and_links_over_http() {
         let _g = env_lock();
-        let dir = std::env::temp_dir().join(format!("dmrx-{}-{}", std::process::id(), crate::entry::now_ms()));
-        std::env::set_var("DM_DATA_DIR", &dir);
+        let dir = crate::testutil::tmp_dir("rx");
+        std::env::set_var("DM_DATA_DIR", dir.path());
         std::env::set_var("DM_TOKEN_RX1", "rxtok-0123456789abcd");
         let app = router(Arc::new(BearerAuth::from_env().unwrap()), None);
 
@@ -4283,8 +4348,8 @@ mod tests {
     #[tokio::test]
     async fn persona_route_serves_the_tokens_agent_only() {
         let _g = env_lock();
-        let dir = std::env::temp_dir().join(format!("dmpers-{}-{}", std::process::id(), crate::entry::now_ms()));
-        std::env::set_var("DM_DATA_DIR", &dir);
+        let dir = crate::testutil::tmp_dir("pers");
+        std::env::set_var("DM_DATA_DIR", dir.path());
         std::env::set_var("DM_TOKEN_PT1__ASSISTANT", "asttok-0123456789abc");
         std::env::set_var("DM_TOKEN_PT1", "plaintok-0123456789a");
         let m = Memory::open_tenant("pt1").unwrap();
@@ -4326,6 +4391,157 @@ mod tests {
         std::env::remove_var("DM_DATA_DIR");
     }
 
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn persona_route_honours_limit_and_defaults_to_five() {
+        let _g = env_lock();
+        let dir = crate::testutil::tmp_dir("plim");
+        std::env::set_var("DM_DATA_DIR", dir.path());
+        std::env::set_var("DM_TOKEN_PT2", "plaintok-pt2-0123456");
+        let m = Memory::open_tenant("pt2").unwrap();
+        for i in 0..7 {
+            let (ns, title) = (format!("shared/proto-{i}"), format!("Proto {i}"));
+            m.import_record(crate::entry::Kind::Protocol, &ns, &title, "rule body").unwrap();
+        }
+
+        let app = router(Arc::new(BearerAuth::from_env().unwrap()), None);
+        let call = |body: &'static str| {
+            let app = app.clone();
+            async move {
+                let resp = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/persona")
+                            .header("authorization", "Bearer plaintok-pt2-0123456")
+                            .header("content-type", "application/json")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+                serde_json::from_slice::<Vec<serde_json::Value>>(&bytes).unwrap().len()
+            }
+        };
+
+        assert_eq!(call("").await, 5, "no body: the old top 5");
+        assert_eq!(call(r#"{"limit":200}"#).await, 7, "limit lifts the per-kind cap");
+        assert_eq!(call(r#"{"limit":0}"#).await, 1, "0 clamps up to 1");
+        assert_eq!(call(r#"{"limit":5000}"#).await, 7, "a huge limit clamps to 200");
+
+        std::env::remove_var("DM_TOKEN_PT2");
+        std::env::remove_var("DM_DATA_DIR");
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn persona_route_agent_token_limit_stays_in_its_tree() {
+        let _g = env_lock();
+        let dir = crate::testutil::tmp_dir("ptree");
+        std::env::set_var("DM_DATA_DIR", dir.path());
+        std::env::set_var("DM_TOKEN_PT3__ASSISTANT", "asttok-pt3-0123456789");
+        let m = Memory::open_tenant("pt3").unwrap();
+        for i in 0..7 {
+            m.import_record(crate::entry::Kind::Protocol, &format!("shared/proto-{i}"), &format!("Shared {i}"), "rule").unwrap();
+        }
+        m.import_record(crate::entry::Kind::Protocol, "agents/assistant/proto", "Own Rule", "mine").unwrap();
+        m.import_record(crate::entry::Kind::Protocol, "agents/analyst/proto", "Analyst Rule", "theirs").unwrap();
+
+        let app = router(Arc::new(BearerAuth::from_env().unwrap()), None);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/persona")
+            .header("authorization", "Bearer asttok-pt3-0123456789")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"limit":200}"#))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let s = String::from_utf8_lossy(&bytes).to_string();
+        assert_eq!(s.matches("\"title\"").count(), 8, "7 shared + its own, nothing else: {s}");
+        assert!(s.contains("Own Rule") && s.contains("Shared 6"), "{s}");
+        assert!(!s.contains("Analyst Rule"), "another agent's tree must not leak: {s}");
+
+        std::env::remove_var("DM_TOKEN_PT3__ASSISTANT");
+        std::env::remove_var("DM_DATA_DIR");
+    }
+
+    // The skill kind is the operator's: a write-restricted token may not plant one over /import (by
+    // either import path); a full-tenant token still may.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn import_route_refuses_skill_kind_for_a_write_restricted_token() {
+        let _g = env_lock();
+        let (dir, iam, full, bridge) = scope_fixture("importsk");
+        let app = router(Arc::new(BearerAuth::from_env().unwrap()), Some(iam));
+        let room_a = [("x-dm-scopes", "room:a"), ("x-dm-write-scope", "room:a")];
+        let plain = json!({"kind": "skill", "namespace": "agent/skills", "title": "zk planted", "body": "b"});
+        let mut low = plain.clone();
+        low["importance"] = json!(10); // within the kind's default, so the import_record_at path reaches the kind check
+        for body in [plain, low] {
+            let (st, v) = post_as(&app, "/import", &bridge, body, &room_a).await;
+            assert_eq!((st, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some("skill records are set by the operator")), "{v}");
+        }
+        let (st, v) = post_as(&app, "/import", &full, json!({"kind": "skill", "namespace": "agent/skills", "title": "zk operator", "body": "b"}), &[]).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        std::env::remove_var("DM_DATA_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // An agent-labelled token is not the operator even when it is full tenant: it would plant a
+    // global skill that sync writes out. The agent-less full token still imports.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn import_route_refuses_skill_kind_for_an_agent_labelled_token() {
+        let _g = env_lock();
+        let (dir, iam, full, _bridge) = scope_fixture("importsa");
+        let (_t, agent) = iam.create_tenant("importsa", "", "", Some("analyst")).unwrap();
+        let app = router(Arc::new(BearerAuth::from_env().unwrap()), Some(iam));
+        let plain = json!({"kind": "skill", "namespace": "agent/skills", "title": "zl planted", "body": "b"});
+        let (st, v) = post_as(&app, "/import", &agent, plain, &[]).await;
+        assert_eq!((st, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some("skill records are set by the operator")), "{v}");
+        let (st, v) = post_as(&app, "/import", &full, json!({"kind": "skill", "namespace": "agent/skills", "title": "zl operator", "body": "b"}), &[]).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        std::env::remove_var("DM_DATA_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // #42 (A): an agent-labelled token is refused persona/protocol import and batch graph
+    // maintenance even though it is full tenant; the agent-less token and a plain memory import
+    // still work.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn agent_labelled_token_cannot_import_governance_or_run_batch_maintenance_over_http() {
+        let _g = env_lock();
+        let (dir, iam, full, _bridge) = scope_fixture("labelhttp");
+        let (_t, agent) = iam.create_tenant("labelhttp", "", "", Some("analyst")).unwrap();
+        let app = router(Arc::new(BearerAuth::from_env().unwrap()), Some(iam));
+        for kind in ["persona", "protocol"] {
+            let body = json!({"kind": kind, "namespace": "agent/protocol", "title": "zm planted", "body": "b"});
+            let (st, v) = post_as(&app, "/import", &agent, body, &[]).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{kind}: {v}");
+            assert!(v["error"].as_str().unwrap_or_default().starts_with("agent-labelled identities cannot"), "{kind}: {v}");
+        }
+        for path in ["/reindex_links", "/reindex_mentions"] {
+            let (st, v) = post_as(&app, path, &agent, json!({}), &[]).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{path}: {v}");
+            assert!(v["error"].as_str().unwrap_or_default().starts_with("agent-labelled identities cannot"), "{path}: {v}");
+        }
+        // positive controls: the agent-less full token keeps the protocol import and the batch jobs,
+        // and the labelled token still imports an ordinary memory record
+        let (st, v) = post_as(&app, "/import", &full, json!({"kind": "protocol", "namespace": "agent/protocol", "title": "zm operator rule", "body": "b"}), &[]).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let (st, v) = post_as(&app, "/reindex_links", &full, json!({}), &[]).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let (st, v) = post_as(&app, "/import", &agent, json!({"kind": "memory", "namespace": "resources/notes", "title": "zm note", "body": "b"}), &[]).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        std::env::remove_var("DM_DATA_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // Write attribution over the wire: a save through an agent token comes back from recall
     // with the author:<agent> tag stamped by the server (the client sends no attribution).
     #[allow(clippy::await_holding_lock)] // ENV_LOCK must span the awaits, as above
@@ -4337,8 +4553,8 @@ mod tests {
     #[tokio::test]
     async fn a_server_opens_a_tenant_whose_index_is_torn_and_backfills_it_in_the_background() {
         let _g = env_lock();
-        let dir = std::env::temp_dir().join(format!("dmtorn-srv-{}-{}", std::process::id(), crate::entry::now_ms()));
-        std::env::set_var("DM_DATA_DIR", &dir);
+        let dir = crate::testutil::tmp_dir("torn-srv");
+        std::env::set_var("DM_DATA_DIR", dir.path());
         std::env::set_var("DM_TOKEN_TB1", "torntok-0123456789");
         let tok = "torntok-0123456789";
         {
@@ -4382,8 +4598,8 @@ mod tests {
     #[tokio::test]
     async fn the_project_header_stamps_its_own_request_only() {
         let _g = env_lock();
-        let dir = std::env::temp_dir().join(format!("dmproj-{}-{}", std::process::id(), crate::entry::now_ms()));
-        std::env::set_var("DM_DATA_DIR", &dir);
+        let dir = crate::testutil::tmp_dir("proj");
+        std::env::set_var("DM_DATA_DIR", dir.path());
         std::env::set_var("DM_TOKEN_PJ1", "projtok-0123456789");
         let app = router(Arc::new(BearerAuth::from_env().unwrap()), None);
         let tok = "projtok-0123456789";
@@ -4413,8 +4629,8 @@ mod tests {
     #[tokio::test]
     async fn a_quiet_recall_answers_by_keyword() {
         let _g = env_lock();
-        let dir = std::env::temp_dir().join(format!("dmquiet-{}-{}", std::process::id(), crate::entry::now_ms()));
-        std::env::set_var("DM_DATA_DIR", &dir);
+        let dir = crate::testutil::tmp_dir("quiet");
+        std::env::set_var("DM_DATA_DIR", dir.path());
         std::env::set_var("DM_TOKEN_QT1", "quiettok-0123456789");
         let app = router(Arc::new(BearerAuth::from_env().unwrap()), None);
         let tok = "quiettok-0123456789";
@@ -4443,8 +4659,8 @@ mod tests {
     #[tokio::test]
     async fn remember_with_agent_token_stamps_author() {
         let _g = env_lock();
-        let dir = std::env::temp_dir().join(format!("dmattr-{}-{}", std::process::id(), crate::entry::now_ms()));
-        std::env::set_var("DM_DATA_DIR", &dir);
+        let dir = crate::testutil::tmp_dir("attr");
+        std::env::set_var("DM_DATA_DIR", dir.path());
         std::env::set_var("DM_TOKEN_AT1__ANALYST", "analystok-0123456789");
         let app = router(Arc::new(BearerAuth::from_env().unwrap()), None);
 
@@ -4492,8 +4708,8 @@ mod tests {
     #[tokio::test]
     async fn mcp_route_speaks_json_rpc_over_http() {
         let _g = env_lock();
-        let dir = std::env::temp_dir().join(format!("dmmcph-{}-{}", std::process::id(), crate::entry::now_ms()));
-        std::env::set_var("DM_DATA_DIR", &dir);
+        let dir = crate::testutil::tmp_dir("mcph");
+        std::env::set_var("DM_DATA_DIR", dir.path());
         std::env::set_var("DM_TOKEN_MCP1", "mcptok-0123456789abcd");
         let app = router(Arc::new(BearerAuth::from_env().unwrap()), None);
 
@@ -4888,7 +5104,7 @@ mod tests {
         use rustls::NamedGroup;
         use std::io::{Read, Write};
         let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-        let dir = std::env::temp_dir().join(format!("dmtlskx-{}-{}", std::process::id(), crate::entry::now_ms()));
+        let dir = crate::testutil::tmp_dir("tlskx");
         std::fs::create_dir_all(&dir).unwrap();
         let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
         std::fs::write(&cert, ck.cert.pem()).unwrap();
@@ -5201,6 +5417,27 @@ mod tests {
         std::env::remove_var("DM_DATA_DIR");
     }
 
+    // #42 (C): an adapter minted with no scope_read is uncapped (any scope by header), so the
+    // admin route refuses it unless the operator says so with adapter_uncapped.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn admin_add_refuses_an_uncapped_adapter_unless_asked() {
+        let _g = env_lock();
+        let (dir, iam, _full, _bridge) = scope_fixture("adduncap");
+        let admin = iam.ensure_admin_from(None).unwrap().expect("bootstrap admin");
+        let app = router(Arc::new(BearerAuth::from_env().unwrap()), Some(iam));
+        let (st, v) = post_as(&app, "/admin/tenant", &admin, json!({"tenant": "adduncap", "label": "bridge", "adapter": true}), &[]).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+        assert!(v["error"].as_str().unwrap_or_default().contains("scope_read"), "{v}");
+        let (st, v) = post_as(&app, "/admin/tenant", &admin, json!({"tenant": "adduncap", "label": "bridge", "adapter": true, "adapter_uncapped": true}), &[]).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let tok = v["token"].as_str().unwrap().to_string();
+        let id = crate::iam::Iam::open_at(&dir.join("iam.db")).unwrap().resolve(&tok).unwrap();
+        assert!(id.adapter && id.scope_read.is_none(), "the explicit uncapped adapter stores no cap");
+        std::env::remove_var("DM_DATA_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // Every /admin route: a member token (full or scoped) is 403, no token is 401, and an admin
     // revoke kills a live member token on the running server.
     #[allow(clippy::await_holding_lock)]
@@ -5208,7 +5445,7 @@ mod tests {
     async fn admin_routes_refuse_members_and_anonymous() {
         let _g = env_lock();
         let (_dir, iam, full, _adapter) = scope_fixture("admgate");
-        let scoped = iam.mint_scoped_token("admgate", "ro", None, &["room:x".to_string()], None, false).unwrap();
+        let scoped = iam.mint_scoped_token("admgate", "ro", None, &["room:x".to_string()], None, false, false).unwrap();
         let admin = iam.ensure_admin_from(None).unwrap().expect("bootstrap admin");
         let app = router(Arc::new(BearerAuth::from_env().unwrap()), Some(iam));
         let body = json!({"tenant": "other", "label": "x", "target": "nobody"});
@@ -5424,7 +5661,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_readiness_probe_never_follows_a_planted_symlink() {
-        let dir = std::env::temp_dir().join(format!("dmprobe-{}-{}", std::process::id(), crate::entry::now_ms()));
+        let dir = crate::testutil::tmp_dir("probe");
         std::fs::create_dir_all(&dir).unwrap();
         let target = dir.join("precious");
         std::fs::write(&target, "keep me").unwrap();
@@ -5559,7 +5796,7 @@ mod tests {
         let _g = env_lock();
         let (dir, iam, full, adapter) = scope_fixture("purgex");
         let (_, agent) = iam.create_tenant("purgex", "", "", Some("helper")).unwrap();
-        let scoped = iam.mint_scoped_token("purgex", "room", None, &["room:a".into()], Some("room:a"), false).unwrap();
+        let scoped = iam.mint_scoped_token("purgex", "room", None, &["room:a".into()], Some("room:a"), false, false).unwrap();
         let app = router(Arc::new(BearerAuth::from_env().unwrap()), Some(iam));
         let save = |ns: &str, title: &str| json!({"kind": "memory", "namespace": ns, "title": title, "body": format!("zq9 {title} body")});
         let mut uris = Vec::new();
@@ -5591,6 +5828,7 @@ mod tests {
             let (st, v) = post_as(&app, "/purge", &full, bad.clone(), &[]).await;
             assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}: {v}");
         }
+        #[cfg(feature = "zvec")]
         assert!(!files_holding(&dir.join("vectors"), &uris[0]).is_empty(), "control: the record's uri is in its vector index");
         let (st, v) = post_as(&app, "/purge", &full, body.clone(), &[]).await;
         assert_eq!(st, StatusCode::OK, "{v}");
@@ -5599,6 +5837,7 @@ mod tests {
         for u in &uris[..2] {
             let (_, h) = post_as(&app, "/history", &full, json!({"uri": u}), &[]).await;
             assert_eq!(h.as_array().map(|a| a.len()), Some(0), "no version of {u} is left: {h}");
+            #[cfg(feature = "zvec")]
             assert_eq!(files_holding(&dir.join("vectors"), u), Vec::<String>::new(), "{u} is in no vector index file");
             assert_eq!(files_holding(&dir.join("tenants"), u), Vec::<String>::new(), "{u} is in no database file");
         }
@@ -5625,6 +5864,7 @@ mod tests {
             assert_eq!(st, StatusCode::OK, "{v}");
         }
         // A copy an earlier torn open set aside: it is the tenant's data too.
+        #[cfg(feature = "zvec")]
         std::fs::create_dir_all(dir.join("vectors").join("ptx.corrupt-20261027T000000Z")).unwrap();
         let target = |t: &str| json!({"target": t});
         let (st, _) = post_as(&app, "/admin/purge_tenant", &full, target("ptx"), &[]).await;
@@ -5647,8 +5887,11 @@ mod tests {
                 .collect()
         };
         assert_eq!(left("tenants", "ptx"), Vec::<String>::new(), "no database file of the tenant is left");
+        #[cfg(feature = "zvec")]
         assert_eq!(left("vectors", "ptx"), Vec::<String>::new(), "no vector index, marker or set-aside copy is left");
-        assert!(!left("tenants", "ptx2").is_empty() && !left("vectors", "ptx2").is_empty(), "the neighbour ptx2 is untouched");
+        assert!(!left("tenants", "ptx2").is_empty(), "the neighbour ptx2 is untouched");
+        #[cfg(feature = "zvec")]
+        assert!(!left("vectors", "ptx2").is_empty(), "the neighbour ptx2's vector index is untouched");
         let (st, v) = post_as(&app, "/recall", &neighbour, json!({"query": "zq10 body", "limit": 5}), &[]).await;
         assert!(st == StatusCode::OK && v.as_array().is_some_and(|a| !a.is_empty()), "the neighbour still serves: {v}");
 
@@ -5709,6 +5952,7 @@ mod tests {
         let as_room = |r: &'static str| [("x-dm-scopes", r), ("x-dm-write-scope", r)];
         let (st, v) = post_as(&app, "/import", &adapter, rec("zq12 standup", "zq12 only in channel one"), &as_room("channel:s/c1")).await;
         assert_eq!(st, StatusCode::OK, "{v}");
+        #[cfg(feature = "zvec")]
         let gone = v["uri"].as_str().unwrap().to_string();
         let (st, _) = post_as(&app, "/import", &adapter, rec("zq12 other", "zq12 channel two keeps this"), &as_room("channel:s/c2")).await;
         assert_eq!(st, StatusCode::OK);
@@ -5724,9 +5968,11 @@ mod tests {
         assert_eq!(st, StatusCode::BAD_REQUEST, "the global scope is refused");
         let (st, _) = post_as(&app, "/admin/purge_scope", &admin, req("nosuch", "channel:s/c1"), &[]).await;
         assert_eq!(st, StatusCode::NOT_FOUND);
+        #[cfg(feature = "zvec")]
         assert!(!files_holding(&dir.join("vectors"), &gone).is_empty(), "control: the record is in the vector index");
         let (st, v) = post_as(&app, "/admin/purge_scope", &admin, req("pscx", "channel:s/c1"), &[]).await;
         assert_eq!((st, v["records"].as_u64()), (StatusCode::OK, Some(1)), "{v}");
+        #[cfg(feature = "zvec")]
         assert_eq!(files_holding(&dir.join("vectors"), &gone), Vec::<String>::new(), "no vector file holds the erased record");
         assert_eq!(files_holding(&dir.join("tenants"), "zq12 only in channel one"), Vec::<String>::new());
         let (st, v) = post_as(&app, "/admin/purge_scope", &admin, req("pscx", "channel:s/c1"), &[]).await;

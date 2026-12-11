@@ -24,12 +24,34 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-fn scratch(tag: &str) -> PathBuf {
+/// A fresh directory for one test, removed when the test ends (also when it fails).
+struct Scratch(PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for Scratch {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scratch(tag: &str) -> Scratch {
     let n = N.fetch_add(1, Ordering::SeqCst);
     let d = std::env::temp_dir().join(format!("dmprobe-{tag}-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
-    d
+    Scratch(d)
 }
 
 /// A stand-in for the probe's child: a shell script doing `body`.
@@ -216,9 +238,9 @@ fn a_cli_run_beside_a_running_server_never_quarantines_the_servers_index() {
         .args(["serve", "--addr", &format!("127.0.0.1:{port}")])
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("HOME", &data)
+        .env("HOME", &*data)
         .env("DM_CONFIG", "/dev/null")
-        .env("DM_DATA_DIR", &data)
+        .env("DM_DATA_DIR", &*data)
         .env("DM_REQUIRE_MODEL", "0")
         .env("HF_HOME", data.join("hf"))
         .env("HF_HUB_OFFLINE", "1")

@@ -1,0 +1,302 @@
+# CI for dm-lite, run on every merge request and on main (Product lead, 27-11-2026).
+# What it covers: format, clippy (errors), tests of the pure-Rust feature sets, and the
+# supply-chain gate (cargo-deny, installed outside the checkout
+# and run by absolute path, so a branch cannot replace it). What it does NOT cover, on purpose:
+#  - the `dist` build (zvec + candle: needs the native libzvec_c_api.so and the release
+#    container); that is the release gate on the release host (docs/releasing.md), run before a tag.
+#  - clippy warnings as errors: the tree still has warnings (16 in the library); a follow-up
+#    issue removes them, then `-D warnings` goes here.
+# shortcut: the toolchain is the runner's rust image, not the release container (Rust 1.99.1,
+# Ubuntu 24.04); upgrade when a lint or a std API differs between them.
+
+default:
+  image: rust:1.99.1
+  # runs before every job that runs cargo (rule 2 and 10: a tracked cargo config can set a runner, rustflags, a rustc
+  # wrapper or build-script env). Tree guard allow-list: empty (an allow-list entry would need the exact path and
+  # its sha256). No trailing slash needed, so symlinks and submodules named .cargo are caught too; covers
+  # .cargo/config and .cargo/config.toml, .cargo-home and .cargo-cache at any level; any committed symlink (mode 120000).
+  before_script:
+    - &tree_guard |
+      # NUL-separated, then split on newlines: names reach grep raw, never C-quoted
+      set -o pipefail
+      # each listing is its own command into a file, so a git failure fails the job whatever the shell's pipefail
+      g=$(mktemp -d) || { echo "mktemp failed"; exit 1; }
+      git ls-files -z > "$g/ls" || { echo "git ls-files failed"; exit 1; }
+      git ls-files -s -z > "$g/lss" || { echo "git ls-files -s failed"; exit 1; }
+      files=$(tr '\0' '\n' < "$g/ls") || { echo "tr failed"; exit 1; }
+      staged=$(tr '\0' '\n' < "$g/lss") || { echo "tr failed"; exit 1; }
+      re='(^|/)(\.cargo(-home|-cache)?|rust-toolchain(\.toml)?|\.deny\.toml)(/|$)'
+      # tracked list, any letter case (.Cargo/, Rust-Toolchain.toml)
+      hits=$(printf '%s\n' "$files" | grep -Ei "$re" || [ $? -eq 1 ]) || { echo "tree guard: grep failed"; exit 1; }
+      [ -z "$hits" ] || { echo "tracked cargo config/toolchain/cache paths:"; printf '%s\n' "$hits"; exit 1; }
+      # on disk too (untracked files count), any letter case
+      disk=$(find . -path ./.git -prune -o -print) || { echo "find failed"; exit 1; }
+      hits=$(printf '%s\n' "$disk" | grep -Ei "$re" || [ $? -eq 1 ]) || { echo "tree guard: grep failed"; exit 1; }
+      [ -z "$hits" ] || { echo "cargo config/toolchain/cache paths on disk:"; printf '%s\n' "$hits"; exit 1; }
+      links=$(printf '%s\n' "$staged" | grep -E '^120000 ' || [ $? -eq 1 ]) || { echo "tree guard: symlink scan failed"; exit 1; }
+      [ -z "$links" ] || { echo "tracked symlinks (mode 120000):"; printf '%s\n' "$links" | cut -f2-; exit 1; }
+    # rule 4: the pinned toolchain (RUSTUP_TOOLCHAIN, global variable) is what runs, checked from outside the checkout
+    - &toolchain_check |
+      v=$(cd /tmp && rustc -V) || { echo "rustc -V failed"; exit 1; }
+      case "$v" in "rustc 1.99.1 "*) echo "toolchain: $v" ;; *) echo "wrong toolchain: $v (want 1.99.1)"; exit 1 ;; esac
+    # fresh cargo home: the docker executor already gives a fresh /tmp, this is extra safety; mkdir fails if
+    # something reappears between the rm and the mkdir
+    - rm -rf "$CARGO_HOME" && mkdir -m 700 "$CARGO_HOME"
+  # rule 11/11a: no cache at all. A merge-request job must not restore one (commit 1 of an MR could leave
+  # files that commit 2's jobs run on while the reviewed diff is clean), and a release or tag build never
+  # restores one either. Main could have one under its protected flag; the minutes saved are not worth a
+  # second policy, so every job starts from a fresh download.
+  cache: []
+
+variables:
+  # rule 4: the pinned toolchain, set from outside the tree, so a rust-toolchain file cannot select another
+  RUSTUP_TOOLCHAIN: "1.99.1"
+  CARGO_TERM_COLOR: always
+  CARGO_HOME: /tmp/cargo-home   # outside the checkout (rule 1), so the on-disk tree guard never sees cargo's own home
+  CARGO_INCREMENTAL: "0"
+
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+
+stages: [check, test, supply-chain]
+
+fmt:
+  stage: check
+  # shortcut: informational. The tree was never rustfmt'd (about 1500 diff hunks, mostly server.rs,
+  # tools.rs, sqlite.rs); one whole-tree `cargo fmt` commit, right after a release merge so no
+  # open branch is hurt, then this job becomes blocking (remove allow_failure).
+  allow_failure: true
+  cache: []
+  script:
+    - rustup component add rustfmt
+    - cargo fmt --all -- --check
+
+clippy:
+  stage: check
+  script:
+    - rustup component add clippy
+    # errors only for now (see the header); the pure-Rust feature set that CI can build
+    - cargo clippy --locked --all-targets --features server,client,wizard,self-update,ui
+
+test-default:
+  stage: test
+  script:
+    - cargo test --locked
+
+test-network:
+  stage: test
+  script:
+    # the server, client, wizard, update and viewer code, no native vector library needed
+    # tests/serve_process.rs starts a real server, which refuses to run without the candle embedder,
+    # so only the library and binary unit tests run here; the process tests stay in the release gate.
+    # The three purge tests run here, but without the vector library: CI proves who may purge,
+    # the request shapes and that the database files hold nothing erased; it cannot see the vector
+    # index files, the set-aside index copies, or any purge code built only with zvec. So an MR
+    # touching zvec_index.rs, the vector half of tools.rs purge_with, server.rs erase_tenant_files,
+    # or zvec-gated code on a purge path carries the full release-gate (--features dist) test result;
+    # other purge and erase changes are covered here.
+    - >
+      cargo test --locked --lib --bins --features server,client,wizard,self-update,ui
+
+cargo-deny:
+  stage: supply-chain
+  # runs even when a test fails, so every MR gets a supply-chain result
+  needs: []
+  # The gate tool lives outside the checkout (fresh CARGO_HOME, own --root) and is called by absolute
+  # path: a branch can plant $CARGO_HOME/bin, a .crates.toml or a `[alias] deny` in .cargo/config.toml,
+  # and none of that can then replace or skip it. No cache is restored in this job.
+  cache: []
+  variables:
+    CARGO_HOME: /tmp/cargo-home-deny
+  before_script:
+    # repeats the default before_script (guard + toolchain) on purpose: a job-level before_script replaces it
+    - *tree_guard
+    - *toolchain_check
+    - rm -rf /tmp/cargo-deny /tmp/cargo-home-deny
+    # from /tmp, so no cargo config in the checkout applies to the install
+    - (cd /tmp && cargo install --locked --root /tmp/cargo-deny cargo-deny@0.20.2)
+    # gate runs on a clean copy outside the checkout (before_script and script share one shell).
+    # checkout-index, not git archive: archive obeys export-ignore in .gitattributes, so a branch could
+    # drop Cargo.lock or deny.toml from the copy; the two files are then checked against HEAD.
+    - rm -rf /tmp/src && git checkout-index -a --prefix=/tmp/src/
+    - |
+      for f in Cargo.lock deny.toml Cargo.toml; do
+        want=$(git show "HEAD:$f" | sha256sum | cut -d' ' -f1) || exit 1
+        got=$(sha256sum "/tmp/src/$f" | cut -d' ' -f1) || exit 1
+        [ "$want" = "$got" ] || { echo "clean copy: $f differs from HEAD"; exit 1; }
+      done
+    # rule 9 (and 9h): fail closed early without python3 >= 3.11 (tomllib); fail() and deny_check() live in this
+    # shell, which the script section shares. Every branch below tests its own exit code: GitLab's set -e must
+    # never silently skip one.
+    - |
+      fail() { echo "FAIL: $*"; exit 1; }
+      python3 -I -c 'import sys,tomllib; sys.exit(sys.version_info < (3,11))' || fail "python3 >= 3.11 (tomllib) is required"
+      # cargo-deny reads deny.toml as TOML (quoted/dotted/inline-table keys, escapes), so this check must parse
+      # it as TOML too; any line/grep reading is a parser differential. cargo-deny itself does not enforce the
+      # until= dates, so we do. Every ignore must be {id, reason} with exactly one until=YYYY-MM-DD, not past.
+      deny_check() {
+      python3 -I - "$1" <<'PY'
+      import datetime, re, sys, tomllib
+      def fail(msg, entry=None):
+          print("deny.toml:", msg, *([repr(entry)] if entry is not None else []))
+          sys.exit(1)
+      try:
+          with open(sys.argv[1], "rb") as f:
+              doc = tomllib.load(f)
+      except (OSError, tomllib.TOMLDecodeError) as e:
+          fail(f"cannot parse: {e}")
+      adv, src = doc.get("advisories", {}), doc.get("sources", {})
+      if src.get("unknown-registry") != "deny" or src.get("unknown-git") != "deny":
+          fail("[sources] unknown-registry and unknown-git must both be \"deny\"")
+      if "db-urls" in adv or "db-path" in adv:
+          fail("[advisories] must not set db-urls or db-path")
+      if adv.get("yanked") != "deny" or adv.get("unmaintained") != "all":
+          fail("[advisories] yanked must be \"deny\" and unmaintained \"all\"")
+      if not isinstance(doc.get("bans"), dict):
+          fail("[bans] must be present")
+      ignores = adv.get("ignore", [])
+      if not isinstance(ignores, list):
+          fail("advisories.ignore is not a list:", ignores)
+      today = datetime.datetime.now(datetime.timezone.utc).date()
+      for e in ignores:
+          if not (isinstance(e, dict) and set(e) == {"id", "reason"}
+                  and all(isinstance(v, str) for v in e.values())
+                  and re.fullmatch(r"[A-Z]+-[0-9A-Za-z-]+", e["id"])):
+              fail("ignore must be exactly {id, reason} with a valid id:", e)
+          dates = re.findall(r"until=(\d{4}-\d{2}-\d{2})(?!\d)", e["reason"])
+          if len(dates) != 1 or e["reason"].count("until=") != 1:
+              fail("reason must contain exactly one until=YYYY-MM-DD:", e)
+          if "exposure:" not in e["reason"]:
+              fail("reason must contain \"exposure:\":", e)
+          try:
+              d = datetime.date.fromisoformat(dates[0])
+          except ValueError:
+              fail("bad until date:", e)
+          if d < today:
+              fail(f"an ignore ran out on {d}:", e)
+      print(f"deny.toml: {len(ignores)} ignores, all dated, none past")
+      PY
+      }
+      # deny_same REF MR: the MR's file may differ from the reference only in advisories.ignore and the licenses
+      # table. Anything else (sources.allow-git, graph.exclude, bans.skip, bans.deny, ...) is refused by this job on
+      # every MR. Such a change can land only in an MR that ALSO edits this limit here in .gitlab-ci.yml: that MR
+      # is S3 and Security Review reads both edits in the one diff. There is no other way past this red job.
+      deny_same() {
+      python3 -I - "$1" "$2" <<'PY'
+      import sys, tomllib
+      def load(path):
+          try:
+              with open(path, "rb") as f:
+                  doc = tomllib.load(f)
+          except (OSError, tomllib.TOMLDecodeError) as e:
+              print("deny.toml:", path, f"cannot parse: {e}")
+              sys.exit(1)
+          doc.pop("licenses", None)
+          if isinstance(doc.get("advisories"), dict):
+              doc["advisories"].pop("ignore", None)
+          return doc
+      def diff(a, b, path=()):
+          if isinstance(a, dict) and isinstance(b, dict):
+              for k in sorted(set(a) | set(b)):
+                  if k not in a or k not in b:
+                      yield path + (k,)
+                  else:
+                      yield from diff(a[k], b[k], path + (k,))
+          elif a != b:
+              yield path
+      ref, mr = load(sys.argv[1]), load(sys.argv[2])
+      bad = ["[" + ".".join(p[:-1]) + "]." + p[-1] if len(p) > 1 else p[0] for p in diff(ref, mr)]
+      if bad:
+          print("deny.toml: differs from the default branch outside advisories.ignore and licenses:", ", ".join(bad))
+          print("deny.toml: other changes need a separate merge request that Security Review reads")
+          sys.exit(1)
+      print("deny.toml: only advisories.ignore and licenses differ from the default branch")
+      PY
+      }
+    - |
+      # 9a: reference = the default branch's CURRENT file, by full ref (never a bare name, never the MR target)
+      git fetch --no-tags --depth=1 origin "+refs/heads/$CI_DEFAULT_BRANCH:refs/remotes/ref-default" || fail "cannot fetch refs/heads/$CI_DEFAULT_BRANCH"
+      REF_SHA=$(git rev-parse --verify "refs/remotes/ref-default^{commit}") || fail "cannot resolve the reference commit"
+      echo "reference: refs/heads/$CI_DEFAULT_BRANCH at $REF_SHA"
+      # file_at REV OUT: copy deny.toml of REV to OUT; rc 1 when REV has none (git failures are fatal)
+      file_at() {
+        t=$(git ls-tree --name-only "$1" -- deny.toml) || fail "git ls-tree $1 failed"
+        [ -n "$t" ] || return 1
+        git show "$1:deny.toml" > "$2" || fail "git show $1:deny.toml failed"
+      }
+      REF_MISSING=0
+      file_at "$REF_SHA" /tmp/deny-ref.toml || REF_MISSING=1
+      [ "$REF_MISSING" = 1 ] || [ -s /tmp/deny-ref.toml ] || fail "config missing or empty: deny.toml on the default branch"
+      echo "deny.toml of this pipeline's commit $CI_COMMIT_SHA"
+      rc=0; grep "$(printf '\r')" /tmp/src/deny.toml > /dev/null || rc=$?
+      [ "$rc" = 1 ] || fail "deny.toml has CR line endings (or cannot be read); use LF"
+      CONFIG=
+      if [ "$CI_PIPELINE_SOURCE" = merge_request_event ]; then
+        # 9c: "did this MR change deny.toml" comes from the MR's own diff base, fail closed without it
+        BASE=$CI_MERGE_REQUEST_DIFF_BASE_SHA
+        [ -n "$BASE" ] || fail "no CI_MERGE_REQUEST_DIFF_BASE_SHA: cannot tell whether this MR changed deny.toml"
+        if ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+          git fetch --no-tags --depth=1 origin "$BASE" || echo "fetch of the diff base failed"
+        fi
+        git cat-file -e "$BASE^{commit}" 2>/dev/null || fail "diff base $BASE is not available"
+        rc=0; git diff --quiet "$BASE" HEAD -- deny.toml || rc=$?
+        case "$rc" in
+          0) CHANGED=0 ;;
+          1) CHANGED=1 ;;
+          *) fail "git diff of deny.toml failed (rc $rc)" ;;
+        esac
+        if [ "$CHANGED" = 0 ]; then
+          # 9d: not changed, the reference decides however old the base is
+          [ "$REF_MISSING" = 0 ] || fail "no deny.toml rules on the default branch and none in this merge request"
+          CONFIG=/tmp/deny-ref.toml
+        else
+          # 9e(i): the default branch moved its rules since the base: merge main first
+          if [ "$REF_MISSING" = 0 ]; then
+            if file_at "$BASE" /tmp/deny-base.toml; then
+              rc=0; cmp -s /tmp/deny-base.toml /tmp/deny-ref.toml || rc=$?
+            else
+              rc=1
+            fi
+            [ "$rc" = 0 ] || fail "main's rules changed since this branch was cut: merge main first"
+          fi
+          # 9e(ii): the fixed line and the diff for Security Review (9f: whole file when main has none)
+          echo "deny.toml changed in this merge request"
+          if [ "$REF_MISSING" = 0 ]; then
+            git diff --no-index /tmp/deny-ref.toml /tmp/src/deny.toml || true
+          else
+            echo "first deny.toml in this repo: whole file follows"
+            cat /tmp/src/deny.toml
+          fi
+          # 9e(iv): the MR's file is parsed and checked BEFORE cargo-deny reads it
+          deny_check /tmp/src/deny.toml || fail "the MR's deny.toml fails the fixed checks"
+          # everything but advisories.ignore and licenses must equal the reference (tomllib on both, no text diff)
+          if [ "$REF_MISSING" = 0 ]; then
+            deny_same /tmp/deny-ref.toml /tmp/src/deny.toml || fail "the MR's deny.toml changes more than advisories.ignore and licenses"
+          fi
+          # 9e(iii): the reference file's result, information only
+          if [ "$REF_MISSING" = 0 ]; then
+            (cd /tmp/src && /tmp/cargo-deny/bin/cargo-deny --locked --config /tmp/deny-ref.toml check advisories bans sources) || echo "reference config: findings (information only)"
+          fi
+          # 9e(v): the MR's checked file decides
+          CONFIG=/tmp/src/deny.toml
+        fi
+      else
+        # 9g: not a merge request: always the default branch's current file
+        [ "$REF_MISSING" = 0 ] || fail "no deny.toml on the default branch"
+        CONFIG=/tmp/deny-ref.toml
+      fi
+      # 9b: a missing or empty config fails the job (the tool would only warn)
+      [ -s "$CONFIG" ] || fail "config missing or empty: $CONFIG"
+      export CONFIG
+      echo "cargo-deny config: $CONFIG"
+    - cd /tmp/src
+  script:
+    # 9b: re-checked right before the tool runs
+    - '[ -s "$CONFIG" ] || fail "config missing or empty: $CONFIG"'
+    - /tmp/cargo-deny/bin/cargo-deny --locked --config "$CONFIG" check advisories bans sources
+    # 9h: the expiry check reads the same file the tool was given
+    - deny_check "$CONFIG"
+    # shortcut: informational until SR has accepted the licence set (playbook 27-11-2026)
+    - /tmp/cargo-deny/bin/cargo-deny --locked --config "$CONFIG" check licenses || echo "licence check reported items; not blocking yet"

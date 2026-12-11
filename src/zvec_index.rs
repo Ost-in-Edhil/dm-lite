@@ -712,7 +712,7 @@ impl ZvecIndex {
 mod tests {
 
     fn tmp(tag: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("dmtorn-{tag}-{}-{}", std::process::id(), crate::entry::now_ms()));
+        let d = crate::testutil::tmp_path(&format!("torn-{tag}"));
         std::fs::create_dir_all(&d).unwrap();
         d
     }
@@ -834,7 +834,7 @@ mod tests {
 
     #[test]
     fn bad_vector_is_refused_and_old_one_stays() {
-        let dir = std::env::temp_dir().join(format!("zvecbad-{}", crate::entry::now_ms()));
+        let dir = crate::testutil::tmp_dir("zvecbad");
         let _ = std::fs::remove_dir_all(&dir);
         let idx = ZvecIndex::open(&dir).expect("open");
         idx.upsert_chunks("uri-k", "", &[unit(7)]).expect("good");
@@ -846,7 +846,7 @@ mod tests {
 
     #[test]
     fn scopes_of_one_uri_hold_separate_slots() {
-        let dir = std::env::temp_dir().join(format!("zvecslots-{}", crate::entry::now_ms()));
+        let dir = crate::testutil::tmp_dir("zvecslots");
         let _ = std::fs::remove_dir_all(&dir);
         let idx = ZvecIndex::open(&dir).expect("open");
         let uri = "daimon://resources/workspace/runbook/shared-runbook";
@@ -870,7 +870,7 @@ mod tests {
 
     #[test]
     fn upsert_then_search_finds_nearest() {
-        let dir = std::env::temp_dir().join(format!("zvectest-{}", crate::entry::now_ms()));
+        let dir = crate::testutil::tmp_dir("zvectest");
         let _ = std::fs::remove_dir_all(&dir);
         let idx = ZvecIndex::open(&dir).expect("open");
         let mut a = vec![0f32; DIM];
@@ -897,7 +897,7 @@ mod tests {
 
     #[test]
     fn a_flush_keeps_the_open_index_locked() {
-        let dir = std::env::temp_dir().join(format!("zvecflushlock-{}-{}", std::process::id(), crate::entry::now_ms()));
+        let dir = crate::testutil::tmp_dir("zvecflushlock");
         let _ = std::fs::remove_dir_all(&dir);
         let idx = ZvecIndex::open(&dir).expect("open(create)");
         assert!(ZvecIndex::open(&dir).is_err(), "a second open is refused while the first is open");
@@ -911,7 +911,7 @@ mod tests {
     fn a_flushed_and_closed_index_reopens() {
         // flush() syncs the index's files; it must leave the index's locks alone, or the
         // closed collection keeps its lock and the next open in this process is refused.
-        let dir = std::env::temp_dir().join(format!("zvecflushreopen-{}-{}", std::process::id(), crate::entry::now_ms()));
+        let dir = crate::testutil::tmp_dir("zvecflushreopen");
         let _ = std::fs::remove_dir_all(&dir);
         let mut a = vec![0f32; DIM];
         a[7] = 1.0;
@@ -928,7 +928,7 @@ mod tests {
     #[test]
     fn persists_and_searches_across_reopen() {
         // mirrors real dmem: one process writes, a later process reopens + searches
-        let dir = std::env::temp_dir().join(format!("zvecreopen-{}", crate::entry::now_ms()));
+        let dir = crate::testutil::tmp_dir("zvecreopen");
         let _ = std::fs::remove_dir_all(&dir);
         let mut a = vec![0f32; DIM];
         a[5] = 1.0;
@@ -949,7 +949,7 @@ mod tests {
     fn chunked_record_maxpools_to_one_hit() {
         // a record with two orthogonal chunk vectors: a query matching EITHER chunk must surface
         // the record (the long-record fix), and it must appear exactly once (max-pool dedup).
-        let dir = std::env::temp_dir().join(format!("zvecchunk-{}", crate::entry::now_ms()));
+        let dir = crate::testutil::tmp_dir("zvecchunk");
         let _ = std::fs::remove_dir_all(&dir);
         let idx = ZvecIndex::open(&dir).expect("open");
         let mut head = vec![0f32; DIM];
@@ -972,7 +972,7 @@ mod tests {
     #[test]
     fn shrinking_chunks_clears_stale() {
         // re-saving a record with fewer chunks must drop the orphaned tail vectors.
-        let dir = std::env::temp_dir().join(format!("zvecshrink-{}", crate::entry::now_ms()));
+        let dir = crate::testutil::tmp_dir("zvecshrink");
         let _ = std::fs::remove_dir_all(&dir);
         let idx = ZvecIndex::open(&dir).expect("open");
         let mut a = vec![0f32; DIM];
@@ -996,7 +996,7 @@ mod tests {
     fn long_daimon_uri_roundtrips() {
         // the real failure: a daimon:// URI is >64 chars and has : and / - so it can't be the
         // PK (zvec caps PK at 64 bytes). Hashed PK + uri field must round-trip the full URI.
-        let dir = std::env::temp_dir().join(format!("zveclonguri-{}", crate::entry::now_ms()));
+        let dir = crate::testutil::tmp_dir("zveclonguri");
         let _ = std::fs::remove_dir_all(&dir);
         let idx = ZvecIndex::open(&dir).expect("open");
         let uri = "daimon://resources/notes/memory/the-postgres-database-server-was-oom-killed-during-migration";
@@ -1052,7 +1052,7 @@ mod erase_tests {
     /// index and no trace of the erased uri, and keep every other vector as it was.
     #[test]
     fn rebuild_erases_what_delete_and_optimize_keep() {
-        let base = std::env::temp_dir().join(format!("dmerase-{}-{}", std::process::id(), crate::entry::now_ms()));
+        let base = crate::testutil::tmp_dir("erase");
         let dir = base.join("t");
         let idx = ZvecIndex::open(&dir).unwrap();
         let gone = "daimon://knowledge/org-q/person-erase-me/area";
@@ -1103,7 +1103,7 @@ mod erase_tests {
 
     #[test]
     fn a_failed_swap_leaves_the_index_open() {
-        let base = std::env::temp_dir().join(format!("dmerase4-{}-{}", std::process::id(), crate::entry::now_ms()));
+        let base = crate::testutil::tmp_dir("erase4");
         let dir = base.join("t");
         let idx = ZvecIndex::open(&dir).unwrap();
         idx.upsert_chunks("daimon://keep/1", "", &[unit(1)]).unwrap();
@@ -1121,7 +1121,7 @@ mod erase_tests {
     #[cfg(unix)]
     #[test]
     fn a_live_rebuild_is_not_cleaned_up_by_another_open() {
-        let base = std::env::temp_dir().join(format!("dmerase3-{}-{}", std::process::id(), crate::entry::now_ms()));
+        let base = crate::testutil::tmp_dir("erase3");
         let dir = base.join("t");
         let (new, old) = rebuild_paths(&dir);
         std::fs::create_dir_all(new.join("0")).unwrap();
@@ -1138,7 +1138,7 @@ mod erase_tests {
 
     #[test]
     fn an_interrupted_rebuild_is_finished_and_its_old_files_deleted() {
-        let base = std::env::temp_dir().join(format!("dmerase2-{}-{}", std::process::id(), crate::entry::now_ms()));
+        let base = crate::testutil::tmp_dir("erase2");
         let dir = base.join("t");
         let (new, old) = rebuild_paths(&dir);
         // Stopped between the two renames: the old index aside, the new one complete.

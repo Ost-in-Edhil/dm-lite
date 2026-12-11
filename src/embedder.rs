@@ -500,7 +500,7 @@ mod tests {
     // Present means what the loader finds: refs/main names a snapshot with every file.
     #[test]
     fn model_cached_needs_every_file_of_the_snapshot_refs_main_names() {
-        let hub = std::env::temp_dir().join(format!("dmhub-{}-{}", std::process::id(), crate::entry::now_ms()));
+        let hub = crate::testutil::tmp_dir("hub");
         let repo = hub.join("models--o--m");
         assert!(!model_cached(&hub, "o/m", &CANDLE_FILES), "no cache");
         std::fs::create_dir_all(repo.join("snapshots/abc")).unwrap();
