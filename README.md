@@ -58,7 +58,7 @@ The same run also writes `~/.daimon/cowork-plugin/dmem-cowork.plugin`, the docum
 
 The hooks carry the absolute path of the `dmem` binary. If the binary moves, re-run `dmem bootstrap --cowork`; `dmem status` flags a stale path. To debug a silent hook, set `DM_HOOK_DEBUG=1` in the environment Claude Desktop inherits and read `dmem-hook-debug.log` in the temp dir. `dmem bootstrap --cowork --remove` removes the plugin, registry entry and enabled flag from every workspace and deletes the generated files (the desktop MCP entry stays unless you also pass `--claude-desktop --remove`).
 
-Out of the box this runs on one machine: the server and your client live together. To run the server on one host and connect clients from elsewhere, see [Running the server](#running-the-server) and the [quickstart for a multi-user backend](docs/guide/09-quickstart-saas-backend.md).
+Out of the box this runs on one machine: the server and your client live together. To run the server on one host and connect clients from elsewhere, see [Running the server](#running-the-server) and the [quickstart for a multi-user backend](https://github.com/Ost-in-Edhil/dm-lite/wiki/Quickstart-multi-user-backend).
 
 ## Requirements
 
@@ -71,7 +71,7 @@ Figures below are **order-of-magnitude, once warm**, for a typical `dmem serve` 
 | Setup | Typical process RSS | Languages / notes |
 | --- | --- | --- |
 | Prebuilt default: candle + `BAAI/bge-small-en-v1.5` | ~0.8-1.2 GiB | English-first. What the release ships. |
-| candle + `intfloat/multilingual-e5-small` (env override) | ~1.2-1.5 GiB | Strong pick for **English + Malay (BM/MS)** and other languages. Set mean pooling and e5 role prefixes (see [Embeddings and recall](docs/guide/04-embeddings-and-recall.md)). |
+| candle + `intfloat/multilingual-e5-small` (env override) | ~1.2-1.5 GiB | Strong pick for **English + Malay (BM/MS)** and other languages. Set mean pooling and e5 role prefixes (see [Embeddings and recall](https://github.com/Ost-in-Edhil/dm-lite/wiki/Embeddings-and-recall)). |
 | candle + other 384-d Bert (env override) | similar to model size | Any HF Bert checkpoint with `tokenizer.json` + 384-d hidden size. Match pooling/prefixes to the model card. One that does not embed to a 384-d vector counts as a model that did not load. |
 | Build with `model2vec` (e.g. potion-base-8M) | a few hundred MB | Much smaller; weaker semantic recall. |
 | No real embedder (hash placeholder) | tens of MB | Keyword/FTS only. Refused unless `DM_REQUIRE_MODEL=0`: tests and development only. |
@@ -79,7 +79,7 @@ Figures below are **order-of-magnitude, once warm**, for a typical `dmem serve` 
 
 Disk: model cache is separate from the store (default bge weights ~130 MB on disk; multilingual checkpoints are often larger). After switching models, or after running on the placeholder embedder (`DM_REQUIRE_MODEL=0`, or a 0.3.7 host that logged `using placeholder embedder`), stop the server and run `dmem reindex_embeddings` (once per tenant, `DM_TENANT=<tenant>`) so old and new vectors share one space.
 
-Details, offline cache, and env knobs: [Embeddings and recall](docs/guide/04-embeddings-and-recall.md).
+Details, offline cache, and env knobs: [Embeddings and recall](https://github.com/Ost-in-Edhil/dm-lite/wiki/Embeddings-and-recall).
 
 ## Per-agent identity (shared memory, separate personas)
 
@@ -149,15 +149,15 @@ The trust boundaries, plainly:
 - **Tokens:** prefer `dmem login <url>` with `$DM_LOGIN_TOKEN` or the prompt - a positional token lands in shell history and `ps`.
 - **Files:** tenant DBs and `iam.db` are created/re-chmodded 0600 on Unix. On Windows there is no ACL tightening yet - rely on the account boundary.
 - **Upgrades are signed:** `dmem upgrade` installs a release only when its `.minisig` verifies against a release key compiled into your binary, and refuses otherwise. 0.3.6 replaced that key, so an install on 0.3.5 or older cannot verify 0.3.6: install 0.3.6 once by hand from the release page, and `dmem upgrade` works again from there.
-- **A managed install does not self-upgrade:** when the file `.daimon-managed` sits beside the real `dmem` binary (what a host installer writes, root-owned), or `DM_MANAGED` is `1`, `true`, `yes` or `on` in the command's environment, `dmem upgrade` refuses before it does anything, names `daimon-expert upgrade`, and exits 3. The marker is the fence that holds; the variable reaches only the command it is set for. If dmem cannot tell, it refuses. See [docs/managed-install.md](docs/managed-install.md).
+- **A managed install does not self-upgrade:** when the file `.daimon-managed` sits beside the real `dmem` binary (what a host installer writes, root-owned), or `DM_MANAGED` is `1`, `true`, `yes` or `on` in the command's environment, `dmem upgrade` refuses before it does anything, names `daimon-expert upgrade`, and exits 3. The marker is the fence that holds; the variable reaches only the command it is set for. If dmem cannot tell, it refuses. See the wiki page [Migrate, upgrade, and build from source](https://github.com/Ost-in-Edhil/dm-lite/wiki/Migrate,-upgrade,-and-build-from-source).
 - **The local graph viewer (`dmem ui`) has no auth** by design: keep it on the default loopback bind and reach it over an SSH tunnel. It rejects DNS-name Host headers (rebinding guard); IP-literal and localhost Hosts are allowed.
 
 ## Docs
 
-For teams that build a multi-user product on dm-lite, or run it for many users: the [integrator and operator guide](docs/guide/README.md) (architecture, identity and access, multi-user patterns, embeddings, API, administration, governance, sizing, quickstart).
+For teams that build a multi-user product on dm-lite, or run it for many users, start with the wiki's [Home](https://github.com/Ost-in-Edhil/dm-lite/wiki/Home) page: it lists the pages by task.
 
-The documentation lives in this repository: the [integrator and operator guide](docs/guide/README.md), [managed installs](docs/managed-install.md), [releasing and building from source](docs/releasing.md), and the design notes in [docs/design](docs/design/).
+Full documentation is in the [project wiki](https://github.com/Ost-in-Edhil/dm-lite/wiki): install and first run, wiring each agent, run as a server, run as a client, embeddings and recall, identity and access, multi-user patterns, tenants and users, governance (persona, protocols, hooks), links, supersession and lint, the API, administration, sizing and limits, migrating, upgrading and building from source.
 
-For people who install or release dmem on a host: [managed installs](docs/managed-install.md), the file and variable that stop `dmem upgrade` on an installer-managed host, and [releasing](docs/releasing.md), how a release is built, packaged, signed and published.
+For people who install dmem on a host: the wiki's [Migrate, upgrade, and build from source](https://github.com/Ost-in-Edhil/dm-lite/wiki/Migrate,-upgrade,-and-build-from-source) page covers upgrades and managed installs (the file and variable that stop `dmem upgrade` on an installer-managed host).
 
 License: [Apache License 2.0](LICENSE), with attribution in [NOTICE](NOTICE). See also [CONTRIBUTING](CONTRIBUTING.md), [CODE_OF_CONDUCT](CODE_OF_CONDUCT.md), and [SECURITY](SECURITY.md).
