@@ -58,7 +58,7 @@ The same run also writes `~/.daimon/cowork-plugin/dmem-cowork.plugin`, the docum
 
 The hooks carry the absolute path of the `dmem` binary. If the binary moves, re-run `dmem bootstrap --cowork`; `dmem status` flags a stale path. To debug a silent hook, set `DM_HOOK_DEBUG=1` in the environment Claude Desktop inherits and read `dmem-hook-debug.log` in the temp dir. `dmem bootstrap --cowork --remove` removes the plugin, registry entry and enabled flag from every workspace and deletes the generated files (the desktop MCP entry stays unless you also pass `--claude-desktop --remove`).
 
-Out of the box this runs on one machine: the server and your client live together. To run the server on one host and connect clients from elsewhere, see the wiki.
+Out of the box this runs on one machine: the server and your client live together. To run the server on one host and connect clients from elsewhere, see [Running the server](#running-the-server) and the [quickstart for a multi-user backend](docs/guide/09-quickstart-saas-backend.md).
 
 ## Requirements
 
@@ -71,7 +71,7 @@ Figures below are **order-of-magnitude, once warm**, for a typical `dmem serve` 
 | Setup | Typical process RSS | Languages / notes |
 | --- | --- | --- |
 | Prebuilt default: candle + `BAAI/bge-small-en-v1.5` | ~0.8-1.2 GiB | English-first. What the release ships. |
-| candle + `intfloat/multilingual-e5-small` (env override) | ~1.2-1.5 GiB | Strong pick for **English + Malay (BM/MS)** and other languages. Set mean pooling and e5 role prefixes (see wiki). |
+| candle + `intfloat/multilingual-e5-small` (env override) | ~1.2-1.5 GiB | Strong pick for **English + Malay (BM/MS)** and other languages. Set mean pooling and e5 role prefixes (see [Embeddings and recall](docs/guide/04-embeddings-and-recall.md)). |
 | candle + other 384-d Bert (env override) | similar to model size | Any HF Bert checkpoint with `tokenizer.json` + 384-d hidden size. Match pooling/prefixes to the model card. One that does not embed to a 384-d vector counts as a model that did not load. |
 | Build with `model2vec` (e.g. potion-base-8M) | a few hundred MB | Much smaller; weaker semantic recall. |
 | No real embedder (hash placeholder) | tens of MB | Keyword/FTS only. Refused unless `DM_REQUIRE_MODEL=0`: tests and development only. |
@@ -79,7 +79,7 @@ Figures below are **order-of-magnitude, once warm**, for a typical `dmem serve` 
 
 Disk: model cache is separate from the store (default bge weights ~130 MB on disk; multilingual checkpoints are often larger). After switching models, or after running on the placeholder embedder (`DM_REQUIRE_MODEL=0`, or a 0.3.7 host that logged `using placeholder embedder`), stop the server and run `dmem reindex_embeddings` (once per tenant, `DM_TENANT=<tenant>`) so old and new vectors share one space.
 
-Details, offline cache, and env knobs: wiki [Embedding models](https://github.com/Ost-in-Edhil/dm-lite/wiki/Embedding-models).
+Details, offline cache, and env knobs: [Embeddings and recall](docs/guide/04-embeddings-and-recall.md).
 
 ## Per-agent identity (shared memory, separate personas)
 
@@ -156,7 +156,7 @@ The trust boundaries, plainly:
 
 For teams that build a multi-user product on dm-lite, or run it for many users: the [integrator and operator guide](docs/guide/README.md) (architecture, identity and access, multi-user patterns, embeddings, API, administration, governance, sizing, quickstart).
 
-Full documentation is in the [project wiki](https://github.com/Ost-in-Edhil/dm-lite/wiki): install and first run, wiring each agent, run as a server, run as a client, embedding models and footprint, multitenant admin, persona and governance, migrating from v1, upgrading, and building from source.
+The documentation lives in this repository: the [integrator and operator guide](docs/guide/README.md), [managed installs](docs/managed-install.md), [releasing and building from source](docs/releasing.md), and the design notes in [docs/design](docs/design/).
 
 For people who install or release dmem on a host: [managed installs](docs/managed-install.md), the file and variable that stop `dmem upgrade` on an installer-managed host, and [releasing](docs/releasing.md), how a release is built, packaged, signed and published.
 
