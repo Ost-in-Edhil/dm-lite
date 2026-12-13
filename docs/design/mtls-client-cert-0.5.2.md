@@ -1,22 +1,24 @@
 # mTLS client certificate for the remote client (0.5.2)
 
-Status: built on branch `feat/mtls-client-cert` (from main `22f6ba5`, 0.5.3); was written for 0.5.2 and ships in the release after 0.5.3. Design agreed with the client owner on 11-11-2026 (answers below). Requested by the client owner, approved by Arif.
+Status: built. The file name keeps the version it was planned for; it first shipped after 0.5.3. This note is the design and what was built.
 
 ## Problem
 
-The remote client proves who it is only with the bearer token. The public endpoint (`https://dmem.example.com`) is reachable from outside the LAN, so a leaked token alone is enough to use the memory. A client certificate adds a second factor that lives in a file the token never travels with. The client today cannot present one: `RemoteClient::new` (`src/client.rs`) adds only `ca_cert` to the reqwest builder.
+The remote client proves who it is only with the bearer token. A server that is reachable from outside a private network (for example `https://memory.example.com`) is then usable by anyone who holds a leaked token. A client certificate adds a second factor that lives in a file the token never travels with. The client could not present one: `RemoteClient::new` (`src/client.rs`) added only `ca_cert` to the reqwest builder.
 
 ## Scope
 
 In 0.5.2: the client presents a certificate and key on every remote call, `dmem doctor` reports on it, and the files are checked before use.
 
-Not in 0.5.2: enforcement in `dmem serve`, which keeps `with_no_client_auth()`. Caddy enforces on the public endpoint `dmem.example.com` (decision D1). `dmem serve --tls-client-ca` is parked as a separate idea.
+Not in 0.5.2: enforcement in `dmem serve`. It does not request client certificates (its TLS config comes from `RustlsConfig::from_pem_file`, which asks for none). The expected setup is a reverse proxy in front of the server that requires and verifies the client certificate (for example a proxy with client authentication on, trusting a private client CA). `dmem serve --tls-client-ca` is a separate idea and does not exist.
+
+Deployment note: a proxy on the same host forwards to `dmem serve` on `127.0.0.1`, which is safe only on a host with no other users or untrusted processes: any local user can connect to the dmem port directly and skip the proxy's certificate check. Forwarding in plain HTTP across a network needs `--allow-insecure-http`, sends bearer tokens in clear text and lets anyone who reaches the dmem port skip the proxy's certificate check. If the proxy is on another host, give `dmem serve` its own TLS and restrict its port to the proxy in a firewall.
 
 ## Configuration
 
 ```toml
 [server]
-url = "https://dmem.example.com"
+url = "https://memory.example.com"
 token = "..."
 client_cert = "/path/to/client.pem"   # certificate, PEM; may include the issuing chain
 client_key  = "/path/to/client.key"   # private key, PEM: PKCS#8, SEC1 (EC) or PKCS#1 (RSA)
@@ -51,7 +53,7 @@ The key bytes are held only while the Identity is built and are zeroised afterwa
 New lines in remote-client mode, text and `--json`:
 
 ```
-client cert : CN=laptop, issuer CN=dmem client CA, expires 2027-11-11 (365 days)
+client cert : CN=device-a.example.com, issuer CN=example client CA, expires 2027-11-11 (365 days)
 ```
 
 - Subject, issuer, serial and notAfter, read from the certificate. Never anything from the key.
@@ -63,7 +65,7 @@ Parsing the certificate needs an X.509 parser: `x509-parser` under the `client` 
 
 ## Errors
 
-When the server or Caddy rejects the handshake for a missing or unknown certificate (TLS alert `certificate_required`, `unknown_ca` or `bad_certificate`), the request error gets a hint: "the server wants a client certificate: set [server].client_cert and client_key (see dmem doctor)". This works the way `TLS_TRUST_HINT` does today.
+When the server or its proxy rejects the handshake for a missing or unknown certificate (TLS alert `certificate_required`, `unknown_ca` or `bad_certificate`), the request error gets a hint: "the server wants a client certificate: set [server].client_cert and client_key (see dmem doctor)". This works the way `TLS_TRUST_HINT` does today.
 
 ## Tests
 
@@ -76,26 +78,16 @@ When the server or Caddy rejects the handshake for a missing or unknown certific
 - `upgrade::http` carries no identity with the env vars set.
 - doctor: subject and expiry shown, a 30-day warning at 29 days, an error for an expired cert, and no key material in the output (grep the output for the key's base64).
 
-## Rollout
+## Issuing certificates (a pattern, not a requirement)
 
-1. Build on this branch. Run the gate in a slot on the shared build host. Security Review.
-2. Soak on the build host against the VPS, token plus cert, with enforcement off. This checks that sending a cert changes nothing where it is not asked for.
-3. the client owner turns on `client_auth` in Caddy on `dmem.example.com` once every client has its cert. `dmem serve` listens only on the WireGuard address 10.0.0.1:8077, so that path stays token-only. Final version and timing are Arif's.
+- A small private client CA signs one leaf certificate per device, so one device can be revoked alone.
+- A leaf has the extended key usage `clientAuth` only and a common name that names the device (`device-a.example.com`). `dmem doctor` checks for `clientAuth` and says so when it is missing, because a proxy would refuse such a certificate with a less clear message.
+- Keys are generated on the device where possible, and only a certificate request goes to the CA. The CA key stays offline, in an owner-only directory, never on the server and never in a repository.
+- Leaves are short-lived (one year is a common choice), which fits the 30-day expiry warning in `dmem doctor`.
+- Two PEM files only: no PKCS#12 and no keychain, because hooks must run without a prompt.
+- Where the proxy supports it, pin each leaf as well as the CA, so revoking one device is a one-line change.
 
-## Decisions (the client owner, 11-11-2026, within what Arif approved)
-
-- D1. Enforcement is at Caddy on `dmem.example.com` only. `dmem serve` listens only on the WireGuard address 10.0.0.1:8077, and each WireGuard peer already has its own key, so that path stays token-only. There is no `--tls-client-ca` in 0.5.2.
-- D2. Certs come from a small private client CA on laptop. Its key is in a 0700 directory, never on the VPS or in a repo. The CA is valid 5 years.
-  - Each device leaf is valid 1 year, has EKU clientAuth only, and has CN = the machine name.
-  - Caddy trusts the CA and also pins each leaf (`trusted_leaf_certs`), so revoking one is a one-line removal.
-  - Keys are generated on the device where possible; only the CSR goes to the CA.
-  - With 1-year leaves, the 30-day doctor warning stands.
-- D3. Two PEM files only: no PKCS#12 and no Keychain. The hooks must be non-interactive.
-- D4. One cert per machine (laptop, laptop-b, build-host, bastion, and any new device), so each can be revoked alone.
-
-Build note from D2: doctor checks that the certificate's EKU includes clientAuth, and says so when it does not. Caddy would refuse such a cert at the handshake with a less clear message.
-
-## As built (13-11-2026)
+## As built
 
 - `src/clientcert.rs`: `pair`, `load`, `inspect`, `validity`, `report`. The key is opened with
   O_NOFOLLOW and every check (regular file, mode, owner) is made on the open file, so it is the
@@ -103,7 +95,7 @@ Build note from D2: doctor checks that the certificate's EKU includes clientAuth
 - The key/certificate match is checked with rustls (`CertifiedKey::keys_match`) at load time, so a
   wrong key fails with its path, not as an opaque handshake error. Algorithms: whatever the
   aws-lc-rs provider loads from PKCS#8, SEC1 or PKCS#1 PEM.
-- Not done in this build: nothing of `dmem serve --tls-client-ca` (parked, D1) and no Windows
+- Not done in this build: nothing of `dmem serve --tls-client-ca` (not built) and no Windows
   owner/mode checks (documented in `doctor`'s text for that platform when it is built there).
 - Tests: a local rustls server that requires a client certificate from a throwaway CA (accepts the
   right one; the missing and the foreign-CA cases fail, the first with the hint); a server that

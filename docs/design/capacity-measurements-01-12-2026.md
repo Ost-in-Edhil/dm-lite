@@ -2,7 +2,7 @@
 
 ## What was measured
 
-Mola is one tenant, and each user's memory is a scope inside it. This run asks whether scope
+A product is one tenant, and each user's memory is a scope inside it. This run asks whether scope
 partitioning holds as the user count grows: insert cost, storage, memory, reopen time, scoped
 recall latency, recall quality against a paraphrase, and isolation.
 
