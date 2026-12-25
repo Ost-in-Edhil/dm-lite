@@ -10,7 +10,10 @@ pub fn run() -> Result<()> {
     println!("dmem setup\n");
 
     // 1. mode: local memory or connect to a remote server, then build the config file.
-    let modes = ["Local memory (store on this machine)", "Connect to a memory server"];
+    let modes = [
+        "Local memory (store on this machine)",
+        "Connect to a memory server",
+    ];
     let mode = Select::with_theme(&theme)
         .with_prompt("How should this dmem store memory?")
         .items(&modes)
@@ -28,7 +31,9 @@ pub fn run() -> Result<()> {
         // shortcut: a wizard-only build (no client code) skips this; dist builds have both, upgrade when wizard implies client.
         #[cfg(any(feature = "client", feature = "self-update"))]
         crate::tls::require_secure_url(url.trim())?;
-        let token: String = Password::with_theme(&theme).with_prompt("Bearer token").interact()?;
+        let token: String = Password::with_theme(&theme)
+            .with_prompt("Bearer token")
+            .interact()?;
         let mut server = toml::Table::new();
         server.insert("url".into(), toml::Value::String(url.trim().to_string()));
         server.insert("token".into(), toml::Value::String(token));
@@ -53,8 +58,14 @@ pub fn run() -> Result<()> {
                 let key: String = Input::with_theme(&theme)
                     .with_prompt("Client private key PEM path (mode 0600, no passphrase)")
                     .interact_text()?;
-                server.insert("client_cert".into(), toml::Value::String(cert.trim().to_string()));
-                server.insert("client_key".into(), toml::Value::String(key.trim().to_string()));
+                server.insert(
+                    "client_cert".into(),
+                    toml::Value::String(cert.trim().to_string()),
+                );
+                server.insert(
+                    "client_key".into(),
+                    toml::Value::String(key.trim().to_string()),
+                );
             }
         }
         doc.insert("server".into(), toml::Value::Table(server));
@@ -63,10 +74,14 @@ pub fn run() -> Result<()> {
             .with_prompt("Tenant name")
             .default("default".to_string())
             .interact_text()?;
-        doc.insert("tenant".into(), toml::Value::String(tenant.trim().to_string()));
+        doc.insert(
+            "tenant".into(),
+            toml::Value::String(tenant.trim().to_string()),
+        );
     }
 
-    let path = crate::config::config_path().ok_or_else(|| anyhow!("could not resolve a config dir"))?;
+    let path =
+        crate::config::config_path().ok_or_else(|| anyhow!("could not resolve a config dir"))?;
     // Merge into the existing file so data_dir, certs and the daemon token survive a re-run.
     let existing = match std::fs::read_to_string(&path) {
         Ok(s) => s,
@@ -87,7 +102,11 @@ pub fn run() -> Result<()> {
         .with_prompt("And your name (who am I working with)?")
         .allow_empty(true)
         .interact_text()?;
-    let user_name = if user_name.trim().is_empty() { "you".to_string() } else { user_name.trim().to_string() };
+    let user_name = if user_name.trim().is_empty() {
+        "you".to_string()
+    } else {
+        user_name.trim().to_string()
+    };
 
     if Confirm::with_theme(&theme)
         .with_prompt("Set up the default persona and governance now?")
@@ -105,7 +124,12 @@ pub fn run() -> Result<()> {
                      memory only through this system."
                 );
                 let title = format!("{agent_name} for {user_name}");
-                match m.import_record(crate::entry::Kind::Persona, "agent/persona", &title, &persona_body) {
+                match m.import_record(
+                    crate::entry::Kind::Persona,
+                    "agent/persona",
+                    &title,
+                    &persona_body,
+                ) {
                     Ok(_) => println!("  persona set for {agent_name}"),
                     Err(e) => eprintln!("  persona not set ({e:#})"),
                 }
@@ -152,10 +176,14 @@ pub fn run() -> Result<()> {
     let grok_present = home.join(".grok").exists();
     // WorkBuddy app homes first (current name, then the pre-rename one), plain CodeBuddy CLI
     // home last; hooks land in settings.json (CC-shape), so the SessionStart-hook probe applies.
-    let wb_dir = [home.join(".workbuddy-ai"), home.join(".workbuddy"), home.join(".codebuddy")]
-        .into_iter()
-        .find(|d| d.exists())
-        .unwrap_or_else(|| home.join(".workbuddy-ai"));
+    let wb_dir = [
+        home.join(".workbuddy-ai"),
+        home.join(".workbuddy"),
+        home.join(".codebuddy"),
+    ]
+    .into_iter()
+    .find(|d| d.exists())
+    .unwrap_or_else(|| home.join(".workbuddy-ai"));
     let wb_present = wb_dir.exists();
     let wb_cfg = wb_dir.join("settings.json");
     // Devin/Claude use the JSON SessionStart-hook probe; Codex/Hermes have no such shape, so a
@@ -170,7 +198,9 @@ pub fn run() -> Result<()> {
         }
     };
     let plain_label = |present: bool, cfg: &std::path::Path, name: &str| -> String {
-        let wired = std::fs::read_to_string(cfg).map(|s| s.contains("daimon") || s.contains("dmem")).unwrap_or(false);
+        let wired = std::fs::read_to_string(cfg)
+            .map(|s| s.contains("daimon") || s.contains("dmem"))
+            .unwrap_or(false);
         if !present {
             format!("{name} (not installed)")
         } else if wired {
@@ -182,10 +212,15 @@ pub fn run() -> Result<()> {
     // Claude Desktop is hook-less; its only integration is an mcpServers.dmem entry, so probe its
     // config file for an existing dmem entry rather than the SessionStart-hook probe above.
     let cd_cfg = dirs::config_dir().map(|d| d.join("Claude").join("claude_desktop_config.json"));
-    let cd_present = cd_cfg.as_ref().map(|p| p.parent().map(|x| x.exists()).unwrap_or(false) || p.exists()).unwrap_or(false);
+    let cd_present = cd_cfg
+        .as_ref()
+        .map(|p| p.parent().map(|x| x.exists()).unwrap_or(false) || p.exists())
+        .unwrap_or(false);
     let cd_label = match &cd_cfg {
         Some(p) if cd_present => {
-            let wired = std::fs::read_to_string(p).map(|s| s.contains("\"dmem\"")).unwrap_or(false);
+            let wired = std::fs::read_to_string(p)
+                .map(|s| s.contains("\"dmem\""))
+                .unwrap_or(false);
             if wired {
                 "Claude Desktop (already wired - leave unchecked unless replacing)".to_string()
             } else {
@@ -213,9 +248,13 @@ pub fn run() -> Result<()> {
         cowork_label,
     ];
     let chosen = MultiSelect::with_theme(&theme)
-        .with_prompt("Wire dmem into which agents? (nothing is pre-selected; space toggles, enter confirms)")
+        .with_prompt(
+            "Wire dmem into which agents? (nothing is pre-selected; space toggles, enter confirms)",
+        )
         .items(&items)
-        .defaults(&[false, false, false, false, false, false, false, false, false])
+        .defaults(&[
+            false, false, false, false, false, false, false, false, false,
+        ])
         .interact()?;
     let devin = chosen.contains(&0);
     let claude = chosen.contains(&1);
@@ -226,8 +265,27 @@ pub fn run() -> Result<()> {
     let workbuddy = chosen.contains(&6);
     let claude_desktop = chosen.contains(&7);
     let cowork = chosen.contains(&8);
-    if devin || claude || codex || hermes || opencode || grok || workbuddy || claude_desktop || cowork {
-        crate::bootstrap::run(devin, claude, codex, hermes, opencode, grok, workbuddy, claude_desktop, cowork)?;
+    if devin
+        || claude
+        || codex
+        || hermes
+        || opencode
+        || grok
+        || workbuddy
+        || claude_desktop
+        || cowork
+    {
+        crate::bootstrap::run(
+            devin,
+            claude,
+            codex,
+            hermes,
+            opencode,
+            grok,
+            workbuddy,
+            claude_desktop,
+            cowork,
+        )?;
     } else {
         println!("(skipped agent wiring - undo any wiring later with `dmem bootstrap --remove`)");
     }
@@ -243,7 +301,9 @@ pub fn run() -> Result<()> {
             .allow_empty(true)
             .interact_text()?;
         if !text.trim().is_empty() {
-            match crate::tools::Memory::open().and_then(|m| m.remember(&text, "resources/notes", None, None)) {
+            match crate::tools::Memory::open()
+                .and_then(|m| m.remember(&text, "resources/notes", None, None))
+            {
                 Ok(uri) => println!("  stored {uri}"),
                 Err(e) => eprintln!("  could not store ({e:#})"),
             }
@@ -257,9 +317,14 @@ pub fn run() -> Result<()> {
 /// The link `dmem service install` writes: plain http to a loopback host with a port, and no userinfo
 /// (`http://localhost:x@evil.example/` has the prefix but not the host).
 fn is_local_daemon_url(u: &str) -> bool {
-    let Some(rest) = u.strip_prefix("http://") else { return false };
+    let Some(rest) = u.strip_prefix("http://") else {
+        return false;
+    };
     let authority = rest.split('/').next().unwrap_or("");
-    !authority.contains('@') && ["127.0.0.1:", "localhost:", "[::1]:"].iter().any(|p| authority.starts_with(p))
+    !authority.contains('@')
+        && ["127.0.0.1:", "localhost:", "[::1]:"]
+            .iter()
+            .any(|p| authority.starts_with(p))
 }
 
 /// Put the wizard's answers (`tenant` and/or `[server]`) into the existing config text and keep
@@ -268,11 +333,15 @@ fn is_local_daemon_url(u: &str) -> bool {
 /// keeps the local daemon link from `dmem service install`.
 /// Text that is not valid TOML is refused, not overwritten.
 fn merge_setup_config(existing: &str, answers: toml::Table) -> Result<String> {
-    let mut doc: toml::Table =
-        toml::from_str(existing).map_err(|e| anyhow!("config.toml is not valid TOML, nothing changed: {e}"))?;
+    let mut doc: toml::Table = toml::from_str(existing)
+        .map_err(|e| anyhow!("config.toml is not valid TOML, nothing changed: {e}"))?;
     // Local mode must not keep a remote [server]; only the local daemon link survives.
     if !answers.contains_key("server") {
-        let local = doc.get("server").and_then(|s| s.get("url")).and_then(|u| u.as_str()).is_some_and(is_local_daemon_url);
+        let local = doc
+            .get("server")
+            .and_then(|s| s.get("url"))
+            .and_then(|u| u.as_str())
+            .is_some_and(is_local_daemon_url);
         if !local && doc.remove("server").is_some() {
             eprintln!("setup: removed the remote [server] link from the config; `dmem login <url> <token>` restores one");
         }
@@ -292,10 +361,15 @@ mod tests {
         let old = "data_dir = \"/srv/dm\"\n[server]\nurl = \"http://127.0.0.1:7777\"\nca_cert = \"/c.pem\"\n";
         let mut a = toml::Table::new();
         a.insert("tenant".into(), toml::Value::String("t".into()));
-        let out: toml::Table = toml::from_str(&merge_setup_config(old, a.clone()).unwrap()).unwrap();
+        let out: toml::Table =
+            toml::from_str(&merge_setup_config(old, a.clone()).unwrap()).unwrap();
         assert_eq!(out["data_dir"].as_str(), Some("/srv/dm"));
         assert_eq!(out["tenant"].as_str(), Some("t"));
-        assert_eq!(out["server"]["url"].as_str(), Some("http://127.0.0.1:7777"), "local mode keeps the existing [server] link");
+        assert_eq!(
+            out["server"]["url"].as_str(),
+            Some("http://127.0.0.1:7777"),
+            "local mode keeps the existing [server] link"
+        );
         // remote mode replaces [server] as a whole, so the old server's ca_cert does not stay
         let mut srv = toml::Table::new();
         srv.insert("url".into(), toml::Value::String("https://new".into()));
@@ -306,11 +380,19 @@ mod tests {
         assert!(out["server"].get("ca_cert").is_none());
         assert_eq!(out["data_dir"].as_str(), Some("/srv/dm"));
         let remote = "[server]\nurl = \"https://remote\"\ntoken = \"x\"\n";
-        let out: toml::Table = toml::from_str(&merge_setup_config(remote, a.clone()).unwrap()).unwrap();
-        assert!(out.get("server").is_none(), "local mode drops a remote [server]");
+        let out: toml::Table =
+            toml::from_str(&merge_setup_config(remote, a.clone()).unwrap()).unwrap();
+        assert!(
+            out.get("server").is_none(),
+            "local mode drops a remote [server]"
+        );
         let trick = "[server]\nurl = \"http://localhost:x@evil.example/\"\ntoken = \"x\"\n";
-        let out: toml::Table = toml::from_str(&merge_setup_config(trick, a.clone()).unwrap()).unwrap();
-        assert!(out.get("server").is_none(), "a userinfo look-alike of localhost is a remote link");
+        let out: toml::Table =
+            toml::from_str(&merge_setup_config(trick, a.clone()).unwrap()).unwrap();
+        assert!(
+            out.get("server").is_none(),
+            "a userinfo look-alike of localhost is a remote link"
+        );
         assert!(merge_setup_config("not = = toml", a).is_err());
     }
 }

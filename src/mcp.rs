@@ -13,6 +13,18 @@ use anyhow::Result;
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 
+/// The uris of a string-array argument (empty when absent or not an array).
+fn uri_list(args: &Value, key: &str) -> Vec<String> {
+    args.get(key)
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub(crate) fn tool_schemas() -> Value {
     json!([
         {
@@ -36,7 +48,8 @@ pub(crate) fn tool_schemas() -> Value {
                 "title":{"type":"string","description":"title for a typed record (defaults to the first line of `text`)"},
                 "namespace":{"type":"string","description":"e.g. resources/notes or agent/lessons"},
                 "valid_from":{"type":"integer","description":"valid-time start epoch-ms for a plain memory (default now); backdate a fact here"},
-                "valid_to":{"type":"integer","description":"valid-time end epoch-ms for a plain memory (default open / still true)"}
+                "valid_to":{"type":"integer","description":"valid-time end epoch-ms for a plain memory (default open / still true)"},
+                "supersedes":{"type":"array","items":{"type":"string"},"description":"uris of records this one replaces; recall then leaves them out"}
             },"required":["text"]}
         },
         {
@@ -74,7 +87,7 @@ pub(crate) fn tool_schemas() -> Value {
         },
         {
             "name": "reindex_links",
-            "description": "Rebuild edges from the [[name]] references in every record body (batch). Run after bulk saves or imports to materialize the link graph.",
+            "description": "Repair: re-derive the link edges from the [[name]] references in every record body. Saves already derive their own links, so this is needed only after an old store or a manual edit of the database.",
             "inputSchema": {"type":"object","properties":{}}
         },
         {
@@ -96,7 +109,8 @@ pub(crate) fn tool_schemas() -> Value {
                 "context":{"type":"string"},
                 "decision":{"type":"string"},
                 "rationale":{"type":"string"},
-                "namespace":{"type":"string"}
+                "namespace":{"type":"string"},
+                "supersedes":{"type":"array","items":{"type":"string"},"description":"uris of decisions this one replaces"}
             },"required":["title","decision"]}
         },
         {
@@ -174,7 +188,14 @@ fn entity_attrs(args: &Value) -> Vec<(String, String)> {
         .and_then(|v| v.as_object())
         .map(|o| {
             o.iter()
-                .map(|(k, v)| (k.clone(), v.as_str().map(|x| x.to_string()).unwrap_or_else(|| v.to_string())))
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        v.as_str()
+                            .map(|x| x.to_string())
+                            .unwrap_or_else(|| v.to_string()),
+                    )
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -188,7 +209,10 @@ fn entity_attrs(args: &Value) -> Vec<(String, String)> {
 pub(crate) fn embed_plan(req: &Value) -> crate::tools::EmbedPlan {
     use crate::tools::EmbedPlan;
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
-    let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
     let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
     match req.get("method").and_then(|m| m.as_str()).unwrap_or("") {
         "tools/call" => match name {
@@ -207,21 +231,40 @@ pub(crate) fn embed_plan(req: &Value) -> crate::tools::EmbedPlan {
                 s(&args, "decision"),
                 s(&args, "rationale"),
             )),
-            "log_lesson" => EmbedPlan::doc(crate::tools::lesson_body(s(&args, "title"), s(&args, "lesson"))),
-            "log_incident" => {
-                EmbedPlan::doc(crate::tools::incident_body(s(&args, "title"), s(&args, "impact"), s(&args, "resolution")))
-            }
-            "add_reminder" => EmbedPlan::doc(crate::tools::reminder_body(s(&args, "title"), s(&args, "text"))),
-            "entity" => match crate::entry::Kind::from_str(s(&args, "kind")).filter(|k| k.is_entity()) {
-                Some(kind) if !s(&args, "name").is_empty() => {
-                    EmbedPlan::doc(crate::tools::entity_body(kind, s(&args, "name"), &entity_attrs(&args), s(&args, "desc")))
+            "log_lesson" => EmbedPlan::doc(crate::tools::lesson_body(
+                s(&args, "title"),
+                s(&args, "lesson"),
+            )),
+            "log_incident" => EmbedPlan::doc(crate::tools::incident_body(
+                s(&args, "title"),
+                s(&args, "impact"),
+                s(&args, "resolution"),
+            )),
+            "add_reminder" => EmbedPlan::doc(crate::tools::reminder_body(
+                s(&args, "title"),
+                s(&args, "text"),
+            )),
+            "entity" => {
+                match crate::entry::Kind::from_str(s(&args, "kind")).filter(|k| k.is_entity()) {
+                    Some(kind) if !s(&args, "name").is_empty() => {
+                        EmbedPlan::doc(crate::tools::entity_body(
+                            kind,
+                            s(&args, "name"),
+                            &entity_attrs(&args),
+                            s(&args, "desc"),
+                        ))
+                    }
+                    _ => EmbedPlan::default(),
                 }
-                _ => EmbedPlan::default(),
-            },
+            }
             _ => EmbedPlan::default(),
         },
         "prompts/get" if name == "recall" => {
-            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let q = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
             if q.is_empty() {
                 EmbedPlan::default()
             } else {
@@ -238,7 +281,8 @@ fn call_tool(mem: &Memory, name: &str, args: &Value) -> std::result::Result<Stri
         "recall" => {
             // Clamp untrusted limit: bounds the deeper rescoring pool (limit*2) and the SQL
             // `LIMIT ?` cast, so a hostile value can't wrap or balloon the query.
-            let limit = (args.get("limit").and_then(|v| v.as_u64()).unwrap_or(6) as usize).min(1000);
+            let limit =
+                (args.get("limit").and_then(|v| v.as_u64()).unwrap_or(6) as usize).min(1000);
             let as_of = args.get("as_of").and_then(|v| v.as_i64());
             let valid_at = args.get("valid_at").and_then(|v| v.as_i64());
             // Graph expansion defaults ON (1 hop), mirroring the per-prompt hook: models
@@ -253,66 +297,143 @@ fn call_tool(mem: &Memory, name: &str, args: &Value) -> std::result::Result<Stri
                 let now = crate::entry::now_ms();
                 let sys = as_of.unwrap_or(now);
                 let val = valid_at.or(as_of).unwrap_or(now);
-                let hits = mem.recall_as_of(s(args, "query"), limit, sys, val).map_err(|e| e.to_string())?;
-                if full { render::render_recall_full(&hits) } else { render::render_recall(&hits) }
+                let hits = mem
+                    .recall_as_of(s(args, "query"), limit, sys, val)
+                    .map_err(|e| e.to_string())?;
+                if full {
+                    render::render_recall_full(&hits)
+                } else {
+                    render::render_recall(&hits)
+                }
             } else if expand > 0 {
                 // graph-augmented: seeds by content, then their bounded-hop neighborhood (cap 5),
                 // riders scored by seed_weight * decay^hop with via/hop provenance + the result
                 // set's internal edges rendered as a relations section
-                let g = mem.recall_expanded_graph(s(args, "query"), limit, expand.min(5)).map_err(|e| e.to_string())?;
-                if full { render::render_recall_graph_full(&g) } else { render::render_recall_graph(&g) }
+                let g = mem
+                    .recall_expanded_graph(s(args, "query"), limit, expand.min(5))
+                    .map_err(|e| e.to_string())?;
+                if full {
+                    render::render_recall_graph_full(&g)
+                } else {
+                    render::render_recall_graph(&g)
+                }
             } else {
-                let hits = mem.recall(s(args, "query"), limit).map_err(|e| e.to_string())?;
-                if full { render::render_recall_full(&hits) } else { render::render_recall(&hits) }
+                let hits = mem
+                    .recall(s(args, "query"), limit)
+                    .map_err(|e| e.to_string())?;
+                if full {
+                    render::render_recall_full(&hits)
+                } else {
+                    render::render_recall(&hits)
+                }
             };
-            Ok(if block.is_empty() { "(no matches)".into() } else { block })
+            Ok(if block.is_empty() {
+                "(no matches)".into()
+            } else {
+                block
+            })
         }
         "remember" => {
-            let ns = if s(args, "namespace").is_empty() { "resources/notes" } else { s(args, "namespace") };
+            let supersedes = uri_list(args, "supersedes");
+            mem.check_supersedes(&supersedes)
+                .map_err(|e| e.to_string())?;
+            let ns = if s(args, "namespace").is_empty() {
+                "resources/notes"
+            } else {
+                s(args, "namespace")
+            };
             let text = s(args, "text");
             let kind_str = s(args, "kind");
             let uri = if kind_str.is_empty() {
                 let valid_from = args.get("valid_from").and_then(|v| v.as_i64());
                 let valid_to = args.get("valid_to").and_then(|v| v.as_i64());
-                mem.remember(text, ns, valid_from, valid_to).map_err(|e| e.to_string())?
+                mem.remember(text, ns, valid_from, valid_to)
+                    .map_err(|e| e.to_string())?
             } else {
                 let kind = crate::entry::Kind::from_str(kind_str)
                     .ok_or_else(|| format!("unknown kind: {kind_str}"))?;
                 if kind == crate::entry::Kind::Skill {
-                    return Err(format!("{} (use `dmem skills import`)", crate::tools::SKILL_RECORDS_ARE_SET_BY_THE_OPERATOR));
+                    return Err(crate::tools::SKILL_RECORDS_ARE_SET_BY_THE_OPERATOR.to_string());
                 }
-                let title = if s(args, "title").is_empty() { crate::tools::first_line(text) } else { s(args, "title").to_string() };
-                mem.import_record(kind, ns, &title, text).map_err(|e| e.to_string())?
+                let title = if s(args, "title").is_empty() {
+                    crate::tools::first_line(text)
+                } else {
+                    s(args, "title").to_string()
+                };
+                mem.import_record(kind, ns, &title, text)
+                    .map_err(|e| e.to_string())?
             };
+            mem.mark_supersedes(&uri, &supersedes)
+                .map_err(|e| e.to_string())?;
             Ok(format!("stored {}", uri))
         }
         "log_decision" => {
-            let ns = if s(args, "namespace").is_empty() { "resources/decisions" } else { s(args, "namespace") };
+            let supersedes = uri_list(args, "supersedes");
+            mem.check_supersedes(&supersedes)
+                .map_err(|e| e.to_string())?;
+            let ns = if s(args, "namespace").is_empty() {
+                "resources/decisions"
+            } else {
+                s(args, "namespace")
+            };
             let uri = mem
-                .log_decision(s(args, "title"), s(args, "context"), s(args, "decision"), s(args, "rationale"), ns)
+                .log_decision(
+                    s(args, "title"),
+                    s(args, "context"),
+                    s(args, "decision"),
+                    s(args, "rationale"),
+                    ns,
+                )
+                .map_err(|e| e.to_string())?;
+            mem.mark_supersedes(&uri, &supersedes)
                 .map_err(|e| e.to_string())?;
             Ok(format!("stored {}", uri))
         }
         "log_lesson" => {
-            let ns = if s(args, "namespace").is_empty() { "agent/lessons" } else { s(args, "namespace") };
-            let uri = mem.log_lesson(s(args, "title"), s(args, "lesson"), ns).map_err(|e| e.to_string())?;
+            let ns = if s(args, "namespace").is_empty() {
+                "agent/lessons"
+            } else {
+                s(args, "namespace")
+            };
+            let uri = mem
+                .log_lesson(s(args, "title"), s(args, "lesson"), ns)
+                .map_err(|e| e.to_string())?;
             Ok(format!("stored {}", uri))
         }
         "log_incident" => {
-            let ns = if s(args, "namespace").is_empty() { "resources/incidents" } else { s(args, "namespace") };
+            let ns = if s(args, "namespace").is_empty() {
+                "resources/incidents"
+            } else {
+                s(args, "namespace")
+            };
             let uri = mem
-                .log_incident(s(args, "title"), s(args, "impact"), s(args, "resolution"), ns)
+                .log_incident(
+                    s(args, "title"),
+                    s(args, "impact"),
+                    s(args, "resolution"),
+                    ns,
+                )
                 .map_err(|e| e.to_string())?;
             Ok(format!("stored {}", uri))
         }
         "add_reminder" => {
-            let ns = if s(args, "namespace").is_empty() { "agent/reminders" } else { s(args, "namespace") };
-            let uri = mem.add_reminder(s(args, "title"), s(args, "text"), ns).map_err(|e| e.to_string())?;
+            let ns = if s(args, "namespace").is_empty() {
+                "agent/reminders"
+            } else {
+                s(args, "namespace")
+            };
+            let uri = mem
+                .add_reminder(s(args, "title"), s(args, "text"), ns)
+                .map_err(|e| e.to_string())?;
             Ok(format!("stored {}", uri))
         }
         "forget" => {
             let n = mem.forget(s(args, "uri")).map_err(|e| e.to_string())?;
-            Ok(if n == 0 { "nothing to forget".into() } else { format!("forgot {} ({} retired)", s(args, "uri"), n) })
+            Ok(if n == 0 {
+                "nothing to forget".into()
+            } else {
+                format!("forgot {} ({} retired)", s(args, "uri"), n)
+            })
         }
         "invalidate" => {
             let uri = s(args, "uri");
@@ -321,17 +442,46 @@ fn call_tool(mem: &Memory, name: &str, args: &Value) -> std::result::Result<Stri
                 .and_then(|v| v.as_i64())
                 .ok_or_else(|| "invalidate requires integer 'valid_to' (epoch-ms)".to_string())?;
             let n = mem.invalidate(uri, valid_to).map_err(|e| e.to_string())?;
-            Ok(if n == 0 { "nothing to invalidate".into() } else { format!("invalidated {} ({} segment(s))", uri, n) })
+            Ok(if n == 0 {
+                "nothing to invalidate".into()
+            } else {
+                format!("invalidated {} ({} segment(s))", uri, n)
+            })
         }
         "link" => {
-            let rel = if s(args, "rel").is_empty() { "links" } else { s(args, "rel") };
-            mem.link(s(args, "from"), s(args, "to"), rel).map_err(|e| e.to_string())?;
-            Ok(format!("linked {} -[{}]-> {}", s(args, "from"), rel, s(args, "to")))
+            let rel = if s(args, "rel").is_empty() {
+                "links"
+            } else {
+                s(args, "rel")
+            };
+            mem.link(s(args, "from"), s(args, "to"), rel)
+                .map_err(|e| e.to_string())?;
+            Ok(format!(
+                "linked {} -[{}]-> {}",
+                s(args, "from"),
+                rel,
+                s(args, "to")
+            ))
         }
         "unlink" => {
-            let rel = if s(args, "rel").is_empty() { "links" } else { s(args, "rel") };
-            let n = mem.unlink(s(args, "from"), s(args, "to"), rel).map_err(|e| e.to_string())?;
-            Ok(if n == 0 { "no such edge".into() } else { format!("unlinked {} -[{}]-> {}", s(args, "from"), rel, s(args, "to")) })
+            let rel = if s(args, "rel").is_empty() {
+                "links"
+            } else {
+                s(args, "rel")
+            };
+            let n = mem
+                .unlink(s(args, "from"), s(args, "to"), rel)
+                .map_err(|e| e.to_string())?;
+            Ok(if n == 0 {
+                "no such edge".into()
+            } else {
+                format!(
+                    "unlinked {} -[{}]-> {}",
+                    s(args, "from"),
+                    rel,
+                    s(args, "to")
+                )
+            })
         }
         "links" => {
             let uri = s(args, "uri");
@@ -341,14 +491,23 @@ fn call_tool(mem: &Memory, name: &str, args: &Value) -> std::result::Result<Stri
             } else {
                 let lines: Vec<String> = edges
                     .iter()
-                    .map(|e| if e.from_uri == uri { format!("-> [{}] {}", e.rel, e.to_uri) } else { format!("<- [{}] {}", e.rel, e.from_uri) })
+                    .map(|e| {
+                        if e.from_uri == uri {
+                            format!("-> [{}] {}", e.rel, e.to_uri)
+                        } else {
+                            format!("<- [{}] {}", e.rel, e.from_uri)
+                        }
+                    })
                     .collect();
                 Ok(lines.join("\n"))
             }
         }
         "reindex_links" => {
             let (n, pruned) = mem.reindex_links().map_err(|e| e.to_string())?;
-            Ok(format!("reindexed: {} reference(s) linked, {} dangling edge(s) pruned", n, pruned))
+            Ok(format!(
+                "reindexed: {} reference(s) linked, {} dangling edge(s) pruned",
+                n, pruned
+            ))
         }
         "entity" => {
             let kind = crate::entry::Kind::from_str(s(args, "kind"))
@@ -359,9 +518,15 @@ fn call_tool(mem: &Memory, name: &str, args: &Value) -> std::result::Result<Stri
                 return Err("entity requires a non-empty name".into());
             }
             let attrs = entity_attrs(args);
-            let ns = if s(args, "namespace").is_empty() { "resources/entities" } else { s(args, "namespace") };
+            let ns = if s(args, "namespace").is_empty() {
+                "resources/entities"
+            } else {
+                s(args, "namespace")
+            };
             let body = crate::tools::entity_body(kind, name, &attrs, s(args, "desc"));
-            let uri = mem.import_record(kind, ns, name, &body).map_err(|e| e.to_string())?;
+            let uri = mem
+                .import_record(kind, ns, name, &body)
+                .map_err(|e| e.to_string())?;
             Ok(format!("entity stored {}", uri))
         }
         other => Err(format!("unknown tool: {}", other)),
@@ -407,9 +572,15 @@ fn initialize_result(instructions: &Option<String>, params: &Value) -> Value {
 fn tools_call(mem: &Memory, params: &Value) -> std::result::Result<Value, (i64, String)> {
     let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
     if name.is_empty() {
-        return Err((INVALID_PARAMS, "tools/call requires a non-empty 'name'".into()));
+        return Err((
+            INVALID_PARAMS,
+            "tools/call requires a non-empty 'name'".into(),
+        ));
     }
-    let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
     let (text, is_err) = match call_tool(mem, name, &args) {
         Ok(t) => (t, false),
         Err(e) => (format!("error: {}", e), true),
@@ -422,7 +593,10 @@ fn tools_call(mem: &Memory, params: &Value) -> std::result::Result<Value, (i64, 
 /// protocol-level problems). `bootstrap` is governance + open items; `recall` is on-demand recall.
 fn get_prompt(mem: &Memory, params: &Value) -> std::result::Result<Value, (i64, String)> {
     let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-    let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
     let (description, text) = match name {
         "bootstrap" => {
             let persona = mem.persona().unwrap_or_default();
@@ -433,16 +607,32 @@ fn get_prompt(mem: &Memory, params: &Value) -> std::result::Result<Value, (i64, 
             } else {
                 body
             };
-            ("dmem persona, protocols, and current open reminders".to_string(), text)
+            (
+                "dmem persona, protocols, and current open reminders".to_string(),
+                text,
+            )
         }
         "recall" => {
-            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let query = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
             if query.is_empty() {
-                return Err((INVALID_PARAMS, "the 'recall' prompt requires a non-empty 'query' argument".into()));
+                return Err((
+                    INVALID_PARAMS,
+                    "the 'recall' prompt requires a non-empty 'query' argument".into(),
+                ));
             }
-            let graph = mem.recall_expanded_graph(query, 8, 1).map_err(|e| (INTERNAL_ERROR, e.to_string()))?;
+            let graph = mem
+                .recall_expanded_graph(query, 8, 1)
+                .map_err(|e| (INTERNAL_ERROR, e.to_string()))?;
             let block = render::render_recall_graph(&graph);
-            let text = if block.trim().is_empty() { "(no matches)".to_string() } else { block };
+            let text = if block.trim().is_empty() {
+                "(no matches)".to_string()
+            } else {
+                block
+            };
             (format!("dmem recall for: {query}"), text)
         }
         other => return Err((INVALID_PARAMS, format!("unknown prompt: {other}"))),
@@ -478,7 +668,9 @@ pub(crate) fn handle(mem: &Memory, instructions: &Option<String>, req: &Value) -
     };
     Some(match outcome {
         Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-        Err((code, message)) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}),
+        Err((code, message)) => {
+            json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+        }
     })
 }
 
@@ -549,17 +741,51 @@ mod tests {
     #[test]
     fn exposes_full_typed_save_surface() {
         let tools = tool_schemas();
-        let names: Vec<&str> = tools.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        for t in ["recall", "remember", "log_decision", "log_lesson", "log_incident", "add_reminder", "forget"] {
+        let names: Vec<&str> = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        for t in [
+            "recall",
+            "remember",
+            "log_decision",
+            "log_lesson",
+            "log_incident",
+            "add_reminder",
+            "forget",
+        ] {
             assert!(names.contains(&t), "MCP surface missing tool: {t}");
         }
         // remember is kind-aware so the governance's "remember kind=runbook/project_convention/..." works
-        let remember = tools.as_array().unwrap().iter().find(|t| t["name"] == "remember").unwrap();
-        assert!(remember["inputSchema"]["properties"].get("kind").is_some(), "remember must accept a kind");
+        let remember = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "remember")
+            .unwrap();
+        assert!(
+            remember["inputSchema"]["properties"].get("kind").is_some(),
+            "remember must accept a kind"
+        );
         // every kind the remember description names must actually parse (governance kinds matter).
-        for k in ["runbook", "project_convention", "service_topology", "known_failure_mode",
-                  "remediation_pattern", "resource_summary", "persona", "protocol", "reminder", "memory"] {
-            assert!(crate::entry::Kind::from_str(k).is_some(), "advertised kind does not parse: {k}");
+        for k in [
+            "runbook",
+            "project_convention",
+            "service_topology",
+            "known_failure_mode",
+            "remediation_pattern",
+            "resource_summary",
+            "persona",
+            "protocol",
+            "reminder",
+            "memory",
+        ] {
+            assert!(
+                crate::entry::Kind::from_str(k).is_some(),
+                "advertised kind does not parse: {k}"
+            );
         }
     }
 
@@ -568,47 +794,94 @@ mod tests {
         let tools = tool_schemas();
         let arr = tools.as_array().unwrap();
         let names: Vec<&str> = arr.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert!(names.contains(&"invalidate"), "bitemporal invalidate tool must be exposed");
+        assert!(
+            names.contains(&"invalidate"),
+            "bitemporal invalidate tool must be exposed"
+        );
         let recall = arr.iter().find(|t| t["name"] == "recall").unwrap();
         let rprops = &recall["inputSchema"]["properties"];
-        assert!(rprops.get("as_of").is_some() && rprops.get("valid_at").is_some(), "recall must accept as_of + valid_at");
+        assert!(
+            rprops.get("as_of").is_some() && rprops.get("valid_at").is_some(),
+            "recall must accept as_of + valid_at"
+        );
         let remember = arr.iter().find(|t| t["name"] == "remember").unwrap();
         let mprops = &remember["inputSchema"]["properties"];
-        assert!(mprops.get("valid_from").is_some() && mprops.get("valid_to").is_some(), "remember must accept valid_from + valid_to");
+        assert!(
+            mprops.get("valid_from").is_some() && mprops.get("valid_to").is_some(),
+            "remember must accept valid_from + valid_to"
+        );
         let inval = arr.iter().find(|t| t["name"] == "invalidate").unwrap();
-        let req: Vec<&str> = inval["inputSchema"]["required"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        let req: Vec<&str> = inval["inputSchema"]["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
         assert!(req.contains(&"uri") && req.contains(&"valid_to"));
     }
 
     #[test]
     fn recall_tool_description_is_not_claimed_deterministic() {
         let tools = tool_schemas();
-        let recall = tools.as_array().unwrap().iter().find(|t| t["name"] == "recall").unwrap();
-        assert!(!recall["description"].as_str().unwrap().contains("deterministic"));
+        let recall = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "recall")
+            .unwrap();
+        assert!(!recall["description"]
+            .as_str()
+            .unwrap()
+            .contains("deterministic"));
     }
 
     #[test]
     fn initialize_advertises_prompts_and_tools_and_instructions() {
-        let r = initialize_result(&Some("RULES".to_string()), &json!({"protocolVersion": "2024-11-05"}));
+        let r = initialize_result(
+            &Some("RULES".to_string()),
+            &json!({"protocolVersion": "2024-11-05"}),
+        );
         assert_eq!(r["capabilities"]["prompts"]["listChanged"], false);
-        assert!(r["capabilities"]["tools"].is_object(), "tools capability must remain");
+        assert!(
+            r["capabilities"]["tools"].is_object(),
+            "tools capability must remain"
+        );
         assert_eq!(r["instructions"], "RULES");
-        assert_eq!(r["protocolVersion"], "2024-11-05", "supported version is echoed");
+        assert_eq!(
+            r["protocolVersion"], "2024-11-05",
+            "supported version is echoed"
+        );
     }
 
     #[test]
     fn initialize_negotiates_unknown_protocol_and_omits_empty_instructions() {
         let r = initialize_result(&None, &json!({"protocolVersion": "1999-01-01"}));
-        assert_eq!(r["protocolVersion"], "2025-03-26", "unknown version negotiated to our latest");
-        assert!(r.get("instructions").is_none(), "no instructions field when persona is absent");
+        assert_eq!(
+            r["protocolVersion"], "2025-03-26",
+            "unknown version negotiated to our latest"
+        );
+        assert!(
+            r.get("instructions").is_none(),
+            "no instructions field when persona is absent"
+        );
     }
 
     #[test]
     fn prompt_schemas_exposes_bootstrap_and_recall() {
         let ps = prompt_schemas();
-        let names: Vec<&str> = ps.as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
+        let names: Vec<&str> = ps
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["name"].as_str().unwrap())
+            .collect();
         assert!(names.contains(&"bootstrap") && names.contains(&"recall"));
-        let recall = ps.as_array().unwrap().iter().find(|p| p["name"] == "recall").unwrap();
+        let recall = ps
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "recall")
+            .unwrap();
         assert_eq!(recall["arguments"][0]["name"], "query");
         assert_eq!(recall["arguments"][0]["required"], true);
     }
@@ -616,12 +889,27 @@ mod tests {
     #[test]
     fn handle_replies_to_id_bearing_unknown_method_and_stays_silent_on_notifications() {
         let mem = test_mem();
-        let unknown = handle(&mem, &None, &json!({"jsonrpc": "2.0", "id": 1, "method": "bogus/method"})).unwrap();
+        let unknown = handle(
+            &mem,
+            &None,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "bogus/method"}),
+        )
+        .unwrap();
         assert_eq!(unknown["error"]["code"], METHOD_NOT_FOUND);
         // a notification (no id) never gets a reply, even for an unknown method
-        assert!(handle(&mem, &None, &json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).is_none());
+        assert!(handle(
+            &mem,
+            &None,
+            &json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        )
+        .is_none());
         // ping is answered with an empty result
-        let ping = handle(&mem, &None, &json!({"jsonrpc": "2.0", "id": 2, "method": "ping"})).unwrap();
+        let ping = handle(
+            &mem,
+            &None,
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+        )
+        .unwrap();
         assert!(ping.get("result").is_some());
     }
 
@@ -629,20 +917,35 @@ mod tests {
     fn prompts_get_and_tools_call_validate_params() {
         let mem = test_mem();
         // unknown prompt -> invalid params
-        let unknown = handle(&mem, &None, &json!({"id": 1, "method": "prompts/get", "params": {"name": "nope"}})).unwrap();
+        let unknown = handle(
+            &mem,
+            &None,
+            &json!({"id": 1, "method": "prompts/get", "params": {"name": "nope"}}),
+        )
+        .unwrap();
         assert_eq!(unknown["error"]["code"], INVALID_PARAMS);
         // recall prompt with no query -> invalid params (does not touch the store)
         let no_q = handle(&mem, &None, &json!({"id": 2, "method": "prompts/get", "params": {"name": "recall", "arguments": {}}})).unwrap();
         assert_eq!(no_q["error"]["code"], INVALID_PARAMS);
         // tools/call with no name -> invalid params (not a tool isError)
-        let no_name = handle(&mem, &None, &json!({"id": 3, "method": "tools/call", "params": {}})).unwrap();
+        let no_name = handle(
+            &mem,
+            &None,
+            &json!({"id": 3, "method": "tools/call", "params": {}}),
+        )
+        .unwrap();
         assert_eq!(no_name["error"]["code"], INVALID_PARAMS);
     }
 
     #[test]
     fn prompts_get_bootstrap_returns_one_user_message() {
         let mem = test_mem();
-        let resp = handle(&mem, &None, &json!({"id": 1, "method": "prompts/get", "params": {"name": "bootstrap"}})).unwrap();
+        let resp = handle(
+            &mem,
+            &None,
+            &json!({"id": 1, "method": "prompts/get", "params": {"name": "bootstrap"}}),
+        )
+        .unwrap();
         let msgs = resp["result"]["messages"].as_array().unwrap();
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0]["role"], "user");
@@ -653,12 +956,25 @@ mod tests {
     #[test]
     fn tool_schema_exposes_graph_tools() {
         let tools = tool_schemas();
-        let names: Vec<&str> = tools.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+        let names: Vec<&str> = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
         for t in ["link", "unlink", "links", "reindex_links"] {
             assert!(names.contains(&t), "graph tool missing: {t}");
         }
-        let recall = tools.as_array().unwrap().iter().find(|t| t["name"] == "recall").unwrap();
-        assert!(recall["inputSchema"]["properties"].get("expand").is_some(), "recall must accept expand");
+        let recall = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "recall")
+            .unwrap();
+        assert!(
+            recall["inputSchema"]["properties"].get("expand").is_some(),
+            "recall must accept expand"
+        );
     }
 
     #[test]
@@ -670,9 +986,20 @@ mod tests {
         let a = "daimon://resources/notes/memory/alpha-node";
         let b = "daimon://resources/notes/memory/beta-node";
         let linked = handle(&mem, &None, &json!({"id":2,"method":"tools/call","params":{"name":"link","arguments":{"from":a,"to":b,"rel":"relates"}}})).unwrap();
-        assert!(linked["result"]["content"][0]["text"].as_str().unwrap().contains("linked"));
-        let links = handle(&mem, &None, &json!({"id":3,"method":"tools/call","params":{"name":"links","arguments":{"uri":a}}})).unwrap();
-        assert!(links["result"]["content"][0]["text"].as_str().unwrap().contains(b));
+        assert!(linked["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("linked"));
+        let links = handle(
+            &mem,
+            &None,
+            &json!({"id":3,"method":"tools/call","params":{"name":"links","arguments":{"uri":a}}}),
+        )
+        .unwrap();
+        assert!(links["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(b));
     }
 
     #[test]
@@ -685,7 +1012,10 @@ mod tests {
         for mem in [&full, &restricted] {
             let err = call_tool(mem, "remember", &args).unwrap_err();
             assert!(err.contains("set by the operator"), "{err}");
-            assert!(mem.as_local().skills_all(100).unwrap().is_empty(), "nothing stored");
+            assert!(
+                mem.as_local().skills_all(100).unwrap().is_empty(),
+                "nothing stored"
+            );
         }
     }
 
@@ -695,7 +1025,10 @@ mod tests {
         // a non-entity kind (persona) must not be mintable via the entity path
         let r = handle(&mem, &None, &json!({"id":1,"method":"tools/call","params":{"name":"entity","arguments":{"kind":"persona","name":"X"}}})).unwrap();
         assert_eq!(r["result"]["isError"], true);
-        assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("not an entity kind"));
+        assert!(r["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("not an entity kind"));
         // a real entity kind is accepted
         let ok = handle(&mem, &None, &json!({"id":2,"method":"tools/call","params":{"name":"entity","arguments":{"kind":"org","name":"Contoso Hardware"}}})).unwrap();
         assert_eq!(ok["result"]["isError"], false);
@@ -706,23 +1039,97 @@ mod tests {
     #[test]
     fn embed_plan_names_the_texts_a_call_embeds() {
         let call = |name: &str, args: Value| json!({"id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}});
-        assert_eq!(embed_plan(&call("recall", json!({"query": "q1"}))).queries, vec!["q1"]);
+        assert_eq!(
+            embed_plan(&call("recall", json!({"query": "q1"}))).queries,
+            vec!["q1"]
+        );
         assert!(embed_plan(&call("recall", json!({"query": "q1", "as_of": 5}))).is_empty());
         assert!(embed_plan(&call("recall", json!({"query": "q1", "valid_at": 5}))).is_empty());
         // a null or non-integer as_of is no as-of slice to `call_tool`: the query is embedded
-        for not_an_as_of in [json!({"query": "q1", "as_of": null}), json!({"query": "q1", "valid_at": "yesterday"})] {
-            assert_eq!(embed_plan(&call("recall", not_an_as_of.clone())).queries, vec!["q1"], "{not_an_as_of}");
+        for not_an_as_of in [
+            json!({"query": "q1", "as_of": null}),
+            json!({"query": "q1", "valid_at": "yesterday"}),
+        ] {
+            assert_eq!(
+                embed_plan(&call("recall", not_an_as_of.clone())).queries,
+                vec!["q1"],
+                "{not_an_as_of}"
+            );
         }
-        assert_eq!(embed_plan(&call("remember", json!({"text": "t"}))).docs, vec!["t"]);
+        assert_eq!(
+            embed_plan(&call("remember", json!({"text": "t"}))).docs,
+            vec!["t"]
+        );
         assert_eq!(
             embed_plan(&call("log_lesson", json!({"title": "a", "lesson": "b"}))).docs,
             vec![crate::tools::lesson_body("a", "b")]
         );
-        assert!(embed_plan(&call("entity", json!({"kind": "decision", "name": "x"}))).is_empty(), "not an entity kind");
+        assert!(
+            embed_plan(&call("entity", json!({"kind": "decision", "name": "x"}))).is_empty(),
+            "not an entity kind"
+        );
         assert!(embed_plan(&call("forget", json!({"uri": "u"}))).is_empty());
         assert!(embed_plan(&json!({"id": 1, "method": "tools/list"})).is_empty());
         let prompt = json!({"id": 1, "method": "prompts/get", "params": {"name": "recall", "arguments": {"query": " q2 "}}});
         assert_eq!(embed_plan(&prompt).queries, vec!["q2"]);
         assert!(embed_plan(&json!("not an object")).is_empty());
+    }
+
+    // ---- #64: `remember` can name what it supersedes ----
+
+    #[test]
+    fn remember_can_name_the_records_it_supersedes() {
+        let mem = test_mem();
+        let call = |args: serde_json::Value| {
+            handle(&mem, &None, &json!({"id":1,"method":"tools/call","params":{"name":"remember","arguments":args}})).unwrap()
+        };
+        let uri_of = |r: &serde_json::Value| {
+            let t = r["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            t.split_whitespace()
+                .find(|w| w.starts_with("daimon://"))
+                .unwrap()
+                .trim_matches(|c| c == '"' || c == '.' || c == ',')
+                .to_string()
+        };
+        let old = uri_of(&call(
+            json!({"text": "kestrelwave plan one", "namespace": "resources/notes"}),
+        ));
+        let r = call(
+            json!({"text": "kestrelwave plan two", "namespace": "resources/notes", "supersedes": [old.clone()]}),
+        );
+        assert!(
+            r.get("error").is_none() && r["result"]["isError"] != json!(true),
+            "{r}"
+        );
+        let new = uri_of(&r);
+        let edges = handle(&mem, &None, &json!({"id":2,"method":"tools/call","params":{"name":"links","arguments":{"uri": new}}})).unwrap();
+        let text = edges["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(text.contains("supersedes") && text.contains(&old), "{text}");
+        // an unknown uri is refused in words, and nothing else is left half done
+        let bad = call(
+            json!({"text": "kestrelwave plan three", "namespace": "resources/notes", "supersedes": ["daimon://nowhere/memory/none"]}),
+        );
+        assert_eq!(bad["result"]["isError"], json!(true), "{bad}");
+    }
+
+    #[test]
+    fn the_tool_schemas_declare_supersedes_on_remember_and_log_decision() {
+        let schemas = tool_schemas();
+        for name in ["remember", "log_decision"] {
+            let tool = schemas
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap();
+            let p = &tool["inputSchema"]["properties"]["supersedes"];
+            assert_eq!(p["type"], "array", "{name} must declare supersedes: {tool}");
+        }
     }
 }

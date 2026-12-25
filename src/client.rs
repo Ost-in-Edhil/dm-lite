@@ -37,7 +37,8 @@ the write would land in the token's default scope (global, for a full-tenant tok
 Upgrade the server, or run without --scope.";
 
 /// A plain scope-bound token always writes to its own scope; the server ignores the header.
-pub const TOKEN_IGNORES_SCOPE: &str = "this token is bound to its own write scope, so --scope/DM_WRITE_SCOPE cannot name \
+pub const TOKEN_IGNORES_SCOPE: &str =
+    "this token is bound to its own write scope, so --scope/DM_WRITE_SCOPE cannot name \
 another; nothing was written. Run without --scope.";
 
 /// Why a config with `[server].insecure = true` is refused instead of silently ignored: the old
@@ -65,7 +66,16 @@ fn is_client_cert_rejected(e: &dyn std::error::Error) -> bool {
     let mut cur: Option<&dyn std::error::Error> = Some(e);
     while let Some(err) = cur {
         let s = err.to_string();
-        if s.contains("received fatal alert") && ["CertificateRequired", "BadCertificate", "UnknownCA", "CertificateUnknown"].iter().any(|a| s.contains(a)) {
+        if s.contains("received fatal alert")
+            && [
+                "CertificateRequired",
+                "BadCertificate",
+                "UnknownCA",
+                "CertificateUnknown",
+            ]
+            .iter()
+            .any(|a| s.contains(a))
+        {
             return true;
         }
         cur = err.source();
@@ -78,7 +88,8 @@ fn is_tls_trust_error(e: &dyn std::error::Error) -> bool {
     let mut cur: Option<&dyn std::error::Error> = Some(e);
     while let Some(err) = cur {
         let s = err.to_string();
-        if s.contains("certificate") || s.contains("UnknownIssuer") || s.contains("NotValidForName") {
+        if s.contains("certificate") || s.contains("UnknownIssuer") || s.contains("NotValidForName")
+        {
             return true;
         }
         cur = err.source();
@@ -112,12 +123,15 @@ impl RemoteClient {
         crate::tls::require_secure_url(&link.url)?;
         if let Some(ca) = &link.ca_cert {
             let pem = std::fs::read(ca).map_err(|e| anyhow!("read ca_cert {ca}: {e}"))?;
-            let cert = reqwest::Certificate::from_pem(&pem).map_err(|e| anyhow!("parse ca_cert: {e}"))?;
+            let cert =
+                reqwest::Certificate::from_pem(&pem).map_err(|e| anyhow!("parse ca_cert: {e}"))?;
             b = b.add_root_certificate(cert);
         }
         // The client certificate (second factor beside the token): both files or neither, checked
         // and loaded once. Only this client carries it; `upgrade::http` builds its own.
-        if let Some((cert, key)) = crate::clientcert::pair(link.client_cert.as_deref(), link.client_key.as_deref())? {
+        if let Some((cert, key)) =
+            crate::clientcert::pair(link.client_cert.as_deref(), link.client_key.as_deref())?
+        {
             b = b.identity(crate::clientcert::load(cert, key)?.identity);
         }
         let http = b.build().context("build http client")?;
@@ -161,13 +175,20 @@ impl RemoteClient {
 
     /// `send_post` for the tests of other modules (the client certificate's).
     #[cfg(test)]
-    pub(crate) fn send_post_for_test(&self, path: &str, body: &Value) -> Result<(reqwest::StatusCode, String)> {
+    pub(crate) fn send_post_for_test(
+        &self,
+        path: &str,
+        body: &Value,
+    ) -> Result<(reqwest::StatusCode, String)> {
         self.send_post(path, body)
     }
 
     /// POST and return the status and body text, whatever the status.
     fn send_post(&self, path: &str, body: &Value) -> Result<(reqwest::StatusCode, String)> {
-        let mut req = self.http.post(format!("{}{}", self.base, path)).bearer_auth(&self.token);
+        let mut req = self
+            .http
+            .post(format!("{}{}", self.base, path))
+            .bearer_auth(&self.token);
         if let Some(ws) = &self.write_scope {
             req = req.header("x-dm-write-scope", ws.as_str());
         }
@@ -192,7 +213,10 @@ impl RemoteClient {
         if self.write_scope.is_none() {
             return Ok(());
         }
-        self.scope_probe.get_or_init(|| self.probe_write_scope()).clone().map_err(|m| anyhow!(m))
+        self.scope_probe
+            .get_or_init(|| self.probe_write_scope())
+            .clone()
+            .map_err(|m| anyhow!(m))
     }
 
     fn probe_write_scope(&self) -> std::result::Result<(), String> {
@@ -214,7 +238,8 @@ impl RemoteClient {
                 text.trim()
             ));
         }
-        let v: Value = serde_json::from_str(&text).map_err(|e| format!("decode response from /capabilities: {e}"))?;
+        let v: Value = serde_json::from_str(&text)
+            .map_err(|e| format!("decode response from /capabilities: {e}"))?;
         if v.get("write_scope").and_then(|x| x.as_bool()) != Some(true) {
             return Err(OLDER_SERVER_IGNORES_SCOPE.into());
         }
@@ -274,20 +299,35 @@ impl RemoteClient {
         scope_write: Option<&str>,
         adapter: bool,
         adapter_uncapped: bool,
+        no_global: bool,
     ) -> Result<(String, String)> {
         // Scope fields are additive on the wire: omitted entirely for a full-tenant token so
         // an older server never sees unknown-but-consequential fields.
-        let mut body = json!({ "tenant": tenant, "label": label, "display": display, "agent": agent });
-        if !scope_read.is_empty() || scope_write.is_some() || adapter {
+        let mut body =
+            json!({ "tenant": tenant, "label": label, "display": display, "agent": agent });
+        if !scope_read.is_empty() || scope_write.is_some() || adapter || no_global {
             body["scope_read"] = json!(scope_read);
             body["scope_write"] = json!(scope_write);
             body["adapter"] = json!(adapter);
             body["adapter_uncapped"] = json!(adapter_uncapped);
+            body["no_global"] = json!(no_global);
         }
         let v = self.post("/admin/tenant", body)?;
+        // an older server ignores the flag and mints a widened token: say so, the token is already live
+        if no_global && v.get("no_global").and_then(|x| x.as_bool()) != Some(true) {
+            anyhow::bail!(
+                "server ignored no_global (older server?): no token kept; the token for label '{label}' was already minted on the server, revoke it and do not use it"
+            );
+        }
         Ok((
-            v.get("tenant").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
-            v.get("token").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
+            v.get("tenant")
+                .and_then(|x| x.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            v.get("token")
+                .and_then(|x| x.as_str())
+                .unwrap_or_default()
+                .to_string(),
         ))
     }
 
@@ -309,9 +349,14 @@ impl RemoteClient {
             );
         }
         if !status.is_success() {
-            anyhow::bail!("server {} on /admin/tenant_policy: {}", status.as_u16(), text.trim());
+            anyhow::bail!(
+                "server {} on /admin/tenant_policy: {}",
+                status.as_u16(),
+                text.trim()
+            );
         }
-        let v: Value = serde_json::from_str(&text).map_err(|e| anyhow!("decode response from /admin/tenant_policy: {e}"))?;
+        let v: Value = serde_json::from_str(&text)
+            .map_err(|e| anyhow!("decode response from /admin/tenant_policy: {e}"))?;
         v.get("require_explicit_write_scope")
             .and_then(|x| x.as_bool())
             .ok_or_else(|| anyhow!("server response missing require_explicit_write_scope"))
@@ -329,13 +374,26 @@ impl RemoteClient {
 
     /// Erase at rest every record of one scope in a tenant: (versions, records) erased.
     pub fn admin_purge_scope(&self, tenant: &str, scope: &str) -> Result<(usize, usize)> {
-        let v = self.post("/admin/purge_scope", json!({ "tenant": tenant, "scope": scope }))?;
+        let v = self.post(
+            "/admin/purge_scope",
+            json!({ "tenant": tenant, "scope": scope }),
+        )?;
         let n = |k: &str| v.get(k).and_then(|n| n.as_u64()).unwrap_or(0) as usize;
         Ok((n("purged"), n("records")))
     }
 
     /// Erase a suspended tenant at rest. True when this call erased it, false when it was
     /// erased before.
+    /// `POST /admin/skills_import` (#43): one skill record into `tenant`, as the root admin. The
+    /// root token must be the one this client carries (DM_TOKEN or [server].token, as for `admin`).
+    pub fn admin_skill_import(&self, tenant: &str, title: &str, body: &str) -> Result<String> {
+        let rec = json!({"tenant": tenant, "kind": "skill", "namespace": crate::skills::SKILLS_NS, "title": title, "body": body});
+        let v = self.post("/admin/skills_import", rec).context(
+            "skills import in remote mode needs the root admin token (DM_TOKEN, or [server].token)",
+        )?;
+        Ok(v["uri"].as_str().unwrap_or_default().to_string())
+    }
+
     pub fn admin_purge_tenant(&self, tenant: &str) -> Result<bool> {
         let v = self.post("/admin/purge_tenant", json!({ "target": tenant }))?;
         Ok(v.get("purged").and_then(|x| x.as_bool()).unwrap_or(false))
@@ -367,14 +425,22 @@ impl RemoteClient {
     }
     /// The explanation of a recall, from a server that serves `/recall_explain`. Read-only.
     pub fn recall_explain(&self, query: &str, limit: usize) -> Result<RecallExplain> {
-        let (status, text) = self.send_post("/recall_explain", &json!({ "query": query, "limit": limit }))?;
+        let (status, text) = self.send_post(
+            "/recall_explain",
+            &json!({ "query": query, "limit": limit }),
+        )?;
         if status == reqwest::StatusCode::NOT_FOUND {
             anyhow::bail!("this server does not serve /recall_explain yet (older dmem)");
         }
         if !status.is_success() {
-            anyhow::bail!("server {} on /recall_explain: {}", status.as_u16(), text.trim());
+            anyhow::bail!(
+                "server {} on /recall_explain: {}",
+                status.as_u16(),
+                text.trim()
+            );
         }
-        serde_json::from_str(&text).map_err(|e| anyhow!("decode response from /recall_explain: {e}"))
+        serde_json::from_str(&text)
+            .map_err(|e| anyhow!("decode response from /recall_explain: {e}"))
     }
     /// A quiet recall, only from a server that answers one: an older server ignores the flag
     /// and runs a full recall (an embedding, and a signal bump), which a lookup on every edit
@@ -383,20 +449,41 @@ impl RemoteClient {
         if !*self.quiet_probe.get_or_init(|| self.probe_quiet()) {
             return Ok(Vec::new());
         }
-        self.list("/recall", json!({ "query": query, "limit": limit, "quiet": true }))
+        self.list(
+            "/recall",
+            json!({ "query": query, "limit": limit, "quiet": true }),
+        )
     }
 
     fn probe_quiet(&self) -> bool {
-        let Ok(resp) = self.http.get(format!("{}/capabilities", self.base)).bearer_auth(&self.token).send() else {
+        let Ok(resp) = self
+            .http
+            .get(format!("{}/capabilities", self.base))
+            .bearer_auth(&self.token)
+            .send()
+        else {
             return false;
         };
         resp.status().is_success()
-            && resp.json::<Value>().ok().and_then(|v| v.get("quiet_recall").and_then(|x| x.as_bool())) == Some(true)
+            && resp
+                .json::<Value>()
+                .ok()
+                .and_then(|v| v.get("quiet_recall").and_then(|x| x.as_bool()))
+                == Some(true)
     }
-    pub fn recall_as_of(&self, query: &str, limit: usize, as_of_ms: i64, valid_ms: i64) -> Result<Vec<Entry>> {
+    pub fn recall_as_of(
+        &self,
+        query: &str,
+        limit: usize,
+        as_of_ms: i64,
+        valid_ms: i64,
+    ) -> Result<Vec<Entry>> {
         // Carry BOTH bitemporal axes over the wire so remote as-of matches local (the server
         // defaults `valid` to `as_of` when absent, preserving older clients).
-        self.list("/recall", json!({ "query": query, "limit": limit, "as_of": as_of_ms, "valid": valid_ms }))
+        self.list(
+            "/recall",
+            json!({ "query": query, "limit": limit, "as_of": as_of_ms, "valid": valid_ms }),
+        )
     }
     pub fn recent(&self, limit: usize) -> Result<Vec<Entry>> {
         self.list("/recent", json!({ "limit": limit }))
@@ -435,44 +522,92 @@ impl RemoteClient {
     pub fn recall_mode(&self) -> &'static str {
         "remote (HTTP client -> dmem serve)"
     }
-    pub fn remember(&self, text: &str, namespace: &str, valid_from: Option<i64>, valid_to: Option<i64>) -> Result<String> {
+    pub fn remember(
+        &self,
+        text: &str,
+        namespace: &str,
+        valid_from: Option<i64>,
+        valid_to: Option<i64>,
+    ) -> Result<String> {
         self.uri_of("/remember", json!({ "text": text, "namespace": namespace, "valid_from": valid_from, "valid_to": valid_to }))
     }
     pub fn invalidate(&self, uri: &str, valid_to_ms: i64) -> Result<usize> {
-        let v = self.post_write("/invalidate", json!({ "uri": uri, "valid_to": valid_to_ms }))?;
+        let v = self.post_write(
+            "/invalidate",
+            json!({ "uri": uri, "valid_to": valid_to_ms }),
+        )?;
         Ok(v.get("invalidated").and_then(|n| n.as_u64()).unwrap_or(0) as usize)
     }
-    pub fn log_decision(&self, title: &str, context: &str, decision: &str, rationale: &str, namespace: &str) -> Result<String> {
+    pub fn log_decision(
+        &self,
+        title: &str,
+        context: &str,
+        decision: &str,
+        rationale: &str,
+        namespace: &str,
+    ) -> Result<String> {
         self.uri_of(
             "/log_decision",
             json!({ "title": title, "context": context, "decision": decision, "rationale": rationale, "namespace": namespace }),
         )
     }
     pub fn log_lesson(&self, title: &str, lesson: &str, namespace: &str) -> Result<String> {
-        self.uri_of("/log_lesson", json!({ "title": title, "lesson": lesson, "namespace": namespace }))
+        self.uri_of(
+            "/log_lesson",
+            json!({ "title": title, "lesson": lesson, "namespace": namespace }),
+        )
     }
-    pub fn log_incident(&self, title: &str, impact: &str, resolution: &str, namespace: &str) -> Result<String> {
+    pub fn log_incident(
+        &self,
+        title: &str,
+        impact: &str,
+        resolution: &str,
+        namespace: &str,
+    ) -> Result<String> {
         self.uri_of(
             "/log_incident",
             json!({ "title": title, "impact": impact, "resolution": resolution, "namespace": namespace }),
         )
     }
     pub fn add_reminder(&self, title: &str, text: &str, namespace: &str) -> Result<String> {
-        self.uri_of("/add_reminder", json!({ "title": title, "text": text, "namespace": namespace }))
+        self.uri_of(
+            "/add_reminder",
+            json!({ "title": title, "text": text, "namespace": namespace }),
+        )
     }
     pub fn log_runbook(&self, title: &str, steps: &str, namespace: &str) -> Result<String> {
-        self.uri_of("/log_runbook", json!({ "title": title, "steps": steps, "namespace": namespace }))
+        self.uri_of(
+            "/log_runbook",
+            json!({ "title": title, "steps": steps, "namespace": namespace }),
+        )
     }
     pub fn log_convention(&self, title: &str, rule: &str, namespace: &str) -> Result<String> {
-        self.uri_of("/log_convention", json!({ "title": title, "rule": rule, "namespace": namespace }))
+        self.uri_of(
+            "/log_convention",
+            json!({ "title": title, "rule": rule, "namespace": namespace }),
+        )
     }
-    pub fn import_record(&self, kind: Kind, namespace: &str, title: &str, body: &str) -> Result<String> {
+    pub fn import_record(
+        &self,
+        kind: Kind,
+        namespace: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<String> {
         self.uri_of(
             "/import",
             json!({ "kind": kind.as_str(), "namespace": namespace, "title": title, "body": body }),
         )
     }
-    pub fn import_record_at(&self, kind: Kind, namespace: &str, title: &str, body: &str, created_ms: i64, importance: Option<i64>) -> Result<String> {
+    pub fn import_record_at(
+        &self,
+        kind: Kind,
+        namespace: &str,
+        title: &str,
+        body: &str,
+        created_ms: i64,
+        importance: Option<i64>,
+    ) -> Result<String> {
         self.uri_of(
             "/import",
             json!({ "kind": kind.as_str(), "namespace": namespace, "title": title, "body": body, "created_ms": created_ms, "importance": importance }),
@@ -482,11 +617,17 @@ impl RemoteClient {
     // --- graph layer ---
 
     pub fn link(&self, from_uri: &str, to_uri: &str, rel: &str) -> Result<()> {
-        self.post_write("/link", json!({ "from": from_uri, "to": to_uri, "rel": rel }))?;
+        self.post_write(
+            "/link",
+            json!({ "from": from_uri, "to": to_uri, "rel": rel }),
+        )?;
         Ok(())
     }
     pub fn unlink(&self, from_uri: &str, to_uri: &str, rel: &str) -> Result<usize> {
-        let v = self.post_write("/unlink", json!({ "from": from_uri, "to": to_uri, "rel": rel }))?;
+        let v = self.post_write(
+            "/unlink",
+            json!({ "from": from_uri, "to": to_uri, "rel": rel }),
+        )?;
         Ok(v.get("unlinked").and_then(|n| n.as_u64()).unwrap_or(0) as usize)
     }
     pub fn edges_of(&self, uri: &str) -> Result<Vec<Edge>> {
@@ -497,8 +638,18 @@ impl RemoteClient {
         let v = self.post("/edges_all", json!({ "limit": limit }))?;
         serde_json::from_value(v).map_err(|e| anyhow!("decode edges from /edges_all: {e}"))
     }
+    pub fn lint(&self, opts: &crate::lint::LintOpts) -> Result<crate::lint::LintReport> {
+        let v = self.post(
+            "/lint",
+            json!({ "stale_days": opts.stale_days, "similar": opts.similar }),
+        )?;
+        serde_json::from_value(v).map_err(|e| anyhow!("decode the report from /lint: {e}"))
+    }
     pub fn neighbors(&self, seeds: &[String], depth: usize, limit: usize) -> Result<Vec<String>> {
-        let v = self.post("/neighbors", json!({ "seeds": seeds, "depth": depth, "limit": limit }))?;
+        let v = self.post(
+            "/neighbors",
+            json!({ "seeds": seeds, "depth": depth, "limit": limit }),
+        )?;
         serde_json::from_value(v).map_err(|e| anyhow!("decode neighbors: {e}"))
     }
     pub fn recall_expanded(&self, query: &str, limit: usize, depth: usize) -> Result<Vec<Entry>> {
@@ -506,38 +657,69 @@ impl RemoteClient {
         seeds.extend(neighbors);
         Ok(seeds)
     }
-    pub fn recall_expanded_split(&self, query: &str, limit: usize, depth: usize) -> Result<(Vec<Entry>, Vec<Entry>)> {
+    pub fn recall_expanded_split(
+        &self,
+        query: &str,
+        limit: usize,
+        depth: usize,
+    ) -> Result<(Vec<Entry>, Vec<Entry>)> {
         let g = self.recall_expanded_graph(query, limit, depth)?;
         Ok((g.seeds, g.riders.into_iter().map(|r| r.entry).collect()))
     }
-    pub fn recall_expanded_graph(&self, query: &str, limit: usize, depth: usize) -> Result<RecallGraph> {
-        let v = self.post("/recall_expanded", json!({ "query": query, "limit": limit, "depth": depth }))?;
+    pub fn recall_expanded_graph(
+        &self,
+        query: &str,
+        limit: usize,
+        depth: usize,
+    ) -> Result<RecallGraph> {
+        let v = self.post(
+            "/recall_expanded",
+            json!({ "query": query, "limit": limit, "depth": depth }),
+        )?;
         // Version-skew ladder, richest first: a current server returns {"seeds", "neighbors",
         // "riders", "links"}; a pre-provenance server omits riders/links (neighbors become
         // provenance-less riders: hop 1, empty via, score 0 - render falls back to the plain
         // `linked` marker); the oldest returns a flat array - treat that as all-seeds so skew
         // degrades to unmarked output, not an error.
         if v.is_array() {
-            let seeds = serde_json::from_value(v).map_err(|e| anyhow!("decode /recall_expanded (flat): {e}"))?;
-            return Ok(RecallGraph { seeds, riders: Vec::new(), links: Vec::new() });
+            let seeds = serde_json::from_value(v)
+                .map_err(|e| anyhow!("decode /recall_expanded (flat): {e}"))?;
+            return Ok(RecallGraph {
+                seeds,
+                riders: Vec::new(),
+                links: Vec::new(),
+            });
         }
-        let seeds: Vec<Entry> = serde_json::from_value(v.get("seeds").cloned().unwrap_or_else(|| json!([])))
-            .map_err(|e| anyhow!("decode /recall_expanded seeds: {e}"))?;
+        let seeds: Vec<Entry> =
+            serde_json::from_value(v.get("seeds").cloned().unwrap_or_else(|| json!([])))
+                .map_err(|e| anyhow!("decode /recall_expanded seeds: {e}"))?;
         let riders: Vec<RecallRider> = match v.get("riders") {
-            Some(r) => serde_json::from_value(r.clone()).map_err(|e| anyhow!("decode /recall_expanded riders: {e}"))?,
+            Some(r) => serde_json::from_value(r.clone())
+                .map_err(|e| anyhow!("decode /recall_expanded riders: {e}"))?,
             None => {
-                let neighbors: Vec<Entry> =
-                    serde_json::from_value(v.get("neighbors").cloned().unwrap_or_else(|| json!([])))
-                        .map_err(|e| anyhow!("decode /recall_expanded neighbors: {e}"))?;
+                let neighbors: Vec<Entry> = serde_json::from_value(
+                    v.get("neighbors").cloned().unwrap_or_else(|| json!([])),
+                )
+                .map_err(|e| anyhow!("decode /recall_expanded neighbors: {e}"))?;
                 neighbors
                     .into_iter()
-                    .map(|entry| RecallRider { entry, hop: 1, via: String::new(), rel: String::new(), score: 0.0 })
+                    .map(|entry| RecallRider {
+                        entry,
+                        hop: 1,
+                        via: String::new(),
+                        rel: String::new(),
+                        score: 0.0,
+                    })
                     .collect()
             }
         };
         let links = serde_json::from_value(v.get("links").cloned().unwrap_or_else(|| json!([])))
             .map_err(|e| anyhow!("decode /recall_expanded links: {e}"))?;
-        Ok(RecallGraph { seeds, riders, links })
+        Ok(RecallGraph {
+            seeds,
+            riders,
+            links,
+        })
     }
     pub fn reindex_links(&self) -> Result<(usize, usize)> {
         let v = self.post_write("/reindex_links", json!({}))?;
@@ -557,14 +739,28 @@ impl RemoteClient {
 
 /// `dmem login`: write the `[server]` block into the config (preserving other keys), 0600. The
 /// block is rebuilt from scratch, so a legacy `insecure` key does not survive a re-login.
-pub fn login(url: &str, token: &str, ca_cert: Option<String>, client_cert: Option<String>, client_key: Option<String>) -> Result<()> {
+pub fn login(
+    url: &str,
+    token: &str,
+    ca_cert: Option<String>,
+    client_cert: Option<String>,
+    client_key: Option<String>,
+) -> Result<()> {
     // Both or neither, before anything is written; the paths are stored, never the contents.
     crate::clientcert::pair(client_cert.as_deref(), client_key.as_deref())?;
-    let path = crate::config::config_path().ok_or_else(|| anyhow!("could not resolve a config dir"))?;
+    let path =
+        crate::config::config_path().ok_or_else(|| anyhow!("could not resolve a config dir"))?;
     login_at(&path, url, token, ca_cert, client_cert, client_key)
 }
 
-fn login_at(path: &std::path::Path, url: &str, token: &str, ca_cert: Option<String>, client_cert: Option<String>, client_key: Option<String>) -> Result<()> {
+fn login_at(
+    path: &std::path::Path,
+    url: &str,
+    token: &str,
+    ca_cert: Option<String>,
+    client_cert: Option<String>,
+    client_key: Option<String>,
+) -> Result<()> {
     // Same rule the client applies on every call, so login cannot store a url it will refuse.
     crate::tls::require_secure_url(url)?;
     if let Some(p) = path.parent() {
@@ -573,19 +769,28 @@ fn login_at(path: &std::path::Path, url: &str, token: &str, ca_cert: Option<Stri
     // Only an absent file starts empty. A broken one is not overwritten: that would drop the
     // other keys (data_dir, tenant) without a word.
     let mut doc: toml::Table = match std::fs::read_to_string(path) {
-        Ok(s) => s
-            .parse::<toml::Table>()
-            .map_err(|_| anyhow!("{} is not valid TOML; fix or delete it, then run login again", path.display()))?,
+        Ok(s) => s.parse::<toml::Table>().map_err(|_| {
+            anyhow!(
+                "{} is not valid TOML; fix or delete it, then run login again",
+                path.display()
+            )
+        })?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
         Err(e) => return Err(anyhow!("read {}: {e}", path.display())),
     };
     let mut server = toml::Table::new();
-    server.insert("url".into(), toml::Value::String(url.trim_end_matches('/').to_string()));
+    server.insert(
+        "url".into(),
+        toml::Value::String(url.trim_end_matches('/').to_string()),
+    );
     server.insert("token".into(), toml::Value::String(token.to_string()));
     if let Some(ca) = ca_cert {
         server.insert("ca_cert".into(), toml::Value::String(ca));
     }
-    if let (Some(c), Some(k)) = (client_cert.filter(|s| !s.trim().is_empty()), client_key.filter(|s| !s.trim().is_empty())) {
+    if let (Some(c), Some(k)) = (
+        client_cert.filter(|s| !s.trim().is_empty()),
+        client_key.filter(|s| !s.trim().is_empty()),
+    ) {
         server.insert("client_cert".into(), toml::Value::String(c));
         server.insert("client_key".into(), toml::Value::String(k));
     }
@@ -598,7 +803,8 @@ fn login_at(path: &std::path::Path, url: &str, token: &str, ca_cert: Option<Stri
 
 /// `dmem logout`: drop the `[server]` block, keeping any other config.
 pub fn logout() -> Result<()> {
-    let path = crate::config::config_path().ok_or_else(|| anyhow!("could not resolve a config dir"))?;
+    let path =
+        crate::config::config_path().ok_or_else(|| anyhow!("could not resolve a config dir"))?;
     if !path.exists() {
         println!("not logged in");
         return Ok(());
@@ -621,11 +827,23 @@ mod tests {
 
     #[test]
     fn insecure_link_is_refused_with_the_fix_spelled_out() {
-        let link = ServerLink { url: "https://x".into(), token: "t".into(), insecure: true, ca_cert: None, client_cert: None, client_key: None };
-        let err = RemoteClient::new(&link).err().expect("insecure must be refused");
+        let link = ServerLink {
+            url: "https://x".into(),
+            token: "t".into(),
+            insecure: true,
+            ca_cert: None,
+            client_cert: None,
+            client_key: None,
+        };
+        let err = RemoteClient::new(&link)
+            .err()
+            .expect("insecure must be refused");
         let msg = format!("{err:#}");
         assert!(msg.contains("no longer honoured"), "{msg}");
-        assert!(msg.contains("--ca-cert"), "must point at the pinning fix: {msg}");
+        assert!(
+            msg.contains("--ca-cert"),
+            "must point at the pinning fix: {msg}"
+        );
     }
 
     #[test]
@@ -636,7 +854,10 @@ mod tests {
         let kept = std::fs::read_to_string(&p).unwrap();
         let _ = std::fs::remove_file(&p);
         assert!(r.is_err(), "a broken config must stop login");
-        assert!(kept.contains("tenant = \"keep\""), "file left untouched: {kept}");
+        assert!(
+            kept.contains("tenant = \"keep\""),
+            "file left untouched: {kept}"
+        );
     }
 
     #[test]
@@ -652,7 +873,14 @@ mod tests {
 
     #[test]
     fn verified_link_builds() {
-        let link = ServerLink { url: "https://x/".into(), token: "t".into(), insecure: false, ca_cert: None, client_cert: None, client_key: None };
+        let link = ServerLink {
+            url: "https://x/".into(),
+            token: "t".into(),
+            insecure: false,
+            ca_cert: None,
+            client_cert: None,
+            client_key: None,
+        };
         let c = RemoteClient::new(&link).expect("plain verified client");
         assert_eq!(c.base, "https://x", "trailing slash trimmed");
     }
@@ -662,28 +890,72 @@ mod tests {
     #[test]
     fn client_offers_the_pq_hybrid_first() {
         let groups = crate::tls::tests::offered_groups(|url| {
-            let link = ServerLink { url, token: "t".into(), insecure: false, ca_cert: None, client_cert: None, client_key: None };
-            let _ = RemoteClient::new(&link).unwrap().send_post("/recall", &json!({}));
+            let link = ServerLink {
+                url,
+                token: "t".into(),
+                insecure: false,
+                ca_cert: None,
+                client_cert: None,
+                client_key: None,
+            };
+            let _ = RemoteClient::new(&link)
+                .unwrap()
+                .send_post("/recall", &json!({}));
         });
-        assert_eq!(groups.first(), Some(&rustls::NamedGroup::X25519MLKEM768), "{groups:?}");
+        assert_eq!(
+            groups.first(),
+            Some(&rustls::NamedGroup::X25519MLKEM768),
+            "{groups:?}"
+        );
         assert!(groups.contains(&rustls::NamedGroup::X25519), "{groups:?}");
     }
 
     #[test]
     fn write_scope_must_travel_as_a_header_or_is_refused() {
-        let link = ServerLink { url: "https://x".into(), token: "t".into(), insecure: false, ca_cert: None, client_cert: None, client_key: None };
+        let link = ServerLink {
+            url: "https://x".into(),
+            token: "t".into(),
+            insecure: false,
+            ca_cert: None,
+            client_cert: None,
+            client_key: None,
+        };
         let c = RemoteClient::new(&link).unwrap();
-        assert!(c.write_scope.is_none(), "no scope named: no header, as before");
-        let c = RemoteClient::new(&link).unwrap().with_write_scope(Some(String::new())).unwrap();
-        assert_eq!(c.write_scope.as_deref(), Some(""), "'' travels: a deliberate global write");
-        let c = RemoteClient::new(&link).unwrap().with_write_scope(Some(" room:x ".into())).unwrap();
-        assert_eq!(c.write_scope.as_deref(), Some("room:x"), "trimmed, as the server trims");
+        assert!(
+            c.write_scope.is_none(),
+            "no scope named: no header, as before"
+        );
+        let c = RemoteClient::new(&link)
+            .unwrap()
+            .with_write_scope(Some(String::new()))
+            .unwrap();
+        assert_eq!(
+            c.write_scope.as_deref(),
+            Some(""),
+            "'' travels: a deliberate global write"
+        );
+        let c = RemoteClient::new(&link)
+            .unwrap()
+            .with_write_scope(Some(" room:x ".into()))
+            .unwrap();
+        assert_eq!(
+            c.write_scope.as_deref(),
+            Some("room:x"),
+            "trimmed, as the server trims"
+        );
         // what the server cannot use is refused here, never dropped: a control character, a
         // non-ASCII byte (HeaderValue would carry it, the server's to_str() would not read it
         // and the write used to land in the token's default scope), a list
         for bad in ["room\nx", "room:caf\u{e9}", "room:a,room:b", "room\tx"] {
-            let err = RemoteClient::new(&link).unwrap().with_write_scope(Some(bad.into())).err().expect("refused, not dropped");
-            assert!(format!("{err:#}").contains("--scope/DM_WRITE_SCOPE"), "{bad:?}: {err:#}");
+            let err = RemoteClient::new(&link)
+                .unwrap()
+                .with_write_scope(Some(bad.into()))
+                .err()
+                .expect("refused, not dropped");
+            assert!(
+                format!("{err:#}").contains("--scope/DM_WRITE_SCOPE"),
+                "{bad:?}: {err:#}"
+            );
         }
     }
 
@@ -696,15 +968,29 @@ mod tests {
     }
     impl std::error::Error for Nested {
         fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-            self.1.as_deref().map(|n| n as &(dyn std::error::Error + 'static))
+            self.1
+                .as_deref()
+                .map(|n| n as &(dyn std::error::Error + 'static))
         }
     }
 
     #[test]
     fn tls_trust_error_is_detected_anywhere_in_the_chain() {
-        let deep = Nested("error sending request", Some(Box::new(Nested("client error (Connect)", Some(Box::new(Nested("invalid peer certificate: UnknownIssuer", None)))))));
+        let deep = Nested(
+            "error sending request",
+            Some(Box::new(Nested(
+                "client error (Connect)",
+                Some(Box::new(Nested(
+                    "invalid peer certificate: UnknownIssuer",
+                    None,
+                ))),
+            ))),
+        );
         assert!(is_tls_trust_error(&deep));
-        let plain = Nested("error sending request", Some(Box::new(Nested("connection refused", None))));
+        let plain = Nested(
+            "error sending request",
+            Some(Box::new(Nested("connection refused", None))),
+        );
         assert!(!is_tls_trust_error(&plain));
     }
 
@@ -724,10 +1010,82 @@ mod tests {
             "daimon://agent/persona/persona/op".into(),
         );
         let wire = json!(vec![e.clone()]); // exactly what /persona serializes
-        let back: Vec<Entry> = serde_json::from_value(wire).expect("server Entry array must decode");
+        let back: Vec<Entry> =
+            serde_json::from_value(wire).expect("server Entry array must decode");
         assert_eq!(back.len(), 1);
         assert_eq!(back[0].kind, Kind::Persona);
         assert_eq!(back[0].uri, e.uri);
         assert_eq!(back[0].tags, vec!["persona".to_string()]);
+    }
+
+    /// One-shot HTTP server: answers the next request with `body` (200 JSON).
+    fn one_shot_server(body: &'static str) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let h = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            // read until the headers and the declared body are in, so the reply is not raced
+            loop {
+                let n = s.read(&mut buf).unwrap();
+                req.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&req).to_string();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let len = text[..end]
+                        .lines()
+                        .find_map(|l| {
+                            l.strip_prefix("content-length: ")
+                                .or(l.strip_prefix("Content-Length: "))
+                        })
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if req.len() >= end + 4 + len || n == 0 {
+                        break;
+                    }
+                }
+            }
+            write!(s, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body).unwrap();
+        });
+        (url, h)
+    }
+
+    #[test]
+    fn admin_add_refuses_a_server_that_ignores_no_global() {
+        let link = |url: String| ServerLink {
+            url,
+            token: "t".into(),
+            insecure: false,
+            ca_cert: None,
+            client_cert: None,
+            client_key: None,
+        };
+        let scope = ["room:ng39".to_string()];
+        // an older server: the token is minted but the flag is not echoed
+        let (url, h) = one_shot_server(r#"{"tenant":"acme","token":"dmem_x"}"#);
+        let c = RemoteClient::new(&link(url)).unwrap();
+        let err = c
+            .admin_add(
+                "acme", "ng-label", "", None, &scope, None, false, false, true,
+            )
+            .expect_err("ignored no_global");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("server ignored no_global"), "{msg}");
+        assert!(
+            msg.contains("ng-label"),
+            "the error must name the label to revoke: {msg}"
+        );
+        h.join().unwrap();
+        // a server that echoes it: the mint is kept
+        let (url, h) = one_shot_server(r#"{"tenant":"acme","token":"dmem_y","no_global":true}"#);
+        let c = RemoteClient::new(&link(url)).unwrap();
+        let (_t, tok) = c
+            .admin_add(
+                "acme", "ng-label", "", None, &scope, None, false, false, true,
+            )
+            .expect("echoed no_global");
+        assert_eq!(tok, "dmem_y");
+        h.join().unwrap();
     }
 }

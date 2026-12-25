@@ -17,11 +17,24 @@ fn is_dm_hook_cmd(cmd: &str, dm: &str) -> bool {
     if cmd.contains(dm) {
         return true;
     }
-    let Some((bin, ev)) = cmd.rsplit_once(" hook ") else { return false };
-    let name = |p: &str| Path::new(p.trim_matches('\'')).file_name().map(|n| n.to_os_string());
+    let Some((bin, ev)) = cmd.rsplit_once(" hook ") else {
+        return false;
+    };
+    let name = |p: &str| {
+        Path::new(p.trim_matches('\''))
+            .file_name()
+            .map(|n| n.to_os_string())
+    };
     name(bin).is_some()
         && name(bin) == name(dm)
-        && ["session_start", "user_prompt_submit", "pre_tool_use", "session_end"].iter().any(|e| ev.starts_with(e))
+        && [
+            "session_start",
+            "user_prompt_submit",
+            "pre_tool_use",
+            "session_end",
+        ]
+        .iter()
+        .any(|e| ev.starts_with(e))
 }
 
 /// Copy `path` to `<path>.dmbak` unless a backup already exists, so a re-run never replaces the
@@ -44,15 +57,24 @@ fn backup_once(path: &Path) {
 fn write_atomic(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
     use std::io::Write;
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "cfg".into());
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "cfg".into());
     #[cfg(unix)]
     let mode = {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(&path).map(|m| m.permissions().mode() & 0o777).unwrap_or(0o600)
+        std::fs::metadata(&path)
+            .map(|m| m.permissions().mode() & 0o777)
+            .unwrap_or(0o600)
     };
     let mut created = None;
     for n in 0..4u32 {
-        let cand = path.with_file_name(format!(".{name}.dmtmp.{}.{}.{n}", std::process::id(), crate::entry::now_ms()));
+        let cand = path.with_file_name(format!(
+            ".{name}.dmtmp.{}.{}.{n}",
+            std::process::id(),
+            crate::entry::now_ms()
+        ));
         let mut o = std::fs::OpenOptions::new();
         o.write(true).create_new(true);
         #[cfg(unix)]
@@ -69,7 +91,12 @@ fn write_atomic(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> 
             Err(e) => return Err(e),
         }
     }
-    let (tmp, mut f) = created.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::AlreadyExists, "could not create a temp file"))?;
+    let (tmp, mut f) = created.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not create a temp file",
+        )
+    })?;
     let written = (|| -> std::io::Result<()> {
         #[cfg(unix)]
         {
@@ -85,10 +112,12 @@ fn write_atomic(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> 
     if let Ok(m) = std::fs::metadata(&path) {
         let _ = std::fs::set_permissions(&tmp, m.permissions());
     }
-    written.and_then(|_| std::fs::rename(&tmp, &path)).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        e
-    })
+    written
+        .and_then(|_| std::fs::rename(&tmp, &path))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            e
+        })
 }
 
 fn dm_bin() -> Result<String> {
@@ -101,7 +130,9 @@ fn dm_bin() -> Result<String> {
 /// gets POSIX single-quoting (with the '\'' escape). JSON-array/TOML sites that pass argv
 /// directly must keep using the RAW path - do not quote those.
 fn sh_quote(path: &str) -> String {
-    let safe = path.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '~' | '+'));
+    let safe = path
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '~' | '+'));
     if safe && !path.is_empty() {
         return path.to_string();
     }
@@ -127,8 +158,12 @@ fn hook_entry_matched(dm: &str, subcmd: &str, timeout: u64, matcher: &str) -> Va
 /// True if the agent config already wires SOME memory system (any SessionStart hook), so the
 /// wizard can warn before touching it. Conservative: only inspects this config's own hooks.
 pub fn has_memory_hooks(config_path: &Path) -> bool {
-    let Ok(raw) = std::fs::read_to_string(config_path) else { return false };
-    let Ok(v) = serde_json::from_str::<Value>(&raw) else { return false };
+    let Ok(raw) = std::fs::read_to_string(config_path) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
     v.get("hooks")
         .and_then(|h| h.get("SessionStart"))
         .and_then(|s| s.as_array())
@@ -196,10 +231,19 @@ fn merge_dm_hooks(root: &mut Value, dm: &str, remove: bool, pre_edit: bool) {
     // here (with None) so a stale SessionEnd hook from an older dmem version is cleaned on
     // re-bootstrap.
     let events: [(&str, Option<Value>); 4] = [
-        ("SessionStart", Some(hook_entry(dm, "hook session_start", 10))),
-        ("UserPromptSubmit", Some(hook_entry(dm, "hook user_prompt_submit", 8))),
+        (
+            "SessionStart",
+            Some(hook_entry(dm, "hook session_start", 10)),
+        ),
+        (
+            "UserPromptSubmit",
+            Some(hook_entry(dm, "hook user_prompt_submit", 8)),
+        ),
         ("SessionEnd", None),
-        ("PreToolUse", pre_edit.then(|| hook_entry_matched(dm, "hook pre_tool_use", 5, PRE_EDIT_MATCHER))),
+        (
+            "PreToolUse",
+            pre_edit.then(|| hook_entry_matched(dm, "hook pre_tool_use", 5, PRE_EDIT_MATCHER)),
+        ),
     ];
     for (event, our_entry) in &events {
         // keep existing entries that are not ours (command does not reference the dm binary)
@@ -211,9 +255,14 @@ fn merge_dm_hooks(root: &mut Value, dm: &str, remove: bool, pre_edit: bool) {
                     .filter(|e| {
                         !e.get("hooks")
                             .and_then(|h| h.as_array())
-                            .map(|hs| hs.iter().any(|x| {
-                                x.get("command").and_then(|c| c.as_str()).map(|c| is_dm_hook_cmd(c, dm)).unwrap_or(false)
-                            }))
+                            .map(|hs| {
+                                hs.iter().any(|x| {
+                                    x.get("command")
+                                        .and_then(|c| c.as_str())
+                                        .map(|c| is_dm_hook_cmd(c, dm))
+                                        .unwrap_or(false)
+                                })
+                            })
                             .unwrap_or(false)
                     })
                     .cloned()
@@ -302,8 +351,12 @@ fn codex_write_plugin(mp_dir: &Path, dm: &str) -> Result<()> {
     std::fs::create_dir_all(mp_dir.join(".claude-plugin"))?;
     std::fs::create_dir_all(plug.join(".codex-plugin"))?;
     std::fs::create_dir_all(plug.join("hooks"))?;
-    let market = json!({ "name": "dmem", "plugins": [ { "name": "dmem", "source": "./plugins/dmem" } ] });
-    std::fs::write(mp_dir.join(".claude-plugin/marketplace.json"), serde_json::to_string_pretty(&market)? + "\n")?;
+    let market =
+        json!({ "name": "dmem", "plugins": [ { "name": "dmem", "source": "./plugins/dmem" } ] });
+    std::fs::write(
+        mp_dir.join(".claude-plugin/marketplace.json"),
+        serde_json::to_string_pretty(&market)? + "\n",
+    )?;
     let manifest = json!({
         "name": "dmem",
         "version": env!("CARGO_PKG_VERSION"),
@@ -311,8 +364,14 @@ fn codex_write_plugin(mp_dir: &Path, dm: &str) -> Result<()> {
         "license": "MIT",
         "hooks": "./hooks/hooks.json"
     });
-    std::fs::write(plug.join(".codex-plugin/plugin.json"), serde_json::to_string_pretty(&manifest)? + "\n")?;
-    std::fs::write(plug.join("hooks/hooks.json"), serde_json::to_string_pretty(&codex_hooks(dm))? + "\n")?;
+    std::fs::write(
+        plug.join(".codex-plugin/plugin.json"),
+        serde_json::to_string_pretty(&manifest)? + "\n",
+    )?;
+    std::fs::write(
+        plug.join("hooks/hooks.json"),
+        serde_json::to_string_pretty(&codex_hooks(dm))? + "\n",
+    )?;
     Ok(())
 }
 
@@ -330,7 +389,8 @@ fn codex_install(dm: &str, remove: bool) -> Result<()> {
     }
     let raw = std::fs::read_to_string(&cfg).with_context(|| format!("read {}", cfg.display()))?;
     backup_once(&cfg);
-    let mut doc: toml_edit::DocumentMut = raw.parse().with_context(|| "parse ~/.codex/config.toml")?;
+    let mut doc: toml_edit::DocumentMut =
+        raw.parse().with_context(|| "parse ~/.codex/config.toml")?;
     let mp_dir = codex.join("dmem-marketplace");
 
     // MCP tools: [mcp_servers.dmem] = `dmem mcp`; drop the v1 HTTP MCP.
@@ -372,20 +432,31 @@ fn codex_install(dm: &str, remove: bool) -> Result<()> {
     }
 
     // Drop the v1 plugin's hook trust records so Codex does not keep stale daimon-memory state.
-    if let Some(state) = doc.get_mut("hooks").and_then(|h| h.get_mut("state")).and_then(|s| s.as_table_mut()) {
-        let stale: Vec<String> = state.iter().map(|(k, _)| k.to_string()).filter(|k| k.starts_with("daimon-memory@")).collect();
+    if let Some(state) = doc
+        .get_mut("hooks")
+        .and_then(|h| h.get_mut("state"))
+        .and_then(|s| s.as_table_mut())
+    {
+        let stale: Vec<String> = state
+            .iter()
+            .map(|(k, _)| k.to_string())
+            .filter(|k| k.starts_with("daimon-memory@"))
+            .collect();
         for k in stale {
             state.remove(&k);
         }
     }
 
     let out = doc.to_string();
-    out.parse::<toml_edit::DocumentMut>().with_context(|| "refusing to write: edited config.toml no longer parses")?;
+    out.parse::<toml_edit::DocumentMut>()
+        .with_context(|| "refusing to write: edited config.toml no longer parses")?;
     write_atomic(&cfg, out).with_context(|| format!("write {}", cfg.display()))?;
 
     if remove {
         // Let Codex clean its own plugin cache + state, then drop the local marketplace source.
-        let _ = std::process::Command::new("codex").args(["plugin", "remove", "dmem@dmem"]).output();
+        let _ = std::process::Command::new("codex")
+            .args(["plugin", "remove", "dmem@dmem"])
+            .output();
         let _ = std::fs::remove_dir_all(&mp_dir);
         println!("  unwired Codex (MCP + hook plugin) -> {}", cfg.display());
     } else {
@@ -393,23 +464,38 @@ fn codex_install(dm: &str, remove: bool) -> Result<()> {
         // The config + marketplace source are not enough: Codex loads hook plugins from its
         // install CACHE (~/.codex/plugins/cache/<mp>/<plugin>/<version>/), populated only by
         // `codex plugin add`. Without this the plugin is "not installed" and no hooks fire.
-        match std::process::Command::new("codex").args(["plugin", "add", "dmem@dmem"]).output() {
+        match std::process::Command::new("codex")
+            .args(["plugin", "add", "dmem@dmem"])
+            .output()
+        {
             Ok(o) if o.status.success() => {
                 println!("  wired Codex -> {} (MCP tools + dmem hook plugin, installed into Codex's cache)", cfg.display());
             }
             Ok(o) => {
-                println!("  wired Codex config -> {} (MCP tools + dmem hook plugin source)", cfg.display());
+                println!(
+                    "  wired Codex config -> {} (MCP tools + dmem hook plugin source)",
+                    cfg.display()
+                );
                 println!("    warn: `codex plugin add dmem@dmem` failed ({}). Run it manually to install the hooks.", String::from_utf8_lossy(&o.stderr).trim());
             }
             Err(_) => {
-                println!("  wired Codex config -> {} (MCP tools + dmem hook plugin source)", cfg.display());
+                println!(
+                    "  wired Codex config -> {} (MCP tools + dmem hook plugin source)",
+                    cfg.display()
+                );
                 println!("    NOTE: `codex` CLI not found - run `codex plugin add dmem@dmem` to install the hook plugin into Codex's cache.");
             }
         }
         println!("    On your next Codex session, Codex asks once to TRUST the dmem hooks");
-        println!("    (session_start + user_prompt_submit). Accept to enable persona + auto-recall.");
-        println!("    The same review appears after any dmem upgrade that changes a hook definition:");
-        println!("    Codex marks a changed hook as modified and skips it until it is trusted again.");
+        println!(
+            "    (session_start + user_prompt_submit). Accept to enable persona + auto-recall."
+        );
+        println!(
+            "    The same review appears after any dmem upgrade that changes a hook definition:"
+        );
+        println!(
+            "    Codex marks a changed hook as modified and skips it until it is trusted again."
+        );
     }
     Ok(())
 }
@@ -462,17 +548,31 @@ fn yaml_quote_pyyaml_unsafe(yaml: &str) -> String {
         }
         let fixed = if let Some(pos) = rest.find(": ") {
             let (k, v) = (&rest[..pos], rest[pos + 2..].trim());
-            if risky(v) { Some(format!("{indent}{k}: '{v}'")) } else { None }
+            if risky(v) {
+                Some(format!("{indent}{k}: '{v}'"))
+            } else {
+                None
+            }
         } else if let Some(v) = rest.strip_prefix("- ") {
             let v = v.trim();
-            if risky(v) { Some(format!("{indent}- '{v}'")) } else { None }
+            if risky(v) {
+                Some(format!("{indent}- '{v}'"))
+            } else {
+                None
+            }
         } else {
             None
         };
         let tok = rest.rsplit(' ').next().unwrap_or("");
-        if tok.starts_with(['|', '>']) && tok[1..].chars().all(|c| matches!(c, '+' | '-' | '0'..='9')) {
+        if tok.starts_with(['|', '>'])
+            && tok[1..].chars().all(|c| matches!(c, '+' | '-' | '0'..='9'))
+        {
             // `- key: |`: the item's sibling keys sit at dash+2, so that column is the base
-            block_indent = Some(if rest.starts_with("- ") && rest.contains(": ") { indent_len + 2 } else { indent_len });
+            block_indent = Some(if rest.starts_with("- ") && rest.contains(": ") {
+                indent_len + 2
+            } else {
+                indent_len
+            });
         }
         out.push_str(fixed.as_deref().unwrap_or(line));
         if nl {
@@ -487,7 +587,11 @@ fn yaml_quote_pyyaml_unsafe(yaml: &str) -> String {
 /// rather than flipping the global `hooks_auto_accept`, so dmem's hook registers without a TTY
 /// prompt while every other shell hook still requires the user's explicit consent.
 fn hermes_allowlist(hook_cmd: &str, remove: bool) -> Result<()> {
-    hermes_allowlist_at(&hermes_dir()?.join("shell-hooks-allowlist.json"), hook_cmd, remove)
+    hermes_allowlist_at(
+        &hermes_dir()?.join("shell-hooks-allowlist.json"),
+        hook_cmd,
+        remove,
+    )
 }
 
 fn hermes_allowlist_at(path: &Path, hook_cmd: &str, remove: bool) -> Result<()> {
@@ -499,7 +603,10 @@ fn hermes_allowlist_at(path: &Path, hook_cmd: &str, remove: bool) -> Result<()> 
         Err(e) => return Err(anyhow!("read {}: {e}", path.display())),
     };
     if !doc.is_object() {
-        return Err(anyhow!("{} is not a JSON object, nothing changed", path.display()));
+        return Err(anyhow!(
+            "{} is not a JSON object, nothing changed",
+            path.display()
+        ));
     }
     if !doc.get("approvals").map(|a| a.is_array()).unwrap_or(false) {
         doc["approvals"] = json!([]);
@@ -535,7 +642,11 @@ const SOUL_LEAD: &str = "You ARE the persona defined below, and the protocols be
 /// user's own SOUL.md edits) is preserved. SOUL.md is reloaded by Hermes each message (no restart).
 fn hermes_sync_soul(remove: bool) -> Result<()> {
     let soul = hermes_dir()?.join("SOUL.md");
-    let block = if remove { None } else { Some(persona_block(SOUL_LEAD)?) };
+    let block = if remove {
+        None
+    } else {
+        Some(persona_block(SOUL_LEAD)?)
+    };
     upsert_managed_block(&soul, SOUL_BEGIN, SOUL_END, block.as_deref())
 }
 
@@ -545,9 +656,14 @@ fn persona_block(lead: &str) -> Result<String> {
     let m = crate::tools::Memory::open().map_err(|e| anyhow!("open memory: {e:#}"))?;
     let persona = m.persona().map_err(|e| anyhow!("read persona: {e:#}"))?;
     if persona.is_empty() {
-        return Err(anyhow!("no persona/protocol records to project (seed them first, e.g. `dmem setup`)"));
+        return Err(anyhow!(
+            "no persona/protocol records to project (seed them first, e.g. `dmem setup`)"
+        ));
     }
-    Ok(format!("{lead}\n\n{}", crate::render::render_soul(&persona)))
+    Ok(format!(
+        "{lead}\n\n{}",
+        crate::render::render_soul(&persona)
+    ))
 }
 
 /// Replace (or with `block: None`, drop) the marker-fenced dmem-managed section of a markdown
@@ -575,7 +691,11 @@ fn upsert_managed_block(path: &Path, begin: &str, end: &str, block: Option<&str>
     };
     let new_content = match block {
         None => {
-            if outside.is_empty() { String::new() } else { format!("{outside}\n") }
+            if outside.is_empty() {
+                String::new()
+            } else {
+                format!("{outside}\n")
+            }
         }
         Some(block) => {
             if outside.is_empty() {
@@ -598,13 +718,19 @@ fn upsert_managed_block(path: &Path, begin: &str, end: &str, block: Option<&str>
 /// The mapping at `parent[key]`: created when missing, and a bare `key:` (YAML null, e.g. all
 /// children commented out) becomes an empty mapping. Any other type is an error, so wiring never
 /// reports success while silently skipping the section.
-fn yaml_mapping_slot<'a>(parent: &'a mut serde_yaml_ng::Mapping, key: &str) -> Result<&'a mut serde_yaml_ng::Mapping> {
+fn yaml_mapping_slot<'a>(
+    parent: &'a mut serde_yaml_ng::Mapping,
+    key: &str,
+) -> Result<&'a mut serde_yaml_ng::Mapping> {
     use serde_yaml_ng::{Mapping, Value as Y};
-    let v = parent.entry(Y::from(key)).or_insert_with(|| Y::Mapping(Mapping::new()));
+    let v = parent
+        .entry(Y::from(key))
+        .or_insert_with(|| Y::Mapping(Mapping::new()));
     if v.is_null() {
         *v = Y::Mapping(Mapping::new());
     }
-    v.as_mapping_mut().ok_or_else(|| anyhow!("{key} in config.yaml is not a mapping"))
+    v.as_mapping_mut()
+        .ok_or_else(|| anyhow!("{key} in config.yaml is not a mapping"))
 }
 
 /// Enable `dmem` (and drop leftover v1 `daimon`) on `plugins.enabled`. Desktop
@@ -645,10 +771,14 @@ fn hermes_write_plugin(dm: &str, remove: bool) -> Result<()> {
         return Ok(());
     }
     std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join("plugin.yaml"), include_str!("../contrib/hermes-plugin/plugin.yaml"))
-        .with_context(|| format!("write {}", dir.join("plugin.yaml").display()))?;
+    std::fs::write(
+        dir.join("plugin.yaml"),
+        include_str!("../contrib/hermes-plugin/plugin.yaml"),
+    )
+    .with_context(|| format!("write {}", dir.join("plugin.yaml").display()))?;
     let bin_lit = serde_json::to_string(dm).context("encode dmem path")?;
-    let src = include_str!("../contrib/hermes-plugin/__init__.py").replace("\"__DMEM_BIN__\"", &bin_lit);
+    let src =
+        include_str!("../contrib/hermes-plugin/__init__.py").replace("\"__DMEM_BIN__\"", &bin_lit);
     std::fs::write(dir.join("__init__.py"), src)
         .with_context(|| format!("write {}", dir.join("__init__.py").display()))?;
     Ok(())
@@ -667,7 +797,8 @@ fn hermes_install(dm: &str, remove: bool) -> Result<()> {
     }
     let raw = std::fs::read_to_string(&cfg).with_context(|| format!("read {}", cfg.display()))?;
     backup_once(&cfg);
-    let mut doc: Y = serde_yaml_ng::from_str(&raw).with_context(|| "parse ~/.hermes/config.yaml")?;
+    let mut doc: Y =
+        serde_yaml_ng::from_str(&raw).with_context(|| "parse ~/.hermes/config.yaml")?;
     let root = doc
         .as_mapping_mut()
         .ok_or_else(|| anyhow!("~/.hermes/config.yaml is not a YAML mapping"))?;
@@ -735,8 +866,11 @@ fn hermes_install(dm: &str, remove: bool) -> Result<()> {
     // and is gated by plugins.enabled. Enable `dmem`, drop leftover v1 `daimon`.
     hermes_toggle_plugin_enabled(root, remove)?;
 
-    let out = yaml_quote_pyyaml_unsafe(&serde_yaml_ng::to_string(&doc).with_context(|| "serialize ~/.hermes/config.yaml")?);
-    serde_yaml_ng::from_str::<Y>(&out).with_context(|| "refusing to write: edited config.yaml no longer parses")?;
+    let out = yaml_quote_pyyaml_unsafe(
+        &serde_yaml_ng::to_string(&doc).with_context(|| "serialize ~/.hermes/config.yaml")?,
+    );
+    serde_yaml_ng::from_str::<Y>(&out)
+        .with_context(|| "refusing to write: edited config.yaml no longer parses")?;
     write_atomic(&cfg, out).with_context(|| format!("write {}", cfg.display()))?;
 
     if let Err(e) = hermes_allowlist(&hook_cmd, remove) {
@@ -745,15 +879,24 @@ fn hermes_install(dm: &str, remove: bool) -> Result<()> {
     hermes_write_plugin(dm, remove)?;
     let soul_status = match hermes_sync_soul(remove) {
         Ok(()) if remove => "removed the dmem-managed block from ~/.hermes/SOUL.md".to_string(),
-        Ok(()) => "persona + protocols -> ~/.hermes/SOUL.md (always-on identity; reloaded each message)".to_string(),
+        Ok(()) => {
+            "persona + protocols -> ~/.hermes/SOUL.md (always-on identity; reloaded each message)"
+                .to_string()
+        }
         Err(e) => format!("SOUL.md persona projection skipped ({e:#})"),
     };
 
     if remove {
-        println!("  unwired Hermes (MCP + pre_llm_call hook) -> {}", cfg.display());
+        println!(
+            "  unwired Hermes (MCP + pre_llm_call hook) -> {}",
+            cfg.display()
+        );
         println!("    {soul_status}");
     } else {
-        println!("  wired Hermes -> {} (MCP tools + pre_llm_call recall; persona via SOUL.md)", cfg.display());
+        println!(
+            "  wired Hermes -> {} (MCP tools + pre_llm_call recall; persona via SOUL.md)",
+            cfg.display()
+        );
         println!("    {soul_status}");
         println!("    allowlisted only the dmem hook in ~/.hermes/shell-hooks-allowlist.json (no global auto-accept).");
         println!("    installed ~/.hermes/plugins/dmem (desktop pre_llm_call; tui_gateway skips shell hooks).");
@@ -784,17 +927,25 @@ fn agent_mcp(cli: &str, add_args: &[&str], rm_args: &[&str], remove: bool) -> bo
 /// first and preserves every other mcpServers entry. Path resolved via `dirs::config_dir()`: macOS
 /// `~/Library/Application Support/Claude`, Windows `%APPDATA%\Claude`, Linux `~/.config/Claude`.
 fn claude_desktop_install(dm: &str, remove: bool) -> Result<()> {
-    let Some(path) = dirs::config_dir().map(|d| d.join("Claude").join("claude_desktop_config.json")) else {
+    let Some(path) =
+        dirs::config_dir().map(|d| d.join("Claude").join("claude_desktop_config.json"))
+    else {
         println!("  skip Claude Desktop (no config dir on this OS)");
         return Ok(());
     };
     let dir_present = path.parent().map(|p| p.exists()).unwrap_or(false);
     if !dir_present && !path.exists() {
-        println!("  skip Claude Desktop (not installed; no {})", path.parent().map(|p| p.display().to_string()).unwrap_or_default());
+        println!(
+            "  skip Claude Desktop (not installed; no {})",
+            path.parent()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        );
         return Ok(());
     }
     let existing: Value = if path.exists() {
-        let raw = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        let raw =
+            std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
         match serde_json::from_str(&raw) {
             Ok(v) => v,
             Err(e) => {
@@ -818,7 +969,10 @@ fn claude_desktop_install(dm: &str, remove: bool) -> Result<()> {
     out.push('\n');
     write_atomic(&path, out).with_context(|| format!("write {}", path.display()))?;
     if remove {
-        println!("  unwired Claude Desktop -> {} (removed mcpServers.dmem)", path.display());
+        println!(
+            "  unwired Claude Desktop -> {} (removed mcpServers.dmem)",
+            path.display()
+        );
     } else {
         println!("  wired Claude Desktop -> {} (MCP tools + persona via instructions + bootstrap prompt)", path.display());
         println!("    quit and relaunch Claude Desktop to load it (it reads this config at launch; no hot reload).");
@@ -834,14 +988,21 @@ fn desktop_merge(mut root: Value, dm: &str, remove: bool) -> Value {
     if !root.is_object() {
         root = json!({});
     }
-    let servers = root.as_object_mut().unwrap().entry("mcpServers").or_insert_with(|| json!({}));
+    let servers = root
+        .as_object_mut()
+        .unwrap()
+        .entry("mcpServers")
+        .or_insert_with(|| json!({}));
     if !servers.is_object() {
         *servers = json!({});
     }
     let servers = servers.as_object_mut().unwrap();
     servers.remove("dmem");
     if !remove {
-        servers.insert("dmem".to_string(), json!({ "command": dm, "args": ["mcp"] }));
+        servers.insert(
+            "dmem".to_string(),
+            json!({ "command": dm, "args": ["mcp"] }),
+        );
     }
     root
 }
@@ -910,7 +1071,10 @@ fn cowork_write_plugin(root: &Path, dm: &str) -> Result<PathBuf> {
     let (manifest, hooks) = cowork_write_tree(&root.join(COWORK_PLUGIN_NAME), dm)?;
     let zip = root.join(format!("{COWORK_PLUGIN_NAME}.plugin"));
     write_stored_zip(
-        &[(".claude-plugin/plugin.json", manifest.as_bytes()), ("hooks/hooks.json", hooks.as_bytes())],
+        &[
+            (".claude-plugin/plugin.json", manifest.as_bytes()),
+            ("hooks/hooks.json", hooks.as_bytes()),
+        ],
         &zip,
     )?;
     Ok(zip)
@@ -939,7 +1103,11 @@ fn crc32(data: &[u8]) -> u32 {
     for &b in data {
         crc ^= b as u32;
         for _ in 0..8 {
-            crc = if crc & 1 == 1 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
         }
     }
     !crc
@@ -1028,13 +1196,20 @@ pub const COWORK_PLUGIN_ID: &str = "dmem-cowork@dmem";
 /// unrelated siblings (e.g. the bundled skills plugin cache) out.
 fn cowork_workspaces() -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let Some(base) = dirs::config_dir().map(|d| d.join("Claude").join("local-agent-mode-sessions")) else { return out };
-    let Ok(accts) = std::fs::read_dir(&base) else { return out };
+    let Some(base) = dirs::config_dir().map(|d| d.join("Claude").join("local-agent-mode-sessions"))
+    else {
+        return out;
+    };
+    let Ok(accts) = std::fs::read_dir(&base) else {
+        return out;
+    };
     for acct in accts.flatten() {
         if !acct.path().is_dir() || acct.file_name().to_string_lossy().starts_with('.') {
             continue;
         }
-        let Ok(orgs) = std::fs::read_dir(acct.path()) else { continue };
+        let Ok(orgs) = std::fs::read_dir(acct.path()) else {
+            continue;
+        };
         for org in orgs.flatten() {
             let p = org.path();
             if !p.is_dir() || org.file_name().to_string_lossy().starts_with('.') {
@@ -1061,7 +1236,8 @@ fn read_json_file(path: &Path) -> Result<Option<Value>> {
         return Ok(None);
     }
     let raw = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-    let v: Value = serde_json::from_str(&raw).with_context(|| format!("{} is not valid JSON", path.display()))?;
+    let v: Value = serde_json::from_str(&raw)
+        .with_context(|| format!("{} is not valid JSON", path.display()))?;
     Ok(Some(v))
 }
 
@@ -1072,7 +1248,8 @@ fn write_json_file(path: &Path, v: &Value) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    write_atomic(path, serde_json::to_string_pretty(v)? + "\n").with_context(|| format!("write {}", path.display()))
+    write_atomic(path, serde_json::to_string_pretty(v)? + "\n")
+        .with_context(|| format!("write {}", path.display()))
 }
 
 /// Pure merge for a workspace's `cowork_plugins/installed_plugins.json`. Same v2 schema Claude
@@ -1121,7 +1298,11 @@ fn cowork_settings_merge(mut root: Value, remove: bool) -> Value {
     if !root.is_object() {
         root = json!({});
     }
-    let enabled = root.as_object_mut().unwrap().entry("enabledPlugins").or_insert_with(|| json!({}));
+    let enabled = root
+        .as_object_mut()
+        .unwrap()
+        .entry("enabledPlugins")
+        .or_insert_with(|| json!({}));
     if !enabled.is_object() {
         *enabled = json!({});
     }
@@ -1148,7 +1329,10 @@ fn cowork_local_install(ws: &Path, dm: &str, remove: bool) -> Result<bool> {
     let (reg, set) = match (read_json_file(&registry), read_json_file(&settings)) {
         (Ok(r), Ok(s)) => (r, s),
         (Err(e), _) | (_, Err(e)) => {
-            println!("  skip Cowork workspace {} -> {e}; fix it and re-run (nothing was changed).", ws.display());
+            println!(
+                "  skip Cowork workspace {} -> {e}; fix it and re-run (nothing was changed).",
+                ws.display()
+            );
             return Ok(false);
         }
     };
@@ -1169,8 +1353,14 @@ fn cowork_local_install(ws: &Path, dm: &str, remove: bool) -> Result<bool> {
     std::fs::create_dir_all(&plugins_dir)?;
     cowork_write_tree(&plug, dm)?;
     let install_path = plug.to_string_lossy().to_string();
-    write_json_file(&registry, &cowork_registry_merge(reg.unwrap_or(json!({})), &install_path, false, &now))?;
-    write_json_file(&settings, &cowork_settings_merge(set.unwrap_or(json!({})), false))?;
+    write_json_file(
+        &registry,
+        &cowork_registry_merge(reg.unwrap_or(json!({})), &install_path, false, &now),
+    )?;
+    write_json_file(
+        &settings,
+        &cowork_settings_merge(set.unwrap_or(json!({})), false),
+    )?;
     Ok(true)
 }
 
@@ -1197,7 +1387,10 @@ fn cowork_install(dm: &str, remove: bool, desktop_done: bool) -> Result<()> {
             println!("  unwired Claude Cowork in {n} workspace(s) (plugin dir, registry entry and enabled flag removed)");
         }
         if cowork_remove(&root)? {
-            println!("  removed the generated Claude Cowork plugin under {}", root.display());
+            println!(
+                "  removed the generated Claude Cowork plugin under {}",
+                root.display()
+            );
         }
         if n == 0 {
             println!("  Claude Cowork: nothing was installed locally");
@@ -1206,7 +1399,9 @@ fn cowork_install(dm: &str, remove: bool, desktop_done: bool) -> Result<()> {
         println!("    mcpServers.dmem in claude_desktop_config.json is left in place (Desktop chat uses it); `--claude-desktop --remove` unwires that.");
         return Ok(());
     }
-    let app_present = dirs::config_dir().map(|d| d.join("Claude").exists()).unwrap_or(false);
+    let app_present = dirs::config_dir()
+        .map(|d| d.join("Claude").exists())
+        .unwrap_or(false);
     if !app_present {
         println!("  skip Claude Cowork (Claude Desktop not installed)");
         return Ok(());
@@ -1224,13 +1419,18 @@ fn cowork_install(dm: &str, remove: bool, desktop_done: bool) -> Result<()> {
         }
     }
     if n > 0 {
-        println!("    start a NEW Cowork session to load it (an open session keeps its old plugin set).");
+        println!(
+            "    start a NEW Cowork session to load it (an open session keeps its old plugin set)."
+        );
         println!("    the hooks carry this binary's absolute path ({dm}); if it moves, re-run `dmem bootstrap --cowork`.");
     } else {
         if wss.is_empty() {
             println!("  no Cowork workspace found yet (open Cowork once, then re-run `dmem bootstrap --cowork`),");
         }
-        println!("  fallback: Claude Desktop -> Settings -> Plugins -> upload {}", zip.display());
+        println!(
+            "  fallback: Claude Desktop -> Settings -> Plugins -> upload {}",
+            zip.display()
+        );
     }
     Ok(())
 }
@@ -1240,18 +1440,30 @@ fn cowork_install(dm: &str, remove: bool, desktop_done: bool) -> Result<()> {
 fn cowork_uploaded_in_app() -> Option<bool> {
     let mut saw_manifest = false;
     for ws in cowork_workspaces() {
-        let Ok(raw) = std::fs::read_to_string(ws.join("rpm").join("manifest.json")) else { continue };
+        let Ok(raw) = std::fs::read_to_string(ws.join("rpm").join("manifest.json")) else {
+            continue;
+        };
         saw_manifest = true;
-        let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue };
-        let hit = v.get("plugins")
+        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let hit = v
+            .get("plugins")
             .and_then(|p| p.as_array())
-            .map(|arr| arr.iter().any(|p| p.get("name").and_then(|n| n.as_str()) == Some(COWORK_PLUGIN_NAME)))
+            .map(|arr| {
+                arr.iter()
+                    .any(|p| p.get("name").and_then(|n| n.as_str()) == Some(COWORK_PLUGIN_NAME))
+            })
             .unwrap_or(false);
         if hit {
             return Some(true);
         }
     }
-    if saw_manifest { Some(false) } else { None }
+    if saw_manifest {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 /// One-line wiring report for `dmem status`: in how many Cowork workspaces the plugin is installed
@@ -1263,7 +1475,8 @@ pub fn cowork_status() -> String {
     }
     let wss = cowork_workspaces();
     if wss.is_empty() {
-        return "no Cowork workspace found (open Cowork once, then `dmem bootstrap --cowork`)".to_string();
+        return "no Cowork workspace found (open Cowork once, then `dmem bootstrap --cowork`)"
+            .to_string();
     }
     let dm = dm_bin().unwrap_or_default();
     let mut installed = 0;
@@ -1279,8 +1492,14 @@ pub fn cowork_status() -> String {
             .flatten()
             .and_then(|v| v.get("enabledPlugins")?.get(COWORK_PLUGIN_ID)?.as_bool())
             .unwrap_or(false);
-        let hooks = ws.join("cowork_plugins").join(COWORK_PLUGIN_NAME).join("hooks").join("hooks.json");
-        let Ok(raw) = std::fs::read_to_string(&hooks) else { continue };
+        let hooks = ws
+            .join("cowork_plugins")
+            .join(COWORK_PLUGIN_NAME)
+            .join("hooks")
+            .join("hooks.json");
+        let Ok(raw) = std::fs::read_to_string(&hooks) else {
+            continue;
+        };
         if registered && enabled {
             installed += 1;
             if !dm.is_empty() && !raw.contains(&dm) {
@@ -1293,12 +1512,19 @@ pub fn cowork_status() -> String {
         _ => "",
     };
     if installed == 0 {
-        return format!("not wired in {} workspace(s) (run `dmem bootstrap --cowork`){uploaded}", wss.len());
+        return format!(
+            "not wired in {} workspace(s) (run `dmem bootstrap --cowork`){uploaded}",
+            wss.len()
+        );
     }
     format!(
         "wired in {installed}/{} workspace(s){}{uploaded}",
         wss.len(),
-        if stale { "; STALE binary path, re-run `dmem bootstrap --cowork`" } else { "" }
+        if stale {
+            "; STALE binary path, re-run `dmem bootstrap --cowork`"
+        } else {
+            ""
+        }
     )
 }
 
@@ -1424,6 +1650,31 @@ fn opencode_plugin_src(dm: &str) -> Result<String> {
     Ok(OPENCODE_PLUGIN_TS.replace("__DMEM__", &lit))
 }
 
+/// `file://` URL for a local plugin path, so OpenCode loads it from its `plugin` array on Unix,
+/// Windows (`C:\x` -> `file:///C:/x`) and UNC (`\\srv\sh\x` -> `file://srv/sh/x`) alike.
+/// Escapes only what a URL path cannot carry raw: space, `%`, `#`, `?` and non-ASCII bytes.
+fn file_url(path: &str) -> String {
+    let p = path.replace('\\', "/");
+    let (host, rest) = if let Some(unc) = p.strip_prefix("//") {
+        let (h, r) = unc.split_once('/').unwrap_or((unc, ""));
+        (h.to_string(), format!("/{r}"))
+    } else if p.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && p.as_bytes().get(1) == Some(&b':')
+    {
+        (String::new(), format!("/{p}"))
+    } else {
+        (String::new(), p)
+    };
+    let mut out = format!("file://{host}");
+    for b in rest.bytes() {
+        match b {
+            b' ' | b'%' | b'#' | b'?' | 0x80..=0xff => out.push_str(&format!("%{b:02X}")),
+            _ => out.push(b as char),
+        }
+    }
+    out
+}
+
 /// Pure JSON merge for OpenCode's global config: an `mcp.dmem` entry (local stdio server;
 /// `command` is an ARRAY in OpenCode's schema, unlike Claude Desktop's string+args) and a
 /// `plugin` array entry pointing at the written plugin file. Idempotent: prior dmem entries
@@ -1451,7 +1702,13 @@ fn opencode_merge(mut root: Value, dm: &str, plugin_url: &str, remove: bool) -> 
         *plugins = json!([]);
     }
     let arr = plugins.as_array_mut().unwrap();
-    arr.retain(|p| p.as_str().map(|s| !s.ends_with("/dmem.ts")).unwrap_or(true));
+    // every dmem entry ever written, incl. Windows `\` spellings and the old `file://C:\...` form
+    let is_dmem = |s: &str| {
+        s.replace('\\', "/")
+            .to_ascii_lowercase()
+            .ends_with("/dmem.ts")
+    };
+    arr.retain(|p| p.as_str().map(|s| !is_dmem(s)).unwrap_or(true));
     if !remove {
         arr.push(json!(plugin_url));
     }
@@ -1469,7 +1726,8 @@ fn opencode_merge(mut root: Value, dm: &str, plugin_url: &str, remove: bool) -> 
 /// to `<file>.dmbak` first.
 fn opencode_write_config(path: &Path, dm: &str, plugin_url: &str, remove: bool) -> Result<bool> {
     let existing: Value = if path.exists() {
-        let raw = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let raw =
+            std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
         match serde_json::from_str(&raw) {
             Ok(v) => v,
             Err(_) => return Ok(false),
@@ -1503,8 +1761,16 @@ fn opencode_install(dm: &str, remove: bool) -> Result<()> {
     }
     // Prefer the plugin dir that already exists (OpenCode scans both plugin/ and plugins/);
     // clean the sibling name on every run so a stale copy never lingers.
-    let plug_dir = if dir.join("plugins").exists() { dir.join("plugins") } else { dir.join("plugin") };
-    let stale = if plug_dir.ends_with("plugins") { dir.join("plugin/dmem.ts") } else { dir.join("plugins/dmem.ts") };
+    let plug_dir = if dir.join("plugins").exists() {
+        dir.join("plugins")
+    } else {
+        dir.join("plugin")
+    };
+    let stale = if plug_dir.ends_with("plugins") {
+        dir.join("plugin/dmem.ts")
+    } else {
+        dir.join("plugins/dmem.ts")
+    };
     let _ = std::fs::remove_file(&stale);
     let plug_file = plug_dir.join("dmem.ts");
     if remove {
@@ -1514,7 +1780,7 @@ fn opencode_install(dm: &str, remove: bool) -> Result<()> {
         write_atomic(&plug_file, opencode_plugin_src(dm)?)
             .with_context(|| format!("write {}", plug_file.display()))?;
     }
-    let plugin_url = format!("file://{}", plug_file.display());
+    let plugin_url = file_url(&plug_file.display().to_string());
     // Config target: the highest-precedence existing global file (OpenCode's own preference
     // order: opencode.jsonc > opencode.json > config.json); else create opencode.json.
     let cfg = ["opencode.jsonc", "opencode.json", "config.json"]
@@ -1525,18 +1791,27 @@ fn opencode_install(dm: &str, remove: bool) -> Result<()> {
     let edited = opencode_write_config(&cfg, dm, &plugin_url, remove)?;
     if remove {
         if edited {
-            println!("  unwired OpenCode -> {} (removed the dmem plugin + mcp.dmem)", cfg.display());
+            println!(
+                "  unwired OpenCode -> {} (removed the dmem plugin + mcp.dmem)",
+                cfg.display()
+            );
         } else {
             println!("  removed the OpenCode dmem plugin file; {} was NOT edited (not strict JSON) - delete its mcp.dmem and dmem.ts plugin entries manually.", cfg.display());
         }
     } else if edited {
-        println!("  wired OpenCode -> {} (plugin: persona + recall + idle nudge; MCP save tools)", cfg.display());
+        println!(
+            "  wired OpenCode -> {} (plugin: persona + recall + idle nudge; MCP save tools)",
+            cfg.display()
+        );
         println!("    restart opencode to load the plugin (plugins load at startup).");
     } else {
         println!("  wrote {} but LEFT {} untouched (it isn't strict JSON; rewriting would lose comments).", plug_file.display(), cfg.display());
         println!("    add these entries to it manually, then restart opencode:");
         println!("      \"mcp\":    {{ \"dmem\": {{ \"type\": \"local\", \"command\": [{}, \"mcp\"], \"enabled\": true }} }}", serde_json::to_string(dm)?);
-        println!("      \"plugin\": [{}]", serde_json::to_string(&plugin_url)?);
+        println!(
+            "      \"plugin\": [{}]",
+            serde_json::to_string(&plugin_url)?
+        );
     }
     Ok(())
 }
@@ -1558,7 +1833,9 @@ fn grok_install(dm: &str, remove: bool) -> Result<()> {
     // Clean up the hook-plugin experiment from pre-release builds of this target.
     let stale_plug = grok_dir.join("dmem-plugin");
     if stale_plug.exists() {
-        let _ = std::process::Command::new("grok").args(["plugin", "uninstall", "dmem"]).output();
+        let _ = std::process::Command::new("grok")
+            .args(["plugin", "uninstall", "dmem"])
+            .output();
         let _ = std::fs::remove_dir_all(&stale_plug);
     }
     let mcp_ok = agent_mcp(
@@ -1572,7 +1849,9 @@ fn grok_install(dm: &str, remove: bool) -> Result<()> {
     } else if mcp_ok {
         println!("  wired Grok -> ~/.grok/config.toml (MCP: recall/remember/log_* tools)");
         println!("    note: Grok v0 hooks cannot inject context (passive-hook stdout is ignored),");
-        println!("    so there is no per-prompt auto-recall here - the model recalls via the MCP tools.");
+        println!(
+            "    so there is no per-prompt auto-recall here - the model recalls via the MCP tools."
+        );
     } else {
         println!("  Grok MCP step failed; run manually:  grok mcp add dmem -- {dm} mcp");
     }
@@ -1618,9 +1897,15 @@ fn workbuddy_homes() -> Result<Vec<(&'static str, PathBuf)>> {
 /// would build a second, drifting store next to dmem (it also gates memoryExtraction, which
 /// requires it). On remove the keys are dropped, returning WorkBuddy to its stock defaults.
 /// Returns false when the file is not strict JSON.
-fn workbuddy_settings_install(path: &Path, dm: &str, enable_plugin: bool, remove: bool) -> Result<bool> {
+fn workbuddy_settings_install(
+    path: &Path,
+    dm: &str,
+    enable_plugin: bool,
+    remove: bool,
+) -> Result<bool> {
     let mut root: Value = if path.exists() {
-        let raw = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let raw =
+            std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
         match serde_json::from_str(&raw) {
             Ok(v) => v,
             Err(_) => return Ok(false),
@@ -1640,7 +1925,12 @@ fn workbuddy_settings_install(path: &Path, dm: &str, enable_plugin: bool, remove
         if let Some(mem) = obj.get_mut("memory").and_then(|m| m.as_object_mut()) {
             mem.remove("autoMemoryEnabled");
         }
-        if obj.get("memory").and_then(|m| m.as_object()).map(|m| m.is_empty()).unwrap_or(false) {
+        if obj
+            .get("memory")
+            .and_then(|m| m.as_object())
+            .map(|m| m.is_empty())
+            .unwrap_or(false)
+        {
             obj.remove("memory");
         }
     } else {
@@ -1648,15 +1938,25 @@ fn workbuddy_settings_install(path: &Path, dm: &str, enable_plugin: bool, remove
         if !mem.is_object() {
             *mem = json!({});
         }
-        mem.as_object_mut().unwrap().insert("autoMemoryEnabled".to_string(), json!(false));
+        mem.as_object_mut()
+            .unwrap()
+            .insert("autoMemoryEnabled".to_string(), json!(false));
     }
     // App homes load MCP servers through PLUGINS, not the user .mcp.json (sessions are created
     // with strictMcpConfig), so the dmem plugin written next door must be switched on here.
     if remove || !enable_plugin {
-        if let Some(ep) = obj.get_mut("enabledPlugins").and_then(|m| m.as_object_mut()) {
+        if let Some(ep) = obj
+            .get_mut("enabledPlugins")
+            .and_then(|m| m.as_object_mut())
+        {
             ep.remove("dmem@dmem");
         }
-        if obj.get("enabledPlugins").and_then(|m| m.as_object()).map(|m| m.is_empty()).unwrap_or(false) {
+        if obj
+            .get("enabledPlugins")
+            .and_then(|m| m.as_object())
+            .map(|m| m.is_empty())
+            .unwrap_or(false)
+        {
             obj.remove("enabledPlugins");
         }
     } else {
@@ -1664,7 +1964,9 @@ fn workbuddy_settings_install(path: &Path, dm: &str, enable_plugin: bool, remove
         if !ep.is_object() {
             *ep = json!({});
         }
-        ep.as_object_mut().unwrap().insert("dmem@dmem".to_string(), json!(true));
+        ep.as_object_mut()
+            .unwrap()
+            .insert("dmem@dmem".to_string(), json!(true));
     }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -1686,7 +1988,8 @@ fn workbuddy_mcp_install(dir: &Path, dm: &str, remove: bool) -> Result<Option<Pa
         .find(|p| p.exists())
         .unwrap_or_else(|| dir.join(".mcp.json"));
     let existing: Value = if path.exists() {
-        let raw = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        let raw =
+            std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
         match serde_json::from_str(&raw) {
             Ok(v) => v,
             Err(_) => return Ok(None),
@@ -1714,8 +2017,12 @@ fn workbuddy_write_plugin(mp_dir: &Path, dm: &str) -> Result<()> {
     let plug = mp_dir.join("plugins/dmem");
     std::fs::create_dir_all(mp_dir.join(".codebuddy-plugin"))?;
     std::fs::create_dir_all(plug.join(".codebuddy-plugin"))?;
-    let market = json!({ "name": "dmem", "plugins": [ { "name": "dmem", "source": "./plugins/dmem" } ] });
-    std::fs::write(mp_dir.join(".codebuddy-plugin/marketplace.json"), serde_json::to_string_pretty(&market)? + "\n")?;
+    let market =
+        json!({ "name": "dmem", "plugins": [ { "name": "dmem", "source": "./plugins/dmem" } ] });
+    std::fs::write(
+        mp_dir.join(".codebuddy-plugin/marketplace.json"),
+        serde_json::to_string_pretty(&market)? + "\n",
+    )?;
     let manifest = json!({
         "name": "dmem",
         "version": env!("CARGO_PKG_VERSION"),
@@ -1723,7 +2030,10 @@ fn workbuddy_write_plugin(mp_dir: &Path, dm: &str) -> Result<()> {
         "license": "MIT",
         "mcpServers": { "dmem": { "command": dm, "args": ["mcp"] } }
     });
-    std::fs::write(plug.join(".codebuddy-plugin/plugin.json"), serde_json::to_string_pretty(&manifest)? + "\n")?;
+    std::fs::write(
+        plug.join(".codebuddy-plugin/plugin.json"),
+        serde_json::to_string_pretty(&manifest)? + "\n",
+    )?;
     Ok(())
 }
 
@@ -1734,7 +2044,8 @@ fn workbuddy_write_plugin(mp_dir: &Path, dm: &str) -> Result<()> {
 fn workbuddy_register_marketplace(home_dir: &Path, mp_dir: &Path, remove: bool) -> Result<bool> {
     let path = home_dir.join("plugins/known_marketplaces.json");
     let mut root: Value = if path.exists() {
-        let raw = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        let raw =
+            std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
         match serde_json::from_str(&raw) {
             Ok(v) => v,
             Err(_) => return Ok(false),
@@ -1782,14 +2093,25 @@ fn workbuddy_register_marketplace(home_dir: &Path, mp_dir: &Path, remove: bool) 
 fn workbuddy_sync_persona(dir: &Path, remove: bool) -> Result<String> {
     let soul = dir.join("SOUL.md");
     if !soul.exists() {
-        return Ok("no SOUL.md in this home (plain CLI) - persona rides the SessionStart hook".to_string());
+        return Ok(
+            "no SOUL.md in this home (plain CLI) - persona rides the SessionStart hook".to_string(),
+        );
     }
-    let block = if remove { None } else { Some(persona_block(WB_SOUL_LEAD)?) };
+    let block = if remove {
+        None
+    } else {
+        Some(persona_block(WB_SOUL_LEAD)?)
+    };
     upsert_managed_block(&soul, WB_BEGIN, SOUL_END, block.as_deref())?;
     for (file, note) in [("IDENTITY.md", WB_IDENTITY_NOTE), ("USER.md", WB_USER_NOTE)] {
         let p = dir.join(file);
         if p.exists() {
-            upsert_managed_block(&p, WB_BEGIN, SOUL_END, if remove { None } else { Some(note) })?;
+            upsert_managed_block(
+                &p,
+                WB_BEGIN,
+                SOUL_END,
+                if remove { None } else { Some(note) },
+            )?;
         }
     }
     Ok(if remove {
@@ -1811,7 +2133,10 @@ fn workbuddy_install(dm: &str, remove: bool) -> Result<()> {
     for (name, dir) in homes {
         // An app home injects the identity files and creates sessions with strictMcpConfig,
         // so it additionally needs the dmem MCP plugin; a plain CLI home reads `.mcp.json`.
-        let is_app = dir.file_name().map(|f| f.to_string_lossy().starts_with(".workbuddy")).unwrap_or(false);
+        let is_app = dir
+            .file_name()
+            .map(|f| f.to_string_lossy().starts_with(".workbuddy"))
+            .unwrap_or(false);
         let mp_dir = dir.join("plugins/marketplaces/dmem");
         let plugin_ok = if is_app {
             if !remove {
@@ -1827,7 +2152,10 @@ fn workbuddy_install(dm: &str, remove: bool) -> Result<()> {
         };
         let settings = dir.join("settings.json");
         if !workbuddy_settings_install(&settings, dm, is_app && plugin_ok && !remove, remove)? {
-            println!("  skip {name} -> {} is not valid JSON; fix it and re-run (nothing was changed).", settings.display());
+            println!(
+                "  skip {name} -> {} is not valid JSON; fix it and re-run (nothing was changed).",
+                settings.display()
+            );
             continue;
         }
         let mcp = workbuddy_mcp_install(&dir, dm, remove)?;
@@ -1839,10 +2167,14 @@ fn workbuddy_install(dm: &str, remove: bool) -> Result<()> {
             println!("  unwired {name} -> {} (hooks removed; native auto-memory back to its stock default)", settings.display());
             match mcp {
                 Some(p) => println!("    removed mcpServers.dmem from {}", p.display()),
-                None => println!("    MCP file is not strict JSON - remove its mcpServers.dmem entry manually."),
+                None => println!(
+                    "    MCP file is not strict JSON - remove its mcpServers.dmem entry manually."
+                ),
             }
             if is_app {
-                println!("    removed the dmem plugin marketplace + its known_marketplaces.json entry");
+                println!(
+                    "    removed the dmem plugin marketplace + its known_marketplaces.json entry"
+                );
             }
             println!("    {persona_status}");
         } else {
@@ -1865,8 +2197,29 @@ fn workbuddy_install(dm: &str, remove: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn run(devin: bool, claude: bool, codex: bool, hermes: bool, opencode: bool, grok: bool, workbuddy: bool, claude_desktop: bool, cowork: bool) -> Result<()> {
-    run_mode(devin, claude, codex, hermes, opencode, grok, workbuddy, claude_desktop, cowork, false)
+pub fn run(
+    devin: bool,
+    claude: bool,
+    codex: bool,
+    hermes: bool,
+    opencode: bool,
+    grok: bool,
+    workbuddy: bool,
+    claude_desktop: bool,
+    cowork: bool,
+) -> Result<()> {
+    run_mode(
+        devin,
+        claude,
+        codex,
+        hermes,
+        opencode,
+        grok,
+        workbuddy,
+        claude_desktop,
+        cowork,
+        false,
+    )
 }
 
 /// Wire or (with `remove`) unwire dmem into the selected agents. Devin + Claude Code use the
@@ -1878,7 +2231,18 @@ pub fn run(devin: bool, claude: bool, codex: bool, hermes: bool, opencode: bool,
 /// Claude Desktop (hook-less) gets an MCP entry in claude_desktop_config.json; Claude Cowork
 /// (macOS) gets that same MCP entry plus a generated hook plugin (.plugin zip) for manual upload
 /// in the app.
-pub fn run_mode(devin: bool, claude: bool, codex: bool, hermes: bool, opencode: bool, grok: bool, workbuddy: bool, claude_desktop: bool, cowork: bool, remove: bool) -> Result<()> {
+pub fn run_mode(
+    devin: bool,
+    claude: bool,
+    codex: bool,
+    hermes: bool,
+    opencode: bool,
+    grok: bool,
+    workbuddy: bool,
+    claude_desktop: bool,
+    cowork: bool,
+    remove: bool,
+) -> Result<()> {
     let dm = dm_bin()?;
     let h = home()?;
     let mut did_any = false;
@@ -1894,27 +2258,64 @@ pub fn run_mode(devin: bool, claude: bool, codex: bool, hermes: bool, opencode: 
         }
         let dir_present = path.parent().map(|p| p.exists()).unwrap_or(false);
         if !dir_present && !path.exists() {
-            println!("  skip {} (no {} found)", name, path.parent().map(|p| p.display().to_string()).unwrap_or_default());
+            println!(
+                "  skip {} (no {} found)",
+                name,
+                path.parent()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default()
+            );
             continue;
         }
         if !install_into(path, &dm, remove, i == 1)? {
-            println!("  skip {} -> {} is not valid JSON; fix it and re-run (nothing was changed).", name, path.display());
+            println!(
+                "  skip {} -> {} is not valid JSON; fix it and re-run (nothing was changed).",
+                name,
+                path.display()
+            );
             continue;
         }
         // Parity with codex/hermes: also wire the MCP save tools via the agent's own `mcp` CLI.
         // Hooks alone give persona + recall; the remember/log_* tools come from the MCP server.
         let (cli, add, rm): (&str, Vec<&str>, Vec<&str>) = if i == 0 {
-            ("devin", vec!["mcp", "add", "dmem", "--", dm.as_str(), "mcp"], vec!["mcp", "remove", "dmem"])
+            (
+                "devin",
+                vec!["mcp", "add", "dmem", "--", dm.as_str(), "mcp"],
+                vec!["mcp", "remove", "dmem"],
+            )
         } else {
-            ("claude", vec!["mcp", "add", "dmem", "--scope", "user", "--", dm.as_str(), "mcp"], vec!["mcp", "remove", "dmem", "--scope", "user"])
+            (
+                "claude",
+                vec![
+                    "mcp",
+                    "add",
+                    "dmem",
+                    "--scope",
+                    "user",
+                    "--",
+                    dm.as_str(),
+                    "mcp",
+                ],
+                vec!["mcp", "remove", "dmem", "--scope", "user"],
+            )
         };
         let mcp_ok = agent_mcp(cli, &add, &rm, remove);
         if remove {
             println!("  unwired {} -> {} (hooks + MCP)", name, path.display());
         } else if mcp_ok {
-            println!("  wired {} -> {} (hooks + MCP save tools)", name, path.display());
+            println!(
+                "  wired {} -> {} (hooks + MCP save tools)",
+                name,
+                path.display()
+            );
         } else {
-            println!("  wired {} -> {} (hooks only). MCP step failed; run manually: {} {}", name, path.display(), cli, add.join(" "));
+            println!(
+                "  wired {} -> {} (hooks only). MCP step failed; run manually: {} {}",
+                name,
+                path.display(),
+                cli,
+                add.join(" ")
+            );
         }
         did_any = true;
     }
@@ -1986,7 +2387,11 @@ mod tests {
         let g = dir.join("n.yaml");
         write_atomic(&g, "x").unwrap();
         assert_eq!(mode(&g), 0o600, "a new file is 0600");
-        let temps = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().contains(".dmtmp.")).count();
+        let temps = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".dmtmp."))
+            .count();
         assert_eq!(temps, 0, "no temp file is left behind");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1997,23 +2402,48 @@ mod tests {
         merge_dm_hooks(&mut root, "/path/to/dmem", false, true);
         let pre = &root["hooks"]["PreToolUse"][0];
         assert_eq!(pre["matcher"], PRE_EDIT_MATCHER);
-        assert!(pre["hooks"][0]["command"].as_str().unwrap().ends_with("hook pre_tool_use"));
+        assert!(pre["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .ends_with("hook pre_tool_use"));
         // Re-run without it (a host that does not support it): our entry goes, others stay.
-        root["hooks"]["PreToolUse"].as_array_mut().unwrap().push(json!({"matcher": "Bash", "hooks": [{"type": "command", "command": "/other/guard"}]}));
+        root["hooks"]["PreToolUse"].as_array_mut().unwrap().push(
+            json!({"matcher": "Bash", "hooks": [{"type": "command", "command": "/other/guard"}]}),
+        );
         merge_dm_hooks(&mut root, "/path/to/dmem", false, false);
         let left = root["hooks"]["PreToolUse"].as_array().unwrap();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0]["hooks"][0]["command"], "/other/guard");
         merge_dm_hooks(&mut root, "/path/to/dmem", true, true);
-        assert_eq!(root["hooks"]["PreToolUse"].as_array().unwrap().len(), 1, "remove keeps the foreign entry");
+        assert_eq!(
+            root["hooks"]["PreToolUse"].as_array().unwrap().len(),
+            1,
+            "remove keeps the foreign entry"
+        );
     }
 
     #[test]
     fn sh_quote_passes_safe_paths_and_quotes_hostile_ones() {
-        assert_eq!(sh_quote("/home/user/.local/bin/dmem"), "/home/user/.local/bin/dmem", "safe path unchanged (existing configs stay byte-identical)");
-        assert_eq!(sh_quote("/Users/Jane Doe/bin/dmem"), "'/Users/Jane Doe/bin/dmem'", "space -> quoted");
-        assert_eq!(sh_quote("/tmp/x;rm -rf ~/dmem"), "'/tmp/x;rm -rf ~/dmem'", "metacharacters -> quoted");
-        assert_eq!(sh_quote("/tmp/it's/dmem"), r"'/tmp/it'\''s/dmem'", "embedded single quote escaped");
+        assert_eq!(
+            sh_quote("/home/user/.local/bin/dmem"),
+            "/home/user/.local/bin/dmem",
+            "safe path unchanged (existing configs stay byte-identical)"
+        );
+        assert_eq!(
+            sh_quote("/Users/Jane Doe/bin/dmem"),
+            "'/Users/Jane Doe/bin/dmem'",
+            "space -> quoted"
+        );
+        assert_eq!(
+            sh_quote("/tmp/x;rm -rf ~/dmem"),
+            "'/tmp/x;rm -rf ~/dmem'",
+            "metacharacters -> quoted"
+        );
+        assert_eq!(
+            sh_quote("/tmp/it's/dmem"),
+            r"'/tmp/it'\''s/dmem'",
+            "embedded single quote escaped"
+        );
     }
 
     use super::*;
@@ -2033,8 +2463,14 @@ mod tests {
         install_into(&cfg, "/path/to/dmem", false, true).unwrap();
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
         // we install SessionStart + UserPromptSubmit; SessionEnd is intentionally NOT wired
-        assert!(v["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"].as_str().unwrap().contains("hook user_prompt_submit"));
-        assert!(v["hooks"].get("SessionEnd").is_none(), "SessionEnd must not be installed");
+        assert!(v["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("hook user_prompt_submit"));
+        assert!(
+            v["hooks"].get("SessionEnd").is_none(),
+            "SessionEnd must not be installed"
+        );
         // the unrelated hook + our hook both present
         assert_eq!(v["hooks"]["SessionStart"].as_array().unwrap().len(), 2);
 
@@ -2046,9 +2482,15 @@ mod tests {
         // remove: our hooks gone, the unrelated one stays, empty events dropped
         install_into(&cfg, "/path/to/dmem", true, true).unwrap();
         let v3: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
-        assert!(v3["hooks"].get("SessionEnd").is_none(), "dm-only event removed");
+        assert!(
+            v3["hooks"].get("SessionEnd").is_none(),
+            "dm-only event removed"
+        );
         assert_eq!(v3["hooks"]["SessionStart"].as_array().unwrap().len(), 1);
-        assert_eq!(v3["hooks"]["SessionStart"][0]["hooks"][0]["command"], "/other/tool x");
+        assert_eq!(
+            v3["hooks"]["SessionStart"][0]["hooks"][0]["command"],
+            "/other/tool x"
+        );
     }
 
     #[test]
@@ -2061,15 +2503,24 @@ mod tests {
         let wired = desktop_merge(base.clone(), "/abs/dmem", false);
         assert_eq!(wired["mcpServers"]["dmem"]["command"], "/abs/dmem");
         assert_eq!(wired["mcpServers"]["dmem"]["args"][0], "mcp");
-        assert_eq!(wired["mcpServers"]["other"]["command"], "x", "unrelated server preserved");
-        assert_eq!(wired["globalShortcut"], "Cmd+K", "unrelated top-level key preserved");
+        assert_eq!(
+            wired["mcpServers"]["other"]["command"], "x",
+            "unrelated server preserved"
+        );
+        assert_eq!(
+            wired["globalShortcut"], "Cmd+K",
+            "unrelated top-level key preserved"
+        );
         // idempotent: re-wiring yields exactly one dmem entry
         let again = desktop_merge(wired.clone(), "/abs/dmem", false);
         assert_eq!(again["mcpServers"]["dmem"]["command"], "/abs/dmem");
         // remove drops only dmem, keeps the rest
         let removed = desktop_merge(again, "/abs/dmem", true);
         assert!(removed["mcpServers"].get("dmem").is_none(), "dmem removed");
-        assert_eq!(removed["mcpServers"]["other"]["command"], "x", "other server still there");
+        assert_eq!(
+            removed["mcpServers"]["other"]["command"], "x",
+            "other server still there"
+        );
         assert_eq!(removed["globalShortcut"], "Cmd+K");
         // a malformed (non-object) config becomes a clean object with our entry
         let from_garbage = desktop_merge(serde_json::json!("not an object"), "/abs/dmem", false);
@@ -2084,12 +2535,22 @@ mod tests {
         // a trailing comma (the classic hand-edit slip) must refuse, byte-identical
         let broken = "{ \"permissions\": { \"allow\": [\"Bash(git *)\",] } }";
         std::fs::write(&cfg, broken).unwrap();
-        assert!(!install_into(&cfg, "/path/to/dmem", false, true).unwrap(), "unparseable config refused");
-        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), broken, "refused file untouched");
+        assert!(
+            !install_into(&cfg, "/path/to/dmem", false, true).unwrap(),
+            "unparseable config refused"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&cfg).unwrap(),
+            broken,
+            "refused file untouched"
+        );
         // a valid config is backed up before the rewrite and its keys survive
         std::fs::write(&cfg, r#"{"env":{"KEEP":"1"}}"#).unwrap();
         assert!(install_into(&cfg, "/path/to/dmem", false, true).unwrap());
-        assert!(dir.join("config.json.dmbak").exists(), "backup written before rewrite");
+        assert!(
+            dir.join("config.json.dmbak").exists(),
+            "backup written before rewrite"
+        );
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
         assert_eq!(v["env"]["KEEP"], "1", "unrelated keys preserved");
     }
@@ -2106,11 +2567,21 @@ mod tests {
         let url = "file:///home/u/.config/opencode/plugins/dmem.ts";
         let wired = opencode_merge(base.clone(), "/abs/dmem", url, false);
         assert_eq!(wired["mcp"]["dmem"]["type"], "local");
-        assert_eq!(wired["mcp"]["dmem"]["command"][0], "/abs/dmem", "command is an ARRAY (OpenCode schema)");
+        assert_eq!(
+            wired["mcp"]["dmem"]["command"][0], "/abs/dmem",
+            "command is an ARRAY (OpenCode schema)"
+        );
         assert_eq!(wired["mcp"]["dmem"]["command"][1], "mcp");
         assert_eq!(wired["mcp"]["dmem"]["enabled"], true);
-        assert_eq!(wired["mcp"]["other"]["command"][0], "x", "unrelated server preserved");
-        assert_eq!(wired["plugin"].as_array().unwrap().len(), 3, "our entry appended");
+        assert_eq!(
+            wired["mcp"]["other"]["command"][0], "x",
+            "unrelated server preserved"
+        );
+        assert_eq!(
+            wired["plugin"].as_array().unwrap().len(),
+            3,
+            "our entry appended"
+        );
         assert_eq!(wired["plugin"][2], url);
         assert_eq!(wired["$schema"], "https://opencode.ai/config.json");
         assert_eq!(wired["shell"], "zsh");
@@ -2121,12 +2592,19 @@ mod tests {
         let removed = opencode_merge(again, "/abs/dmem", url, true);
         assert!(removed["mcp"].get("dmem").is_none(), "mcp.dmem removed");
         assert_eq!(removed["mcp"]["other"]["command"][0], "x");
-        assert_eq!(removed["plugin"].as_array().unwrap().len(), 2, "only our plugin entry removed");
+        assert_eq!(
+            removed["plugin"].as_array().unwrap().len(),
+            2,
+            "only our plugin entry removed"
+        );
         // garbage root -> clean wired object; empty plugin array is dropped on remove
         let from_garbage = opencode_merge(serde_json::json!("nope"), "/abs/dmem", url, false);
         assert_eq!(from_garbage["mcp"]["dmem"]["command"][0], "/abs/dmem");
         let bare_removed = opencode_merge(serde_json::json!({}), "/abs/dmem", url, true);
-        assert!(bare_removed.get("plugin").is_none(), "no empty plugin array left behind");
+        assert!(
+            bare_removed.get("plugin").is_none(),
+            "no empty plugin array left behind"
+        );
     }
 
     #[test]
@@ -2135,7 +2613,11 @@ mod tests {
         assert!(!src.contains("__DMEM__"), "placeholder fully substituted");
         assert!(src.contains(r#"const DMEM = "/plain/path/dmem";"#));
         // the hook names the host discovers us by must be present verbatim
-        for needle in ["experimental.chat.system.transform", "chat.message", "session.idle"] {
+        for needle in [
+            "experimental.chat.system.transform",
+            "chat.message",
+            "session.idle",
+        ] {
             assert!(src.contains(needle), "missing hook name {needle}");
         }
         // hostile path characters stay inside the string literal
@@ -2151,12 +2633,18 @@ mod tests {
         let jsonc = dir.join("opencode.jsonc");
         let original = "// my precious comments\n{ \"shell\": \"zsh\" }\n";
         std::fs::write(&jsonc, original).unwrap();
-        let edited = opencode_write_config(&jsonc, "/abs/dmem", "file:///p/dmem.ts", false).unwrap();
+        let edited =
+            opencode_write_config(&jsonc, "/abs/dmem", "file:///p/dmem.ts", false).unwrap();
         assert!(!edited, "JSONC config must be refused");
-        assert_eq!(std::fs::read_to_string(&jsonc).unwrap(), original, "refused file untouched");
+        assert_eq!(
+            std::fs::read_to_string(&jsonc).unwrap(),
+            original,
+            "refused file untouched"
+        );
         // a missing config is created with our entries
         let fresh = dir.join("opencode.json");
-        let edited = opencode_write_config(&fresh, "/abs/dmem", "file:///p/dmem.ts", false).unwrap();
+        let edited =
+            opencode_write_config(&fresh, "/abs/dmem", "file:///p/dmem.ts", false).unwrap();
         assert!(edited);
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&fresh).unwrap()).unwrap();
         assert_eq!(v["mcp"]["dmem"]["command"][0], "/abs/dmem");
@@ -2165,6 +2653,84 @@ mod tests {
         let edited = opencode_write_config(&fresh, "/abs/dmem", "file:///p/dmem.ts", true).unwrap();
         assert!(edited);
         assert!(dir.join("opencode.json.dmbak").exists(), "backup written");
+    }
+
+    #[test]
+    fn file_url_golden_cases() {
+        assert_eq!(
+            file_url("/home/u/.config/opencode/plugin/dmem.ts"),
+            "file:///home/u/.config/opencode/plugin/dmem.ts"
+        );
+        assert_eq!(
+            file_url("/home/u/x y/dmem.ts"),
+            "file:///home/u/x%20y/dmem.ts"
+        );
+        assert_eq!(
+            file_url(r"C:\Users\a\.config\opencode\plugin\dmem.ts"),
+            "file:///C:/Users/a/.config/opencode/plugin/dmem.ts"
+        );
+        assert_eq!(
+            file_url(r"C:\Users\a b\.config\opencode\plugin\dmem.ts"),
+            "file:///C:/Users/a%20b/.config/opencode/plugin/dmem.ts"
+        );
+        assert_eq!(
+            file_url(r"\\server\share\dmem.ts"),
+            "file://server/share/dmem.ts"
+        );
+        // non-ASCII bytes as UTF-8 %XX; % # ? are escaped so they cannot start a query or fragment
+        assert_eq!(
+            file_url("/home/u/café/dmem.ts"),
+            "file:///home/u/caf%C3%A9/dmem.ts"
+        );
+        assert_eq!(
+            file_url("/a%b/c#d?e/dmem.ts"),
+            "file:///a%25b/c%23d%3Fe/dmem.ts"
+        );
+    }
+
+    #[test]
+    fn opencode_merge_windows_url_is_idempotent_and_heals_old_entries() {
+        let win_url = file_url(r"C:\Users\a\.config\opencode\plugin\dmem.ts");
+        let base = serde_json::json!({ "plugin": ["example-auth-plugin@latest"] });
+        // twice: exactly one dmem entry, the unrelated plugin stays
+        let once = opencode_merge(base, "C:\\dm.exe", &win_url, false);
+        let twice = opencode_merge(once, "C:\\dm.exe", &win_url, false);
+        let plugins = twice["plugin"].as_array().unwrap();
+        assert_eq!(
+            plugins.len(),
+            2,
+            "one dmem entry after two runs: {plugins:?}"
+        );
+        assert_eq!(plugins[0], "example-auth-plugin@latest");
+        assert_eq!(plugins[1], win_url);
+
+        // a config holding an OLD bad entry (written by an earlier version) is healed
+        let old = serde_json::json!({
+            "plugin": [
+                "file://C:\\Users\\a\\.config\\opencode\\plugin\\dmem.ts",
+                "example-auth-plugin@latest"
+            ]
+        });
+        let healed = opencode_merge(old, "C:\\dm.exe", &win_url, false);
+        assert_eq!(
+            healed["plugin"],
+            serde_json::json!(["example-auth-plugin@latest", win_url]),
+            "old bad entry replaced by the new one"
+        );
+
+        // remove drops both spellings and leaves unrelated entries
+        let mixed = serde_json::json!({
+            "plugin": [
+                "file://C:\\Users\\a\\.config\\opencode\\plugin\\dmem.ts",
+                "file:///C:/Users/a/.config/opencode/plugin/dmem.ts",
+                "example-auth-plugin@latest"
+            ]
+        });
+        let gone = opencode_merge(mixed, "C:\\dm.exe", &win_url, true);
+        assert_eq!(
+            gone["plugin"],
+            serde_json::json!(["example-auth-plugin@latest"])
+        );
     }
 
     #[test]
@@ -2181,10 +2747,23 @@ mod tests {
 
         assert!(workbuddy_settings_install(&cfg, "/path/to/dmem", true, false).unwrap());
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
-        assert!(v["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"].as_str().unwrap().contains("hook user_prompt_submit"));
-        assert_eq!(v["hooks"]["SessionStart"].as_array().unwrap().len(), 2, "unrelated hook preserved");
-        assert_eq!(v["memory"]["autoMemoryEnabled"], false, "native auto-memory disabled");
-        assert_eq!(v["memory"]["memoryExtraction"], true, "unrelated memory subkey preserved");
+        assert!(v["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("hook user_prompt_submit"));
+        assert_eq!(
+            v["hooks"]["SessionStart"].as_array().unwrap().len(),
+            2,
+            "unrelated hook preserved"
+        );
+        assert_eq!(
+            v["memory"]["autoMemoryEnabled"], false,
+            "native auto-memory disabled"
+        );
+        assert_eq!(
+            v["memory"]["memoryExtraction"], true,
+            "unrelated memory subkey preserved"
+        );
         assert_eq!(v["enabledPlugins"]["dmem@dmem"], true, "MCP plugin enabled");
         assert_eq!(v["theme"], "dark");
         assert!(dir.join("settings.json.dmbak").exists(), "backup written");
@@ -2201,9 +2780,15 @@ mod tests {
         let v3: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
         assert_eq!(v3["hooks"]["SessionStart"].as_array().unwrap().len(), 1);
         assert!(v3["hooks"].get("UserPromptSubmit").is_none());
-        assert!(v3["memory"].get("autoMemoryEnabled").is_none(), "key dropped -> stock default");
+        assert!(
+            v3["memory"].get("autoMemoryEnabled").is_none(),
+            "key dropped -> stock default"
+        );
         assert_eq!(v3["memory"]["memoryExtraction"], true);
-        assert!(v3.get("enabledPlugins").is_none(), "our enable dropped, empty table removed");
+        assert!(
+            v3.get("enabledPlugins").is_none(),
+            "our enable dropped, empty table removed"
+        );
 
         // a CLI home (enable_plugin=false) never grows an enabledPlugins entry
         let cli = dir.join("cli.json");
@@ -2213,7 +2798,11 @@ mod tests {
 
         // a user's OTHER enabled plugin survives install + remove
         let other = dir.join("other.json");
-        std::fs::write(&other, r#"{"enabledPlugins":{"weixinpay@workbuddy-builtin":true}}"#).unwrap();
+        std::fs::write(
+            &other,
+            r#"{"enabledPlugins":{"weixinpay@workbuddy-builtin":true}}"#,
+        )
+        .unwrap();
         assert!(workbuddy_settings_install(&other, "/path/to/dmem", true, false).unwrap());
         assert!(workbuddy_settings_install(&other, "/path/to/dmem", true, true).unwrap());
         let vo: Value = serde_json::from_str(&std::fs::read_to_string(&other).unwrap()).unwrap();
@@ -2240,21 +2829,35 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         let mp = home.join("plugins/marketplaces/dmem");
         workbuddy_write_plugin(&mp, "/abs/dmem").unwrap();
-        let m: Value = serde_json::from_str(&std::fs::read_to_string(mp.join(".codebuddy-plugin/marketplace.json")).unwrap()).unwrap();
+        let m: Value = serde_json::from_str(
+            &std::fs::read_to_string(mp.join(".codebuddy-plugin/marketplace.json")).unwrap(),
+        )
+        .unwrap();
         assert_eq!(m["plugins"][0]["source"], "./plugins/dmem");
-        let p: Value = serde_json::from_str(&std::fs::read_to_string(mp.join("plugins/dmem/.codebuddy-plugin/plugin.json")).unwrap()).unwrap();
+        let p: Value = serde_json::from_str(
+            &std::fs::read_to_string(mp.join("plugins/dmem/.codebuddy-plugin/plugin.json"))
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(p["mcpServers"]["dmem"]["command"], "/abs/dmem");
         assert_eq!(p["mcpServers"]["dmem"]["args"][0], "mcp");
 
         // registration preserves the app's other marketplaces and is idempotent
         let known = home.join("plugins/known_marketplaces.json");
-        std::fs::write(&known, r#"{"workbuddy-builtin":{"type":"directory","autoUpdate":false}}"#).unwrap();
+        std::fs::write(
+            &known,
+            r#"{"workbuddy-builtin":{"type":"directory","autoUpdate":false}}"#,
+        )
+        .unwrap();
         assert!(workbuddy_register_marketplace(&home, &mp, false).unwrap());
         assert!(workbuddy_register_marketplace(&home, &mp, false).unwrap());
         let k: Value = serde_json::from_str(&std::fs::read_to_string(&known).unwrap()).unwrap();
         assert_eq!(k["dmem"]["type"], "directory");
         assert_eq!(k["dmem"]["installLocation"], mp.to_string_lossy().as_ref());
-        assert_eq!(k["workbuddy-builtin"]["type"], "directory", "other marketplace preserved");
+        assert_eq!(
+            k["workbuddy-builtin"]["type"], "directory",
+            "other marketplace preserved"
+        );
         // remove drops only ours
         assert!(workbuddy_register_marketplace(&home, &mp, true).unwrap());
         let k2: Value = serde_json::from_str(&std::fs::read_to_string(&known).unwrap()).unwrap();
@@ -2271,7 +2874,9 @@ mod tests {
         let dir = crate::testutil::tmp_dir("wbm");
         std::fs::create_dir_all(&dir).unwrap();
         // no file yet -> the runtime's default (.mcp.json) is created
-        let p = workbuddy_mcp_install(&dir, "/abs/dmem", false).unwrap().unwrap();
+        let p = workbuddy_mcp_install(&dir, "/abs/dmem", false)
+            .unwrap()
+            .unwrap();
         assert_eq!(p, dir.join(".mcp.json"));
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
         assert_eq!(v["mcpServers"]["dmem"]["command"], "/abs/dmem");
@@ -2279,20 +2884,32 @@ mod tests {
         // an existing bare mcp.json (with another server) is the resolver's pick -> edited in place
         let bare = dir.join("mcp.json");
         std::fs::write(&bare, r#"{"mcpServers":{"other":{"command":"x"}}}"#).unwrap();
-        let p = workbuddy_mcp_install(&dir, "/abs/dmem", false).unwrap().unwrap();
+        let p = workbuddy_mcp_install(&dir, "/abs/dmem", false)
+            .unwrap()
+            .unwrap();
         assert_eq!(p, bare);
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&bare).unwrap()).unwrap();
         assert_eq!(v["mcpServers"]["dmem"]["command"], "/abs/dmem");
-        assert_eq!(v["mcpServers"]["other"]["command"], "x", "unrelated server preserved");
-        assert!(!dir.join(".mcp.json").exists(), "no second MCP file created");
+        assert_eq!(
+            v["mcpServers"]["other"]["command"], "x",
+            "unrelated server preserved"
+        );
+        assert!(
+            !dir.join(".mcp.json").exists(),
+            "no second MCP file created"
+        );
         // remove drops only our entry
-        workbuddy_mcp_install(&dir, "/abs/dmem", true).unwrap().unwrap();
+        workbuddy_mcp_install(&dir, "/abs/dmem", true)
+            .unwrap()
+            .unwrap();
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&bare).unwrap()).unwrap();
         assert!(v["mcpServers"].get("dmem").is_none());
         assert_eq!(v["mcpServers"]["other"]["command"], "x");
         // a JSONC/broken file is refused untouched
         std::fs::write(&bare, "// hi\n{}").unwrap();
-        assert!(workbuddy_mcp_install(&dir, "/abs/dmem", false).unwrap().is_none());
+        assert!(workbuddy_mcp_install(&dir, "/abs/dmem", false)
+            .unwrap()
+            .is_none());
         assert_eq!(std::fs::read_to_string(&bare).unwrap(), "// hi\n{}");
     }
 
@@ -2339,8 +2956,14 @@ mod tests {
         .unwrap();
         install_into(&cfg, "/path/to/dmem", false, true).unwrap();
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
-        assert!(v["hooks"].get("SessionEnd").is_none(), "stale dmem SessionEnd must be cleaned");
-        assert!(v["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"].as_str().unwrap().contains("hook user_prompt_submit"));
+        assert!(
+            v["hooks"].get("SessionEnd").is_none(),
+            "stale dmem SessionEnd must be cleaned"
+        );
+        assert!(v["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("hook user_prompt_submit"));
     }
 
     #[test]
@@ -2423,12 +3046,18 @@ mod tests {
         assert_eq!(ss["type"], "command");
         assert_eq!(ss["command"], "/opt/dmem hook session_start");
         assert_eq!(ss["timeout"], 10);
-        assert_eq!(ss["additionalContextLimit"], CODEX_SESSION_START_CONTEXT_LIMIT);
+        assert_eq!(
+            ss["additionalContextLimit"],
+            CODEX_SESSION_START_CONTEXT_LIMIT
+        );
         let ups = &hooks["hooks"]["UserPromptSubmit"][0]["hooks"][0];
         assert_eq!(ups["type"], "command");
         assert_eq!(ups["command"], "/opt/dmem hook user_prompt_submit");
         assert_eq!(ups["timeout"], 8);
-        assert_eq!(ups["additionalContextLimit"], CODEX_USER_PROMPT_SUBMIT_CONTEXT_LIMIT);
+        assert_eq!(
+            ups["additionalContextLimit"],
+            CODEX_USER_PROMPT_SUBMIT_CONTEXT_LIMIT
+        );
         // The limit exists to keep the whole session-start block in context, so it must clear
         // Codex's 2,500-token default with room for persona + protocol growth.
         assert!(CODEX_SESSION_START_CONTEXT_LIMIT > 2_500);
@@ -2448,14 +3077,19 @@ mod tests {
         assert_eq!(manifest["name"], "dmem");
         assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
         let hooks_rel = manifest["hooks"].as_str().unwrap();
-        assert!(plug.join(hooks_rel).is_file(), "manifest hooks path must resolve inside the plugin");
+        assert!(
+            plug.join(hooks_rel).is_file(),
+            "manifest hooks path must resolve inside the plugin"
+        );
         let _ = std::fs::remove_dir_all(&mp);
     }
 
     #[test]
     fn codex_hooks_shell_quote_the_binary_path() {
         let hooks = codex_hooks("/Users/some one/.local/bin/dmem");
-        let cmd = hooks["hooks"]["SessionStart"][0]["hooks"][0]["command"].as_str().unwrap();
+        let cmd = hooks["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
         assert_eq!(cmd, "'/Users/some one/.local/bin/dmem' hook session_start");
     }
 
@@ -2466,16 +3100,24 @@ mod tests {
         // Cowork resumes per turn; skip `resume` (output not attached), keep startup/clear/compact
         assert_eq!(ss["matcher"], COWORK_SESSION_START_MATCHER);
         for src in ["startup", "clear", "compact"] {
-            assert!(COWORK_SESSION_START_MATCHER.split('|').any(|m| m == src), "{src} must be matched");
+            assert!(
+                COWORK_SESSION_START_MATCHER.split('|').any(|m| m == src),
+                "{src} must be matched"
+            );
         }
-        assert!(!COWORK_SESSION_START_MATCHER.split('|').any(|m| m == "resume"));
+        assert!(!COWORK_SESSION_START_MATCHER
+            .split('|')
+            .any(|m| m == "resume"));
         assert_eq!(ss["hooks"][0]["type"], "command");
         assert_eq!(ss["hooks"][0]["command"], "/opt/dmem hook session_start");
         assert_eq!(ss["hooks"][0]["timeout"], 10);
         let ups = &hooks["hooks"]["UserPromptSubmit"][0];
         assert_eq!(ups["matcher"], "");
         assert_eq!(ups["hooks"][0]["type"], "command");
-        assert_eq!(ups["hooks"][0]["command"], "/opt/dmem hook user_prompt_submit");
+        assert_eq!(
+            ups["hooks"][0]["command"],
+            "/opt/dmem hook user_prompt_submit"
+        );
         assert_eq!(ups["hooks"][0]["timeout"], 8);
         // Claude Code forbids context injection on SessionEnd, and additionalContextLimit is a
         // Codex-only key: neither belongs in a plugin the Claude Code engine loads.
@@ -2487,15 +3129,22 @@ mod tests {
     #[test]
     fn cowork_hooks_shell_quote_the_binary_path() {
         let hooks = cowork_hooks("/Users/some one/.local/bin/dmem");
-        let cmd = hooks["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"].as_str().unwrap();
-        assert_eq!(cmd, "'/Users/some one/.local/bin/dmem' hook user_prompt_submit");
+        let cmd = hooks["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            cmd,
+            "'/Users/some one/.local/bin/dmem' hook user_prompt_submit"
+        );
     }
 
     #[test]
     fn cowork_manifest_is_kebab_and_tracks_crate_version() {
         let m = cowork_manifest();
         assert_eq!(m["name"], COWORK_PLUGIN_NAME);
-        assert!(COWORK_PLUGIN_NAME.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'));
+        assert!(COWORK_PLUGIN_NAME
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'));
         assert_eq!(m["version"], env!("CARGO_PKG_VERSION"));
         assert!(m["author"]["name"].is_string());
         // default hooks/ discovery, and no bundled MCP server (would duplicate the desktop entry)
@@ -2511,8 +3160,14 @@ mod tests {
         let manifest = read_json(&plug.join(".claude-plugin/plugin.json"));
         assert_eq!(manifest["name"], COWORK_PLUGIN_NAME);
         let hooks = read_json(&plug.join("hooks/hooks.json"));
-        assert_eq!(hooks["hooks"]["SessionStart"][0]["hooks"][0]["command"], "/opt/dmem hook session_start");
-        assert!(!plug.join(".mcp.json").exists(), "plugin must not bundle a second dmem MCP server");
+        assert_eq!(
+            hooks["hooks"]["SessionStart"][0]["hooks"][0]["command"],
+            "/opt/dmem hook session_start"
+        );
+        assert!(
+            !plug.join(".mcp.json").exists(),
+            "plugin must not bundle a second dmem MCP server"
+        );
         assert_eq!(zip, root.join("dmem-cowork.plugin"));
         assert!(zip.is_file());
         let _ = std::fs::remove_dir_all(&root);
@@ -2528,7 +3183,10 @@ mod tests {
         cowork_write_plugin(&root, "/opt/dmem").unwrap();
         let second = std::fs::read(&zip).unwrap();
         assert_eq!(first, second, "re-run must produce byte-identical zip");
-        assert!(!stray.exists(), "tree is rebuilt from scratch; stray files do not survive");
+        assert!(
+            !stray.exists(),
+            "tree is rebuilt from scratch; stray files do not survive"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2572,7 +3230,11 @@ mod tests {
         assert_eq!(le16(&z, eocd + 10), 2, "entries total");
         let cd_size = le32(&z, eocd + 12) as usize;
         let cd_off = le32(&z, eocd + 16) as usize;
-        assert_eq!(cd_off + cd_size, eocd, "central dir runs right up to the EOCD");
+        assert_eq!(
+            cd_off + cd_size,
+            eocd,
+            "central dir runs right up to the EOCD"
+        );
         // first local header at 0, stored, crc + sizes + name
         assert_eq!(le32(&z, 0), 0x0403_4b50);
         assert_eq!(le16(&z, 8), 0, "method stored");
@@ -2601,13 +3263,24 @@ mod tests {
     /// silently elsewhere so CI runners without it still pass.
     #[test]
     fn stored_zip_passes_system_unzip_when_available() {
-        if std::process::Command::new("unzip").arg("-v").output().is_err() {
+        if std::process::Command::new("unzip")
+            .arg("-v")
+            .output()
+            .is_err()
+        {
             return;
         }
         let root = scratch("cowork-unzip");
         let zip = cowork_write_plugin(&root, "/opt/dmem").unwrap();
-        let out = std::process::Command::new("unzip").args(["-t", zip.to_str().unwrap()]).output().unwrap();
-        assert!(out.status.success(), "unzip -t failed: {}", String::from_utf8_lossy(&out.stdout));
+        let out = std::process::Command::new("unzip")
+            .args(["-t", zip.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "unzip -t failed: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
         let listing = String::from_utf8_lossy(&out.stdout);
         assert!(listing.contains(".claude-plugin/plugin.json"));
         assert!(listing.contains("hooks/hooks.json"));
@@ -2617,20 +3290,42 @@ mod tests {
     #[test]
     fn cowork_registry_merge_adds_user_scoped_entry_keeps_others_and_installed_at() {
         let existing = json!({"version": 2, "plugins": {"other@mkt": [{"scope": "user", "installPath": "/x"}]}});
-        let v = cowork_registry_merge(existing, "/ws/cowork_plugins/dmem-cowork", false, "2026-09-09T00:00:00Z");
+        let v = cowork_registry_merge(
+            existing,
+            "/ws/cowork_plugins/dmem-cowork",
+            false,
+            "2026-09-09T00:00:00Z",
+        );
         assert_eq!(v["version"], 2);
-        assert_eq!(v["plugins"]["other@mkt"][0]["installPath"], "/x", "other plugins preserved");
+        assert_eq!(
+            v["plugins"]["other@mkt"][0]["installPath"], "/x",
+            "other plugins preserved"
+        );
         let e = &v["plugins"][COWORK_PLUGIN_ID][0];
-        assert_eq!(e["scope"], "user", "Cowork loads non-project plugins only with scope user");
+        assert_eq!(
+            e["scope"], "user",
+            "Cowork loads non-project plugins only with scope user"
+        );
         assert_eq!(e["installPath"], "/ws/cowork_plugins/dmem-cowork");
         assert_eq!(e["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(e["installedAt"], "2026-09-09T00:00:00Z");
         assert_eq!(e["lastUpdated"], "2026-09-09T00:00:00Z");
         // re-run later: installedAt sticks, lastUpdated moves, still exactly one entry
-        let v2 = cowork_registry_merge(v, "/ws/cowork_plugins/dmem-cowork", false, "2026-09-10T00:00:00Z");
+        let v2 = cowork_registry_merge(
+            v,
+            "/ws/cowork_plugins/dmem-cowork",
+            false,
+            "2026-09-10T00:00:00Z",
+        );
         assert_eq!(v2["plugins"][COWORK_PLUGIN_ID].as_array().unwrap().len(), 1);
-        assert_eq!(v2["plugins"][COWORK_PLUGIN_ID][0]["installedAt"], "2026-09-09T00:00:00Z");
-        assert_eq!(v2["plugins"][COWORK_PLUGIN_ID][0]["lastUpdated"], "2026-09-10T00:00:00Z");
+        assert_eq!(
+            v2["plugins"][COWORK_PLUGIN_ID][0]["installedAt"],
+            "2026-09-09T00:00:00Z"
+        );
+        assert_eq!(
+            v2["plugins"][COWORK_PLUGIN_ID][0]["lastUpdated"],
+            "2026-09-10T00:00:00Z"
+        );
         // remove drops only ours
         let v3 = cowork_registry_merge(v2, "", true, "2026-09-11T00:00:00Z");
         assert!(v3["plugins"].get(COWORK_PLUGIN_ID).is_none());
@@ -2652,7 +3347,10 @@ mod tests {
         assert!(v2["enabledPlugins"].get(COWORK_PLUGIN_ID).is_none());
         assert_eq!(v2["enabledPlugins"]["other@mkt"], true);
         assert_eq!(v2["someAppKey"]["a"], 1);
-        assert_eq!(cowork_settings_merge(json!(null), false)["enabledPlugins"][COWORK_PLUGIN_ID], true);
+        assert_eq!(
+            cowork_settings_merge(json!(null), false)["enabledPlugins"][COWORK_PLUGIN_ID],
+            true
+        );
     }
 
     #[test]
@@ -2663,23 +3361,51 @@ mod tests {
         let plug = ws.join("cowork_plugins").join(COWORK_PLUGIN_NAME);
         assert!(plug.join(".claude-plugin/plugin.json").is_file());
         let hooks = read_json(&plug.join("hooks/hooks.json"));
-        assert_eq!(hooks["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"], "/opt/dmem hook user_prompt_submit");
+        assert_eq!(
+            hooks["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"],
+            "/opt/dmem hook user_prompt_submit"
+        );
         let reg = read_json(&ws.join("cowork_plugins/installed_plugins.json"));
         let e = &reg["plugins"][COWORK_PLUGIN_ID][0];
-        assert_eq!(e["installPath"], plug.to_string_lossy().as_ref(), "install path is inside cowork_plugins/");
-        assert!(e["installPath"].as_str().unwrap().starts_with(ws.join("cowork_plugins").to_string_lossy().as_ref()));
+        assert_eq!(
+            e["installPath"],
+            plug.to_string_lossy().as_ref(),
+            "install path is inside cowork_plugins/"
+        );
+        assert!(e["installPath"]
+            .as_str()
+            .unwrap()
+            .starts_with(ws.join("cowork_plugins").to_string_lossy().as_ref()));
         let set = read_json(&ws.join("cowork_settings.json"));
         assert_eq!(set["keep"], true, "app's own settings keys preserved");
         assert_eq!(set["enabledPlugins"][COWORK_PLUGIN_ID], true);
-        assert!(ws.join("cowork_settings.json.dmbak").is_file(), "existing app file backed up");
+        assert!(
+            ws.join("cowork_settings.json.dmbak").is_file(),
+            "existing app file backed up"
+        );
         // idempotent
         assert!(cowork_local_install(&ws, "/opt/dmem", false).unwrap());
-        assert_eq!(read_json(&ws.join("cowork_plugins/installed_plugins.json"))["plugins"][COWORK_PLUGIN_ID].as_array().unwrap().len(), 1);
+        assert_eq!(
+            read_json(&ws.join("cowork_plugins/installed_plugins.json"))["plugins"]
+                [COWORK_PLUGIN_ID]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
         // remove
         assert!(cowork_local_install(&ws, "/opt/dmem", true).unwrap());
         assert!(!plug.exists());
-        assert!(read_json(&ws.join("cowork_plugins/installed_plugins.json"))["plugins"].get(COWORK_PLUGIN_ID).is_none());
-        assert!(read_json(&ws.join("cowork_settings.json"))["enabledPlugins"].get(COWORK_PLUGIN_ID).is_none());
+        assert!(
+            read_json(&ws.join("cowork_plugins/installed_plugins.json"))["plugins"]
+                .get(COWORK_PLUGIN_ID)
+                .is_none()
+        );
+        assert!(
+            read_json(&ws.join("cowork_settings.json"))["enabledPlugins"]
+                .get(COWORK_PLUGIN_ID)
+                .is_none()
+        );
         assert_eq!(read_json(&ws.join("cowork_settings.json"))["keep"], true);
         let _ = std::fs::remove_dir_all(&ws);
     }
@@ -2688,9 +3414,19 @@ mod tests {
     fn cowork_local_install_refuses_unparseable_app_files() {
         let ws = scratch("cowork-badjson");
         std::fs::write(ws.join("cowork_settings.json"), "{not json").unwrap();
-        assert!(!cowork_local_install(&ws, "/opt/dmem", false).unwrap(), "must report nothing changed");
-        assert!(!ws.join("cowork_plugins").exists(), "no tree written when refusing");
-        assert_eq!(std::fs::read_to_string(ws.join("cowork_settings.json")).unwrap(), "{not json", "app file untouched");
+        assert!(
+            !cowork_local_install(&ws, "/opt/dmem", false).unwrap(),
+            "must report nothing changed"
+        );
+        assert!(
+            !ws.join("cowork_plugins").exists(),
+            "no tree written when refusing"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.join("cowork_settings.json")).unwrap(),
+            "{not json",
+            "app file untouched"
+        );
         let _ = std::fs::remove_dir_all(&ws);
     }
 
@@ -2721,26 +3457,38 @@ mod tests {
         let f = dir.join("shell-hooks-allowlist.json");
         std::fs::write(&f, r#"{"approvals": [{"command": "other"},]}"#).unwrap();
         assert!(hermes_allowlist_at(&f, "/opt/dmem hook x", false).is_err());
-        assert_eq!(std::fs::read_to_string(&f).unwrap(), r#"{"approvals": [{"command": "other"},]}"#);
+        assert_eq!(
+            std::fs::read_to_string(&f).unwrap(),
+            r#"{"approvals": [{"command": "other"},]}"#
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn yaml_quote_leaves_block_scalar_text_alone() {
         let y = "prompt: |\n  Reply: no\n  - yes\nmode: off\n";
-        assert_eq!(yaml_quote_pyyaml_unsafe(y), "prompt: |\n  Reply: no\n  - yes\nmode: 'off'\n");
+        assert_eq!(
+            yaml_quote_pyyaml_unsafe(y),
+            "prompt: |\n  Reply: no\n  - yes\nmode: 'off'\n"
+        );
     }
 
     #[test]
     fn yaml_quote_keeps_sibling_keys_of_a_list_item_after_a_block_scalar() {
         let y = "hooks:\n- command: |\n    a: no\n    b\n  mode: off\n";
-        assert_eq!(yaml_quote_pyyaml_unsafe(y), "hooks:\n- command: |\n    a: no\n    b\n  mode: 'off'\n");
+        assert_eq!(
+            yaml_quote_pyyaml_unsafe(y),
+            "hooks:\n- command: |\n    a: no\n    b\n  mode: 'off'\n"
+        );
     }
 
     #[test]
     fn yaml_quote_protects_base60_and_underscore_strings() {
         let y = "at: 22:00\nid: 1_000\nn: 5\nurl: http://x:80\n";
-        assert_eq!(yaml_quote_pyyaml_unsafe(y), "at: '22:00'\nid: '1_000'\nn: 5\nurl: http://x:80\n");
+        assert_eq!(
+            yaml_quote_pyyaml_unsafe(y),
+            "at: '22:00'\nid: '1_000'\nn: 5\nurl: http://x:80\n"
+        );
     }
 
     #[test]
@@ -2751,17 +3499,34 @@ mod tests {
         backup_once(&f);
         std::fs::write(&f, "rewritten").unwrap();
         backup_once(&f);
-        assert_eq!(std::fs::read_to_string(dir.join("c.json.dmbak")).unwrap(), "original");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("c.json.dmbak")).unwrap(),
+            "original"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn hermes_null_sections_are_filled_not_skipped() {
-        let mut root: serde_yaml_ng::Mapping = serde_yaml_ng::from_str("mcp_servers:\nplugins:\n  enabled:\n").unwrap();
-        yaml_mapping_slot(&mut root, "mcp_servers").unwrap().insert("dmem".into(), "x".into());
+        let mut root: serde_yaml_ng::Mapping =
+            serde_yaml_ng::from_str("mcp_servers:\nplugins:\n  enabled:\n").unwrap();
+        yaml_mapping_slot(&mut root, "mcp_servers")
+            .unwrap()
+            .insert("dmem".into(), "x".into());
         hermes_toggle_plugin_enabled(&mut root, false).unwrap();
-        assert!(root.get("mcp_servers").unwrap().as_mapping().unwrap().contains_key("dmem"));
-        let en = root.get("plugins").unwrap().get("enabled").unwrap().as_sequence().unwrap();
+        assert!(root
+            .get("mcp_servers")
+            .unwrap()
+            .as_mapping()
+            .unwrap()
+            .contains_key("dmem"));
+        let en = root
+            .get("plugins")
+            .unwrap()
+            .get("enabled")
+            .unwrap()
+            .as_sequence()
+            .unwrap();
         assert_eq!(en.len(), 1);
         let mut bad: serde_yaml_ng::Mapping = serde_yaml_ng::from_str("hooks: [a]\n").unwrap();
         assert!(yaml_mapping_slot(&mut bad, "hooks").is_err());
@@ -2769,7 +3534,9 @@ mod tests {
 
     #[test]
     fn ensure_table_keeps_inline_table_entries() {
-        let mut doc: toml_edit::DocumentMut = "mcp_servers = { foo = { command = \"x\" } }\n".parse().unwrap();
+        let mut doc: toml_edit::DocumentMut = "mcp_servers = { foo = { command = \"x\" } }\n"
+            .parse()
+            .unwrap();
         ensure_table(&mut doc, "mcp_servers");
         assert_eq!(doc["mcp_servers"]["foo"]["command"].as_str(), Some("x"));
         ensure_table(&mut doc, "plugins");
@@ -2783,7 +3550,11 @@ mod tests {
         std::fs::write(&f, "old").unwrap();
         write_atomic(&f, "new").unwrap();
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "new");
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temp file left behind");
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            1,
+            "no temp file left behind"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2795,7 +3566,10 @@ mod tests {
         for ev in ["SessionStart", "UserPromptSubmit", "PreToolUse"] {
             assert_eq!(root["hooks"][ev].as_array().unwrap().len(), 1, "{ev}");
         }
-        assert!(!is_dm_hook_cmd("other-tool hook session_start", "/usr/local/bin/dmem"));
+        assert!(!is_dm_hook_cmd(
+            "other-tool hook session_start",
+            "/usr/local/bin/dmem"
+        ));
         merge_dm_hooks(&mut root, "/opt/dmem", true, true);
         assert!(root["hooks"].as_object().unwrap().is_empty());
     }

@@ -23,6 +23,11 @@ pub struct Identity {
     pub scope_read: Option<Vec<String>>,
     pub scope_write: Option<String>,
     pub adapter: bool,
+    /// `no_global` (#39): reads drop the global scope '' and show only the token's own scopes.
+    /// Set at mint time by the operator; false for every existing token.
+    pub no_global: bool,
+    /// #40/#41: set only on a child token, the parent's token hash; the rate limiter charges it.
+    pub parent_hash: Option<String>,
 }
 
 impl Identity {
@@ -51,6 +56,38 @@ pub struct TenantRow {
     /// Tenant policy: writes by full-tenant tokens must name their scope (`X-DM-Write-Scope`).
     pub require_explicit_write_scope: bool,
 }
+
+/// A live child token as the admin listing shows it (#40): never its token or full hash, only an
+/// 8-hex prefix of the hash.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ChildRow {
+    pub tenant: String,
+    pub parent_label: String,
+    pub prefix: String,
+    pub scope_read: Vec<String>,
+    pub scope_write: Option<String>,
+    pub expires_ms: i64,
+}
+
+/// #40: a child is live strictly before its own deadline (expires_ms == now is already dead).
+fn child_alive(expires_ms: i64, now_ms: i64) -> bool {
+    expires_ms > now_ms
+}
+
+/// A refusal of a child-token mint (#40), with the HTTP status the route answers with.
+#[derive(Debug)]
+pub struct ChildRefusal {
+    pub status: u16,
+    pub msg: String,
+}
+
+impl std::fmt::Display for ChildRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+
+impl std::error::Error for ChildRefusal {}
 
 fn to_hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
@@ -124,7 +161,21 @@ impl Iam {
                 created_ms INTEGER NOT NULL,
                 last_used_ms INTEGER,
                 revoked INTEGER NOT NULL DEFAULT 0,
-                agent TEXT);",
+                agent TEXT);
+             -- #40 child tokens live apart from `tokens`: a pre-#40 binary never reads this table,
+             -- so after a downgrade a child fails closed instead of living on with no expiry.
+             CREATE TABLE IF NOT EXISTS child_tokens(
+                token_hash TEXT PRIMARY KEY,
+                parent_hash TEXT NOT NULL,
+                tenant TEXT NOT NULL,
+                agent TEXT,
+                scope_read TEXT NOT NULL,
+                scope_write TEXT,
+                no_global INTEGER NOT NULL DEFAULT 0,
+                label TEXT NOT NULL DEFAULT '',
+                created_ms INTEGER NOT NULL,
+                expires_ms INTEGER NOT NULL);
+             CREATE INDEX IF NOT EXISTS child_tokens_parent ON child_tokens(parent_hash);",
         )?;
         // Idempotent migration for a pre-agent iam.db: the fresh CREATE TABLE above already
         // carries `agent`; an existing tokens table gets the column added here. Nullable, so
@@ -150,6 +201,15 @@ impl Iam {
                  ALTER TABLE tokens ADD COLUMN scope_write TEXT;
                  ALTER TABLE tokens ADD COLUMN adapter INTEGER NOT NULL DEFAULT 0;",
             )?;
+        }
+        // `no_global` (#39), same idempotent pattern; zero default keeps every token's reads as they were.
+        let has_no_global: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('tokens') WHERE name='no_global'",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_no_global == 0 {
+            conn.execute_batch("ALTER TABLE tokens ADD COLUMN no_global INTEGER NOT NULL DEFAULT 0")?;
         }
         // Tenant write-scope policy (0.3.7), same idempotent pattern. Zero default: every
         // existing tenant keeps its old behaviour until an admin turns the policy on. An older
@@ -333,28 +393,45 @@ impl Iam {
         Ok(Some(token))
     }
 
-    /// Resolve a presented token to an identity (None = unknown/revoked/suspended). Read-only: it
-    /// does NOT write last_used_ms. The server resolves on EVERY request, and a per-request UPDATE
-    /// serializes all auth on the IAM write lock; the timestamp is not surfaced anywhere, so it is
-    /// not worth that contention. (The column stays for schema compatibility.)
+    /// Stamp a live token's `last_used_ms` (#41). The server calls this at most once a minute per
+    /// token, after the token passed auth and the rate check; a revoked token matches no row.
+    pub(crate) fn touch_last_used(&self, token_hash: &str, now_ms: i64) -> Result<usize> {
+        Ok(self.conn.execute(
+            "UPDATE tokens SET last_used_ms=?2 WHERE token_hash=?1 AND revoked=0",
+            params![token_hash, now_ms],
+        )?)
+    }
+
+    /// The stored `last_used_ms` of a token (test read-back).
+    #[cfg(test)]
+    pub(crate) fn last_used_ms(&self, token: &str) -> Option<i64> {
+        self.conn
+            .query_row(
+                "SELECT last_used_ms FROM tokens WHERE token_hash=?1",
+                params![sha256_hex(token)],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .ok()
+            .flatten()
+    }
+
+    /// Resolve a presented token to an identity (None = unknown/revoked/suspended). Read-only: the
+    /// server resolves on every request, so it does not write here. `last_used_ms` is stamped
+    /// by `touch_last_used`, at most once a minute per token, after this check passes.
     pub fn resolve(&self, token: &str) -> Option<Identity> {
         let h = sha256_hex(token);
-        let (tenant, is_admin, agent, scope_read_json, scope_write, adapter): (
-            Option<String>,
-            i64,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            i64,
-        ) = self
+        let row: Option<(Option<String>, i64, Option<String>, Option<String>, Option<String>, i64, i64)> = self
             .conn
             .query_row(
-                "SELECT tenant, is_admin, agent, scope_read, scope_write, adapter \
+                "SELECT tenant, is_admin, agent, scope_read, scope_write, adapter, no_global \
                  FROM tokens WHERE token_hash=?1 AND revoked=0",
                 params![h],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
             )
-            .ok()?;
+            .ok();
+        let Some((tenant, is_admin, agent, scope_read_json, scope_write, adapter, no_global)) = row else {
+            return self.resolve_child(&h);
+        };
         // Malformed stored JSON degrades to an EMPTY grant set (global only), never to full
         // tenant - a corrupt row must fail closed.
         let scope_read: Option<Vec<String>> =
@@ -372,7 +449,7 @@ impl Iam {
                 return None;
             }
         }
-        Some(Identity { tenant, is_admin: is_admin != 0, agent, scope_read, scope_write, adapter: adapter != 0 })
+        Some(Identity { tenant, is_admin: is_admin != 0, agent, scope_read, scope_write, adapter: adapter != 0, no_global: no_global != 0, parent_hash: None })
     }
 
     /// Mint a scope-bound (or adapter) member token for an existing-or-new tenant.
@@ -391,9 +468,18 @@ impl Iam {
         scope_write: Option<&str>,
         adapter: bool,
         adapter_uncapped: bool,
+        no_global: bool,
     ) -> Result<String> {
         if adapter && scope_read.is_empty() && !adapter_uncapped {
             return Err(crate::tools::Refusal::new("an adapter token needs scope_read (its cap); pass adapter_uncapped for an uncapped adapter").into());
+        }
+        // no_global drops the global scope from a read set; with no read set (full tenant) there is nothing to drop
+        if no_global && scope_read.is_empty() {
+            return Err(crate::tools::Refusal::new("no_global needs scope_read: it keeps only the token's own scopes").into());
+        }
+        // a global write (scope '') lands in the global scope, which a no_global token cannot read back
+        if no_global && scope_write == Some("") {
+            return Err(crate::tools::Refusal::new("no_global cannot write the global scope: it could not read those rows back").into());
         }
         let t = crate::config::canonical_tenant(tenant);
         let agent = agent.and_then(crate::config::canonical_agent);
@@ -414,8 +500,8 @@ impl Iam {
             Some(serde_json::to_string(scope_read)?)
         };
         self.conn.execute(
-            "INSERT INTO tokens(token_hash,tenant,is_admin,label,created_ms,agent,scope_read,scope_write,adapter) \
-             VALUES(?1,?2,0,?3,?4,?5,?6,?7,?8)",
+            "INSERT INTO tokens(token_hash,tenant,is_admin,label,created_ms,agent,scope_read,scope_write,adapter,no_global) \
+             VALUES(?1,?2,0,?3,?4,?5,?6,?7,?8,?9)",
             params![
                 sha256_hex(&token),
                 t,
@@ -424,10 +510,183 @@ impl Iam {
                 agent,
                 scope_read_json,
                 scope_write,
-                adapter as i64
+                adapter as i64,
+                no_global as i64
             ],
         )?;
         Ok(token)
+    }
+
+    /// #40: a child token of the adapter `parent_token`, without the no_global narrowing.
+    pub fn mint_child_token(
+        &self,
+        parent_token: &str,
+        scope_read: &[String],
+        scope_write: Option<&str>,
+        ttl_secs: u64,
+        label: &str,
+    ) -> Result<(String, i64)> {
+        self.mint_child(parent_token, scope_read, scope_write, ttl_secs, label, false)
+    }
+
+    /// #40: mint a child token of the adapter `parent_token` (returned with its expires_ms, once).
+    /// Only a live adapter row in `tokens` mints; the child takes tenant, agent and no_global from
+    /// the parent, and its scopes must sit inside the parent's cap (when capped). Each refusal is a
+    /// `ChildRefusal` carrying its HTTP status. `no_global` narrows the child (never widens).
+    pub fn mint_child(
+        &self,
+        parent_token: &str,
+        scope_read: &[String],
+        scope_write: Option<&str>,
+        ttl_secs: u64,
+        label: &str,
+        no_global: bool,
+    ) -> Result<(String, i64)> {
+        let refuse = |status: u16, msg: &str| -> anyhow::Error { ChildRefusal { status, msg: msg.to_string() }.into() };
+        let parent = self.resolve(parent_token).ok_or_else(|| refuse(401, "invalid or missing bearer token"))?;
+        let ph = sha256_hex(parent_token);
+        // A child is never a `tokens` row, so a child cannot mint one (403 here, not a match).
+        let parent_label: String = self
+            .conn
+            .query_row(
+                "SELECT label FROM tokens WHERE token_hash=?1 AND adapter=1 AND is_admin=0 AND revoked=0",
+                params![ph],
+                |r| r.get(0),
+            )
+            .map_err(|_| refuse(403, "only an adapter token mints child tokens"))?;
+        let tenant = parent.tenant.clone().ok_or_else(|| refuse(403, "only an adapter token mints child tokens"))?;
+        if !(1..=86_400).contains(&ttl_secs) {
+            return Err(refuse(400, "ttl_secs must be 1 to 86400"));
+        }
+        let mut read: Vec<String> = Vec::new();
+        for s in scope_read {
+            if s.is_empty() || !crate::entry::valid_write_scope(s) {
+                return Err(refuse(400, "scope_read takes printable, non-empty scopes (never the global scope)"));
+            }
+            if !read.contains(s) {
+                read.push(s.clone());
+            }
+        }
+        if read.is_empty() || read.len() > 64 {
+            return Err(refuse(400, "scope_read takes 1 to 64 scopes"));
+        }
+        if let Some(w) = scope_write {
+            if w.is_empty() || !crate::entry::valid_write_scope(w) {
+                return Err(refuse(400, "scope_write must be one printable scope (never the global scope)"));
+            }
+            if !read.iter().any(|s| s == w) {
+                return Err(refuse(403, "scope_write must be one of the child's scope_read"));
+            }
+        }
+        // a capped parent: every read and the write sit inside its cap (uncapped = None, any scope)
+        if let Some(cap) = parent.scope_read.as_ref() {
+            let outside = read.iter().any(|s| !cap.contains(s)) || scope_write.is_some_and(|w| !cap.iter().any(|c| c == w));
+            if outside {
+                return Err(refuse(403, "a child token stays inside its parent's scope cap"));
+            }
+        }
+        let now = crate::entry::now_ms();
+        let expires_ms = now
+            .checked_add(ttl_secs as i64 * 1000)
+            .ok_or_else(|| refuse(400, "ttl_secs is out of range"))?;
+        let token = gen_token()?;
+        let child_label = if label.is_empty() { format!("child:{parent_label}") } else { label.to_string() };
+        let read_json = serde_json::to_string(&read)?;
+        // One write transaction: prune, count and insert, so parallel mints cannot pass the cap.
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res = (|| -> Result<()> {
+            self.conn.execute("DELETE FROM child_tokens WHERE expires_ms < ?1", params![now - 86_400_000])?;
+            let live: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM child_tokens WHERE parent_hash=?1 AND expires_ms > ?2",
+                params![ph, now],
+                |r| r.get(0),
+            )?;
+            if live >= 256 {
+                return Err(refuse(429, "this parent already has 256 live child tokens"));
+            }
+            self.conn.execute(
+                "INSERT INTO child_tokens(token_hash,parent_hash,tenant,agent,scope_read,scope_write,no_global,label,created_ms,expires_ms) \
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                params![
+                    sha256_hex(&token),
+                    ph,
+                    tenant,
+                    parent.agent,
+                    read_json,
+                    scope_write,
+                    (parent.no_global || no_global) as i64,
+                    child_label,
+                    now,
+                    expires_ms
+                ],
+            )?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                if let Err(e) = self.conn.execute_batch("COMMIT") {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                    return Err(e.into());
+                }
+                Ok((token, expires_ms))
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+
+    /// A child token's identity, or None. Live only while its own expires_ms is ahead, AND its
+    /// parent is a live `tokens` row (revoke, direct revoke, tenant suspend and rotation all end
+    /// the children), AND its tenant is active.
+    fn resolve_child(&self, h: &str) -> Option<Identity> {
+        let (parent, tenant, agent, scope_read_json, scope_write, no_global, expires_ms): (
+            String,
+            String,
+            Option<String>,
+            String,
+            Option<String>,
+            i64,
+            i64,
+        ) = self
+            .conn
+            .query_row(
+                "SELECT parent_hash, tenant, agent, scope_read, scope_write, no_global, expires_ms \
+                 FROM child_tokens WHERE token_hash=?1",
+                params![h],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+            )
+            .ok()?;
+        if !child_alive(expires_ms, crate::entry::now_ms()) {
+            return None;
+        }
+        let parent_live: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM tokens WHERE token_hash=?1 AND revoked=0", params![parent], |r| r.get(0))
+            .unwrap_or(0);
+        if parent_live == 0 {
+            return None;
+        }
+        let active: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM tenants WHERE tenant=?1 AND status='active'", params![tenant], |r| r.get(0))
+            .unwrap_or(0);
+        if active == 0 {
+            return None;
+        }
+        // Malformed stored JSON degrades to an empty grant set, as for a tokens row (fail closed).
+        let scope_read: Vec<String> = serde_json::from_str(&scope_read_json).unwrap_or_default();
+        Some(Identity {
+            tenant: Some(tenant),
+            is_admin: false,
+            agent,
+            scope_read: Some(scope_read),
+            scope_write,
+            adapter: false,
+            no_global: no_global != 0,
+            parent_hash: Some(parent),
+        })
     }
 
     /// Create the tenant if absent and issue a new member token (returned in plaintext once).
@@ -453,16 +712,19 @@ impl Iam {
     /// One row per tenant: status, live-token count, the comma-joined distinct agent labels of
     /// its live tokens (empty = agent-less only), and its explicit-write-scope policy.
     pub fn list(&self) -> Result<Vec<TenantRow>> {
+        let now = crate::entry::now_ms();
         let mut stmt = self.conn.prepare(
             "SELECT t.tenant, t.status, \
-             (SELECT COUNT(*) FROM tokens k WHERE k.tenant=t.tenant AND k.revoked=0), \
+             (SELECT COUNT(*) FROM tokens k WHERE k.tenant=t.tenant AND k.revoked=0) \
+             + (SELECT COUNT(*) FROM child_tokens c JOIN tokens p ON p.token_hash=c.parent_hash \
+                WHERE c.tenant=t.tenant AND c.expires_ms > ?1 AND p.revoked=0), \
              (SELECT COALESCE(GROUP_CONCAT(DISTINCT k2.agent), '') FROM tokens k2 \
               WHERE k2.tenant=t.tenant AND k2.revoked=0 AND k2.agent IS NOT NULL), \
              t.require_explicit_write_scope \
              FROM tenants t ORDER BY t.tenant",
         )?;
         let rows = stmt
-            .query_map([], |r| {
+            .query_map(params![now], |r| {
                 Ok(TenantRow {
                     tenant: r.get(0)?,
                     status: r.get(1)?,
@@ -476,8 +738,37 @@ impl Iam {
         Ok(rows)
     }
 
+    /// The live child tokens (#40): unexpired, with a live parent and an active tenant, as
+    /// `resolve` would accept them. The hash is cut to its 8-hex prefix here, never returned whole.
+    pub fn list_children(&self) -> Result<Vec<ChildRow>> {
+        let now = crate::entry::now_ms();
+        let mut stmt = self.conn.prepare(
+            "SELECT c.tenant, p.label, c.token_hash, c.scope_read, c.scope_write, c.expires_ms \
+             FROM child_tokens c JOIN tokens p ON p.token_hash=c.parent_hash \
+             JOIN tenants t ON t.tenant=c.tenant \
+             WHERE c.expires_ms > ?1 AND p.revoked=0 AND t.status='active' \
+             ORDER BY c.tenant, c.expires_ms",
+        )?;
+        let rows = stmt
+            .query_map(params![now], |r| {
+                let hash: String = r.get(2)?;
+                let scope_read: String = r.get(3)?;
+                Ok(ChildRow {
+                    tenant: r.get(0)?,
+                    parent_label: r.get(1)?,
+                    prefix: hash.chars().take(8).collect(),
+                    scope_read: serde_json::from_str(&scope_read).unwrap_or_default(),
+                    scope_write: r.get(4)?,
+                    expires_ms: r.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     /// Revoke a single token (by its plaintext), or all live tokens of a tenant. Count revoked.
     pub fn revoke(&self, token_or_tenant: &str) -> Result<usize> {
+        let h = sha256_hex(token_or_tenant);
         let n = self
             .conn
             // An explicitly revoked env admin row (even one a rotation already revoked) is relabelled
@@ -485,13 +776,22 @@ impl Iam {
             .execute(
                 "UPDATE tokens SET revoked=1, label=CASE WHEN label IN ('env','env-rotated') THEN 'env-revoked' ELSE label END \
                  WHERE token_hash=?1 AND (revoked=0 OR (is_admin=1 AND label IN ('env','env-rotated')))",
-                params![sha256_hex(token_or_tenant)],
+                params![h],
             )?;
         if n > 0 {
+            // Tidy-up only: resolve() already refuses a child whose parent row is revoked (#40).
+            self.conn.execute("DELETE FROM child_tokens WHERE parent_hash=?1", params![h])?;
             return Ok(n);
         }
+        // A child token revokes by its own plaintext (#40).
+        let c = self.conn.execute("DELETE FROM child_tokens WHERE token_hash=?1", params![h])?;
+        if c > 0 {
+            return Ok(c);
+        }
         let t = crate::config::canonical_tenant(token_or_tenant);
-        Ok(self.conn.execute("UPDATE tokens SET revoked=1 WHERE tenant=?1 AND revoked=0", params![t])?)
+        let n = self.conn.execute("UPDATE tokens SET revoked=1 WHERE tenant=?1 AND revoked=0", params![t])?;
+        self.conn.execute("DELETE FROM child_tokens WHERE tenant=?1", params![t])?;
+        Ok(n)
     }
 
     /// Suspend a tenant and revoke its tokens (memory data is left on disk).
@@ -539,6 +839,20 @@ impl Iam {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn touch_last_used_stamps_a_live_token_and_not_a_revoked_one() {
+        let dir = crate::testutil::tmp_path("touchlu");
+        std::fs::create_dir_all(&dir).unwrap();
+        let iam = Iam::open_at(&dir.join("iam.db")).unwrap();
+        let (_t, tok) = iam.create_tenant("touchlu", "", "", None).unwrap();
+        iam.touch_last_used(&sha256_hex(&tok), 42).unwrap();
+        assert_eq!(iam.last_used_ms(&tok), Some(42));
+        iam.revoke(&tok).unwrap();
+        iam.touch_last_used(&sha256_hex(&tok), 99).unwrap();
+        assert_eq!(iam.last_used_ms(&tok), Some(42), "a revoked token is never stamped");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn sha256_hex_known_vector_and_token_shape() {
@@ -870,6 +1184,14 @@ mod tests {
         let iam = Iam::open_at(&path).expect("open migrates the 0.3.6 schema");
         assert!(iam.resolve(full_secret).expect("full token resolves").scope_unbound());
         assert!(iam.resolve(scoped_secret).expect("adapter token resolves").adapter);
+        // #39: open adds the no_global column, and old tokens keep reading the global scope
+        let has_col: i64 = iam
+            .conn
+            .query_row("SELECT COUNT(*) FROM pragma_table_info('tokens') WHERE name='no_global'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(has_col, 1, "open adds the no_global column");
+        assert!(!iam.resolve(full_secret).expect("full token resolves").no_global);
+        assert!(!iam.resolve(scoped_secret).expect("adapter token resolves").no_global);
         assert!(!iam.requires_explicit_write_scope("workspace").unwrap(), "existing tenant: policy off");
         iam.set_requires_explicit_write_scope("workspace", true).unwrap();
         drop(iam);
@@ -898,7 +1220,7 @@ mod tests {
     #[test]
     fn corrupt_scope_read_fails_closed() {
         let iam = tmp();
-        let tok = iam.mint_scoped_token("acme", "ro", None, &["room:x".to_string()], None, false, false).unwrap();
+        let tok = iam.mint_scoped_token("acme", "ro", None, &["room:x".to_string()], None, false, false, false).unwrap();
         iam.conn.execute("UPDATE tokens SET scope_read='{bad' WHERE token_hash=?1", params![sha256_hex(&tok)]).unwrap();
         let id = iam.resolve(&tok).unwrap();
         assert_eq!(id.scope_read, Some(vec![]), "corrupt scope_read must be an empty grant set, not full tenant");
@@ -909,7 +1231,7 @@ mod tests {
         let iam = tmp();
         iam.create_tenant("acme", "", "", None).unwrap();
         iam.remove_tenant("acme").unwrap();
-        let tok = iam.mint_scoped_token("acme", "ro", None, &["room:x".to_string()], None, false, false).unwrap();
+        let tok = iam.mint_scoped_token("acme", "ro", None, &["room:x".to_string()], None, false, false, false).unwrap();
         assert!(iam.resolve(&tok).is_some(), "scoped token on a suspended tenant must resolve");
     }
 
@@ -922,7 +1244,7 @@ mod tests {
         assert!(id.scope_unbound(), "plain member token is full-tenant");
 
         let scoped = iam
-            .mint_scoped_token("acme", "alice", None, &["user:alice".to_string()], Some("user:alice"), false, false)
+            .mint_scoped_token("acme", "alice", None, &["user:alice".to_string()], Some("user:alice"), false, false, false)
             .unwrap();
         let id = iam.resolve(&scoped).unwrap();
         assert!(!id.scope_unbound());
@@ -930,12 +1252,299 @@ mod tests {
         assert_eq!(id.scope_write.as_deref(), Some("user:alice"));
         assert!(!id.adapter);
 
-        let readonly = iam.mint_scoped_token("acme", "ro", None, &["room:x".to_string()], None, false, false).unwrap();
+        let readonly = iam.mint_scoped_token("acme", "ro", None, &["room:x".to_string()], None, false, false, false).unwrap();
         let id = iam.resolve(&readonly).unwrap();
         assert!(id.scope_write.is_none(), "no write scope = read-only token (Q3)");
 
-        let adapter = iam.mint_scoped_token("acme", "bridge", None, &[], None, true, true).unwrap();
+        let adapter = iam.mint_scoped_token("acme", "bridge", None, &[], None, true, true, false).unwrap();
         let id = iam.resolve(&adapter).unwrap();
         assert!(id.adapter, "adapter flag survives the roundtrip");
+    }
+
+    #[test]
+    fn no_global_needs_scope_read_at_mint() {
+        let iam = tmp();
+        let e = iam.mint_scoped_token("acme", "ng", None, &[], None, false, false, true).expect_err("no read set");
+        assert!(format!("{e:#}").contains("no_global needs scope_read"), "{e:#}");
+    }
+
+    #[test]
+    fn no_global_refuses_the_global_write_scope() {
+        let iam = tmp();
+        let read = ["room:x".to_string()];
+        let e = iam.mint_scoped_token("acme", "ng", None, &read, Some(""), false, false, true).expect_err("global write");
+        assert!(format!("{e:#}").contains("no_global cannot write the global scope"), "{e:#}");
+        iam.mint_scoped_token("acme", "ok", None, &read, Some("room:x"), false, false, true)
+            .expect("a no_global writer of its own room mints");
+    }
+
+    // #40 child tokens: a short-lived token an adapter mints, narrower than its parent. Children
+    // live in `child_tokens`, so a pre-#40 reader never sees one as a live token.
+
+    /// An adapter parent for tenant `tenant` (agent "bot"): capped at `cap`, or uncapped if empty.
+    fn adapter_parent(iam: &Iam, tenant: &str, cap: &[&str]) -> String {
+        let read: Vec<String> = cap.iter().map(|s| s.to_string()).collect();
+        iam.mint_scoped_token(tenant, "bridge", Some("bot"), &read, None, true, cap.is_empty(), false).unwrap()
+    }
+
+    fn strs(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn child_token_resolves_until_its_deadline() {
+        let iam = tmp();
+        let parent = adapter_parent(&iam, "acme", &["room:a"]);
+        let (child, exp) = iam.mint_child_token(&parent, &strs(&["room:a"]), Some("room:a"), 1, "").expect("a child mints");
+        let now = crate::entry::now_ms();
+        assert!(exp > now && exp <= now + 1000, "expires_ms is now + ttl: {exp} vs {now}");
+        assert!(iam.resolve(&child).is_some(), "a live child resolves");
+        // fixed deadlines, no clock race: far in the future resolves, a past deadline does not
+        let set = |exp: i64| {
+            iam.conn.execute("UPDATE child_tokens SET expires_ms=?1 WHERE token_hash=?2", params![exp, sha256_hex(&child)]).unwrap();
+        };
+        set(4_000_000_000_000);
+        assert!(iam.resolve(&child).is_some(), "a child with a fixed future deadline resolves");
+        set(1);
+        assert!(iam.resolve(&child).is_none(), "a child past its deadline is refused");
+    }
+
+    #[test]
+    fn child_alive_is_strict_at_the_deadline() {
+        assert!(!child_alive(100, 100), "expires == now is dead");
+        assert!(child_alive(101, 100), "expires == now + 1 is alive");
+        assert!(!child_alive(99, 100), "a past deadline is dead");
+    }
+
+    #[test]
+    fn child_tokens_count_in_the_tenant_token_total_while_live() {
+        let iam = tmp();
+        let parent = adapter_parent(&iam, "acme", &["room:a"]);
+        let (child, _) = iam.mint_child_token(&parent, &strs(&["room:a"]), None, 60, "").unwrap();
+        let total = |iam: &Iam| iam.list().unwrap().into_iter().find(|r| r.tenant == "acme").unwrap().tokens;
+        assert_eq!(total(&iam), 2, "the parent and its live child count");
+        iam.conn.execute("UPDATE child_tokens SET expires_ms=1 WHERE token_hash=?1", params![sha256_hex(&child)]).unwrap();
+        assert_eq!(total(&iam), 1, "an expired child no longer counts");
+    }
+
+    #[test]
+    fn child_token_dies_when_its_parent_is_revoked_without_a_cascade() {
+        let iam = tmp();
+        let parent = adapter_parent(&iam, "acme", &["room:a"]);
+        let (child, _) = iam.mint_child_token(&parent, &strs(&["room:a"]), None, 60, "").unwrap();
+        // a direct UPDATE: no cascade ran, resolve must still refuse the child (C1)
+        iam.conn.execute("UPDATE tokens SET revoked=1 WHERE token_hash=?1", params![sha256_hex(&parent)]).unwrap();
+        assert!(iam.resolve(&child).is_none(), "the child outlived its revoked parent");
+    }
+
+    #[test]
+    fn child_token_dies_when_its_tenant_is_suspended() {
+        let iam = tmp();
+        let parent = adapter_parent(&iam, "acme", &["room:a"]);
+        let (child, _) = iam.mint_child_token(&parent, &strs(&["room:a"]), None, 60, "").unwrap();
+        iam.conn.execute("UPDATE tenants SET status='suspended' WHERE tenant='acme'", []).unwrap();
+        assert!(iam.resolve(&child).is_none(), "the child outlived its suspended tenant");
+    }
+
+    #[test]
+    fn revoking_the_parent_revokes_and_drops_its_children() {
+        let iam = tmp();
+        let parent = adapter_parent(&iam, "acme", &["room:a"]);
+        let (child, _) = iam.mint_child_token(&parent, &strs(&["room:a"]), None, 60, "").unwrap();
+        assert!(iam.resolve(&child).is_some(), "the child is live before the revoke");
+        iam.revoke(&parent).unwrap();
+        assert!(iam.resolve(&child).is_none(), "revoking the parent kills the child");
+        let rows: i64 = iam
+            .conn
+            .query_row("SELECT COUNT(*) FROM child_tokens WHERE parent_hash=?1", params![sha256_hex(&parent)], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0, "the cascade drops the child rows");
+    }
+
+    #[test]
+    fn revoking_a_child_by_its_own_token_leaves_the_parent_live() {
+        let iam = tmp();
+        let parent = adapter_parent(&iam, "acme", &["room:a"]);
+        let (child, _) = iam.mint_child_token(&parent, &strs(&["room:a"]), None, 60, "").unwrap();
+        assert_eq!(iam.revoke(&child).unwrap(), 1, "the child revokes by its token");
+        assert!(iam.resolve(&child).is_none());
+        assert!(iam.resolve(&parent).is_some(), "the parent is untouched");
+    }
+
+    #[test]
+    fn child_token_is_never_an_adapter_or_an_admin_and_inherits_the_parent() {
+        let iam = tmp();
+        let parent = adapter_parent(&iam, "acme", &["room:a"]);
+        let (child, _) = iam.mint_child_token(&parent, &strs(&["room:a"]), Some("room:a"), 60, "").unwrap();
+        let id = iam.resolve(&child).expect("the child resolves");
+        assert!(!id.adapter && !id.is_admin, "a child is never an adapter or an admin: {id:?}");
+        assert_eq!(id.tenant.as_deref(), Some("acme"), "tenant comes from the parent");
+        assert_eq!(id.agent.as_deref(), Some("bot"), "agent comes from the parent");
+        assert_eq!(id.scope_read.as_deref(), Some(&strs(&["room:a"])[..]));
+        assert_eq!(id.scope_write.as_deref(), Some("room:a"));
+    }
+
+    #[test]
+    fn a_child_cannot_mint_a_child() {
+        let iam = tmp();
+        let parent = adapter_parent(&iam, "acme", &["room:a"]);
+        let (child, _) = iam.mint_child_token(&parent, &strs(&["room:a"]), None, 60, "").expect("a child mints");
+        assert!(iam.mint_child_token(&child, &strs(&["room:a"]), None, 60, "").is_err(), "a child minted a child");
+    }
+
+    #[test]
+    fn child_scope_stays_inside_the_parent_cap_and_its_own_read_set() {
+        let iam = tmp();
+        let parent = adapter_parent(&iam, "acme", &["room:a"]);
+        iam.mint_child_token(&parent, &strs(&["room:a"]), Some("room:a"), 60, "").expect("an in-cap child mints");
+        assert!(iam.mint_child_token(&parent, &strs(&["room:b"]), None, 60, "").is_err(), "a read outside the cap");
+        assert!(iam.mint_child_token(&parent, &strs(&["room:a", "room:b"]), None, 60, "").is_err(), "one bad scope in the list");
+        assert!(iam.mint_child_token(&parent, &strs(&["room:a"]), Some("room:b"), 60, "").is_err(), "a write outside the read set");
+        assert!(iam.mint_child_token(&parent, &strs(&["room:a"]), Some(""), 60, "").is_err(), "a global write");
+    }
+
+    #[test]
+    fn an_uncapped_parent_mints_any_scope_and_a_capped_child_list_is_checked() {
+        let iam = tmp();
+        let open = adapter_parent(&iam, "acme", &[]);
+        iam.mint_child_token(&open, &strs(&["room:anything"]), Some("room:anything"), 60, "").expect("uncapped parent");
+        let parent = adapter_parent(&iam, "acme", &["room:a"]);
+        iam.mint_child_token(&parent, &strs(&["room:a", "room:a"]), None, 60, "").expect("a duplicate is deduplicated, not refused");
+        assert!(iam.mint_child_token(&parent, &[], None, 60, "").is_err(), "an empty read set");
+        assert!(iam.mint_child_token(&parent, &strs(&[""]), None, 60, "").is_err(), "the global scope by an empty entry");
+        let many: Vec<String> = (0..65).map(|i| format!("room:m{i}")).collect();
+        assert!(iam.mint_child_token(&open, &many, None, 60, "").is_err(), "more than 64 entries");
+    }
+
+    #[test]
+    fn child_ttl_is_1_to_86400_seconds_and_not_clamped() {
+        let iam = tmp();
+        let parent = adapter_parent(&iam, "acme", &["room:a"]);
+        let read = strs(&["room:a"]);
+        iam.mint_child_token(&parent, &read, None, 86400, "").expect("the longest ttl mints");
+        assert!(iam.mint_child_token(&parent, &read, None, 0, "").is_err(), "ttl 0 is refused");
+        assert!(iam.mint_child_token(&parent, &read, None, 86401, "").is_err(), "ttl 86401 is refused");
+    }
+
+    #[test]
+    fn a_child_of_a_no_global_parent_is_no_global() {
+        let iam = tmp();
+        let parent = iam
+            .mint_scoped_token("acme", "ng", Some("bot"), &strs(&["room:a"]), None, true, false, true)
+            .unwrap();
+        let (child, _) = iam.mint_child_token(&parent, &strs(&["room:a"]), Some("room:a"), 60, "").expect("a child mints");
+        assert!(iam.resolve(&child).unwrap().no_global, "a child of a no_global parent reads no global scope");
+    }
+
+    #[test]
+    fn child_rows_expired_over_a_day_are_pruned_on_the_next_mint() {
+        let iam = tmp();
+        let parent = adapter_parent(&iam, "acme", &["room:a"]);
+        let read = strs(&["room:a"]);
+        let (old, _) = iam.mint_child_token(&parent, &read, None, 60, "").unwrap();
+        let (recent, _) = iam.mint_child_token(&parent, &read, None, 60, "").unwrap();
+        let now = crate::entry::now_ms();
+        let set = |tok: &str, exp: i64| {
+            iam.conn.execute("UPDATE child_tokens SET expires_ms=?1 WHERE token_hash=?2", params![exp, sha256_hex(tok)]).unwrap();
+        };
+        set(&old, now - 86_400_000 - 1000);
+        set(&recent, now - 3_600_000);
+        iam.mint_child_token(&parent, &read, None, 60, "").unwrap();
+        let rows = |tok: &str| -> i64 {
+            iam.conn.query_row("SELECT COUNT(*) FROM child_tokens WHERE token_hash=?1", params![sha256_hex(tok)], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(rows(&old), 0, "a child expired over a day ago is pruned");
+        assert_eq!(rows(&recent), 1, "a child expired an hour ago is kept for the look-back");
+    }
+
+    #[test]
+    fn two_parallel_mints_at_255_make_256_not_257() {
+        let dir = crate::testutil::tmp_dir("iam40cap");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("iam.db");
+        let iam = Iam::open_at(&path).unwrap();
+        let parent = adapter_parent(&iam, "acme", &["room:a"]);
+        let read = strs(&["room:a"]);
+        for _ in 0..255 {
+            iam.mint_child_token(&parent, &read, None, 600, "").unwrap();
+        }
+        // Ok(()) for a winner, Err(status) for a refusal, read from its ChildRefusal
+        let outcomes: Vec<Result<(), u16>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    let (p, path, read) = (parent.clone(), path.clone(), read.clone());
+                    s.spawn(move || {
+                        Iam::open_at(&path)
+                            .unwrap()
+                            .mint_child_token(&p, &read, None, 600, "")
+                            .map(|_| ())
+                            .map_err(|e| e.downcast_ref::<ChildRefusal>().map_or(0, |r| r.status))
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(outcomes.iter().filter(|o| o.is_ok()).count(), 1, "exactly one of two mints at 255 wins: {outcomes:?}");
+        assert_eq!(outcomes.iter().filter(|o| **o == Err(429)).count(), 1, "the loser is the 429 ChildRefusal: {outcomes:?}");
+        let n: i64 = iam
+            .conn
+            .query_row("SELECT COUNT(*) FROM child_tokens WHERE parent_hash=?1", params![sha256_hex(&parent)], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 256, "the live children stop at 256");
+    }
+
+    #[test]
+    fn a_child_token_is_not_a_tokens_row_so_a_legacy_reader_refuses_it() {
+        let iam = tmp();
+        let parent = adapter_parent(&iam, "acme", &["room:a"]);
+        let (child, _) = iam.mint_child_token(&parent, &strs(&["room:a"]), None, 60, "").unwrap();
+        // what a pre-#40 binary reads: the tokens table only
+        let legacy: Option<String> = iam
+            .conn
+            .query_row("SELECT tenant FROM tokens WHERE token_hash=?1 AND revoked=0", params![sha256_hex(&child)], |r| r.get(0))
+            .ok();
+        assert!(legacy.is_none(), "a legacy reader sees a child as a live tokens row (immortal after a downgrade)");
+    }
+
+    #[test]
+    fn opening_a_legacy_iam_db_adds_child_tokens_and_leaves_old_tokens_alone() {
+        let dir = crate::testutil::tmp_dir("iam40-legacy");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("iam.db");
+        let old = "dmem_legacy_40_token";
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE tenants(tenant TEXT PRIMARY KEY, display TEXT NOT NULL DEFAULT '', \
+                     status TEXT NOT NULL DEFAULT 'active', created_ms INTEGER NOT NULL);
+                 CREATE TABLE tokens(token_hash TEXT PRIMARY KEY, tenant TEXT, \
+                     is_admin INTEGER NOT NULL DEFAULT 0, label TEXT NOT NULL DEFAULT '', \
+                     created_ms INTEGER NOT NULL, last_used_ms INTEGER, \
+                     revoked INTEGER NOT NULL DEFAULT 0, agent TEXT, scope_read TEXT, \
+                     scope_write TEXT, adapter INTEGER NOT NULL DEFAULT 0, no_global INTEGER NOT NULL DEFAULT 0);
+                 INSERT INTO tenants(tenant,display,status,created_ms) VALUES('workspace','','active',1);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO tokens(token_hash,tenant,is_admin,label,created_ms) VALUES(?1,'workspace',0,'op',1)",
+                params![sha256_hex(old)],
+            )
+            .unwrap();
+        }
+        let iam = Iam::open_at(&path).expect("open migrates the legacy schema");
+        let tables: i64 = iam
+            .conn
+            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='child_tokens'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tables, 1, "open creates the child_tokens table");
+        let cols: i64 = iam
+            .conn
+            .query_row("SELECT COUNT(*) FROM pragma_table_info('tokens') WHERE name IN ('expires_ms','parent_hash')", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cols, 0, "tokens keeps its schema: old rows stay byte-identical");
+        assert!(iam.resolve(old).is_some(), "an old token resolves and never expires");
+        drop(iam);
+        let iam = Iam::open_at(&path).expect("second open is a no-op");
+        assert!(iam.resolve(old).is_some(), "still live after the second open");
     }
 }

@@ -47,7 +47,10 @@ fn pk_for(uri: &str) -> String {
 fn scoped_pk(uri: &str, scope: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(format!("s{}:{scope}{uri}", scope.len()).as_bytes());
-    digest[..SLOT_LEN / 2].iter().map(|b| format!("{b:02x}")).collect()
+    digest[..SLOT_LEN / 2]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// The slot id (the chunk-0 PK) of a (uri, scope) record: what `search` reports in
@@ -109,7 +112,10 @@ pub fn torn_reason(dir: &Path) -> Option<String> {
 /// marker found at open means the last run did not close it, so the index may be torn in a way
 /// `torn_reason` cannot see, and `probe` opens it in a child process first.
 pub fn dirty_marker(dir: &Path) -> std::path::PathBuf {
-    let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     dir.with_file_name(format!("{name}.dirty"))
 }
 
@@ -144,13 +150,20 @@ pub fn probe(dir: &Path) -> Probe {
     if let Some(v) = take_verdict(dir) {
         return v;
     }
-    if std::env::var("DM_VECTOR_PROBE").is_ok_and(|v| ["0", "off", "false", "no"].contains(&v.trim().to_ascii_lowercase().as_str())) {
+    if std::env::var("DM_VECTOR_PROBE").is_ok_and(|v| {
+        ["0", "off", "false", "no"].contains(&v.trim().to_ascii_lowercase().as_str())
+    }) {
         return Probe::Skipped("DM_VECTOR_PROBE is off");
     }
     let exe = match std::env::var_os("DM_VECTOR_PROBE_EXE").map(std::path::PathBuf::from) {
         Some(p) => p,
         None => match std::env::current_exe() {
-            Ok(p) if p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("dmem")) => p,
+            Ok(p)
+                if p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("dmem")) =>
+            {
+                p
+            }
             _ => return Probe::Skipped("no dmem binary to probe with"),
         },
     };
@@ -160,20 +173,33 @@ pub fn probe(dir: &Path) -> Probe {
 /// How long one probe may take: `DM_VECTOR_PROBE_TIMEOUT_SECS`, default 20. A whole index
 /// normally opens in well under a second, so a child still running at the limit is stuck.
 fn probe_timeout() -> std::time::Duration {
-    let secs = std::env::var("DM_VECTOR_PROBE_TIMEOUT_SECS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(20);
+    let secs = std::env::var("DM_VECTOR_PROBE_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(20);
     std::time::Duration::from_secs(secs.max(1))
 }
 
 /// How many probes `probe_many` runs at once: `DM_VECTOR_PROBE_CONCURRENCY`, default 4.
 fn probe_concurrency() -> usize {
-    std::env::var("DM_VECTOR_PROBE_CONCURRENCY").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4).max(1)
+    std::env::var("DM_VECTOR_PROBE_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(4)
+        .max(1)
 }
 
 /// Verdicts `probe_many` reached, waiting for the open of their index (`probe` takes them).
-static VERDICTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Probe>>> = std::sync::OnceLock::new();
+static VERDICTS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Probe>>,
+> = std::sync::OnceLock::new();
 
 fn take_verdict(dir: &Path) -> Option<Probe> {
-    VERDICTS.get()?.lock().unwrap_or_else(|p| p.into_inner()).remove(dir)
+    VERDICTS
+        .get()?
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(dir)
 }
 
 /// Probe every index in `dirs` that has a dirty marker, up to `DM_VECTOR_PROBE_CONCURRENCY` at a
@@ -183,7 +209,10 @@ fn take_verdict(dir: &Path) -> Option<Probe> {
 /// ceil(dirty / concurrency) x 4 x timeout in the worst case (a timed-out probe is retried at 3x). A clean start probes nothing.
 /// Returns how many indexes were probed.
 pub fn probe_many(dirs: &[std::path::PathBuf]) -> usize {
-    let dirty: Vec<&std::path::PathBuf> = dirs.iter().filter(|d| d.exists() && dirty_marker(d).exists()).collect();
+    let dirty: Vec<&std::path::PathBuf> = dirs
+        .iter()
+        .filter(|d| d.exists() && dirty_marker(d).exists())
+        .collect();
     if dirty.is_empty() {
         return 0;
     }
@@ -195,7 +224,10 @@ pub fn probe_many(dirs: &[std::path::PathBuf]) -> usize {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let Some(dir) = dirty.get(i) else { break };
                 let v = probe(dir);
-                verdicts.lock().unwrap_or_else(|p| p.into_inner()).insert((*dir).clone(), v);
+                verdicts
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert((*dir).clone(), v);
             });
         }
     });
@@ -236,7 +268,13 @@ fn probe_once(dir: &Path, exe: &Path, timeout: std::time::Duration, retry: &mut 
             #[cfg(target_os = "linux")]
             {
                 const CLOSE_RANGE_CLOEXEC: libc::c_uint = 4;
-                if libc::syscall(libc::SYS_close_range, 3 as libc::c_uint, libc::c_uint::MAX, CLOSE_RANGE_CLOEXEC) == 0 {
+                if libc::syscall(
+                    libc::SYS_close_range,
+                    3 as libc::c_uint,
+                    libc::c_uint::MAX,
+                    CLOSE_RANGE_CLOEXEC,
+                ) == 0
+                {
                     return Ok(());
                 }
             }
@@ -265,16 +303,24 @@ fn probe_once(dir: &Path, exe: &Path, timeout: std::time::Duration, retry: &mut 
                     if let Some(sig) = status.signal() {
                         // SIGILL, SIGABRT, SIGBUS, SIGFPE, SIGSEGV: a crash in zvec's open.
                         *retry = !matches!(sig, 4 | 6 | 7 | 8 | 11);
-                        return Probe::Failed(format!("opening it killed the probe with signal {sig}"));
+                        return Probe::Failed(format!(
+                            "opening it killed the probe with signal {sig}"
+                        ));
                     }
                 }
-                return Probe::Failed(format!("the probe could not open it (exit {})", status.code().unwrap_or(-1)));
+                return Probe::Failed(format!(
+                    "the probe could not open it (exit {})",
+                    status.code().unwrap_or(-1)
+                ));
             }
             Ok(None) if std::time::Instant::now() >= end => {
                 let _ = child.kill();
                 let _ = child.wait();
                 *retry = true;
-                return Probe::Failed(format!("opening it did not finish within {} s", timeout.as_secs()));
+                return Probe::Failed(format!(
+                    "opening it did not finish within {} s",
+                    timeout.as_secs()
+                ));
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
             Err(e) => return Probe::Failed(format!("the probe could not be watched ({e})")),
@@ -307,23 +353,40 @@ pub fn is_lock_error(e: &anyhow::Error) -> bool {
 
 /// Where `ZvecIndex::rebuild_keeping` builds the new index, and where it moves the old one.
 fn rebuild_paths(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
-    let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    (dir.with_file_name(format!("{name}.rebuild")), dir.with_file_name(format!("{name}.purged")))
+    let name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    (
+        dir.with_file_name(format!("{name}.rebuild")),
+        dir.with_file_name(format!("{name}.purged")),
+    )
 }
 
 /// Try to take the exclusive lock a rebuild of `dir` holds for its whole run
 /// (`<name>.rebuild.lock`, an flock: the OS drops it when the process dies). `Ok(None)` means a
 /// live rebuild holds it. Windows has no flock here, so the lock is not taken there.
 fn try_rebuild_lock(dir: &Path) -> std::io::Result<Option<std::fs::File>> {
-    let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let f = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(dir.with_file_name(format!("{name}.rebuild.lock")))?;
+    let name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.with_file_name(format!("{name}.rebuild.lock")))?;
     #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
         // SAFETY: flock on a descriptor this function owns.
         if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             let e = std::io::Error::last_os_error();
-            return if e.kind() == std::io::ErrorKind::WouldBlock { Ok(None) } else { Err(e) };
+            return if e.kind() == std::io::ErrorKind::WouldBlock {
+                Ok(None)
+            } else {
+                Err(e)
+            };
         }
     }
     Ok(Some(f))
@@ -340,7 +403,9 @@ pub fn finish_interrupted_rebuild(dir: &Path) -> Result<()> {
     if !old.exists() && !new.exists() {
         return Ok(());
     }
-    let Some(_lock) = try_rebuild_lock(dir)? else { return Ok(()) };
+    let Some(_lock) = try_rebuild_lock(dir)? else {
+        return Ok(());
+    };
     if old.exists() {
         std::fs::remove_dir_all(&old)?;
     }
@@ -358,7 +423,10 @@ pub fn finish_interrupted_rebuild(dir: &Path) -> Result<()> {
 /// when that name is taken), so nothing is lost and a fresh index can take its place. A rename
 /// on the same filesystem, so it is atomic. Returns where it went.
 pub fn quarantine(dir: &Path) -> Result<std::path::PathBuf> {
-    let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or_else(|| anyhow!("no index directory name"))?;
+    let name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| anyhow!("no index directory name"))?;
     let stamp = utc_stamp(std::time::SystemTime::now());
     let mut to = dir.with_file_name(format!("{name}.corrupt-{stamp}"));
     let mut i = 2;
@@ -366,7 +434,8 @@ pub fn quarantine(dir: &Path) -> Result<std::path::PathBuf> {
         to = dir.with_file_name(format!("{name}.corrupt-{stamp}-{i}"));
         i += 1;
     }
-    std::fs::rename(dir, &to).map_err(|e| anyhow!("move {} to {}: {e}", dir.display(), to.display()))?;
+    std::fs::rename(dir, &to)
+        .map_err(|e| anyhow!("move {} to {}: {e}", dir.display(), to.display()))?;
     Ok(to)
 }
 
@@ -380,9 +449,15 @@ pub fn is_vector_refusal(e: &anyhow::Error) -> bool {
 /// for an erasure: a torn index holds the erased records' vectors too. Only `dir`'s own name
 /// followed by `.corrupt-` matches, so another index whose name merely starts the same is left.
 pub fn remove_quarantined(dir: &Path) -> Result<()> {
-    let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or_else(|| anyhow!("no index directory name"))?;
+    let name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| anyhow!("no index directory name"))?;
     let prefix = format!("{name}.corrupt-");
-    let parent = dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let parent = dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let rd = match std::fs::read_dir(parent) {
         Ok(rd) => rd,
         // No parent directory (the first open failed before creating it): nothing was quarantined.
@@ -394,7 +469,8 @@ pub fn remove_quarantined(dir: &Path) -> Result<()> {
         let ent = ent?;
         if ent.file_name().to_string_lossy().starts_with(&prefix) {
             let path = ent.path();
-            std::fs::remove_dir_all(&path).map_err(|e| anyhow!("remove {}: {e}", path.display()))?;
+            std::fs::remove_dir_all(&path)
+                .map_err(|e| anyhow!("remove {}: {e}", path.display()))?;
         }
     }
     Ok(())
@@ -402,7 +478,10 @@ pub fn remove_quarantined(dir: &Path) -> Result<()> {
 
 /// `YYYYMMDD-HHMMSSZ` in UTC, for file names (civil date from days, H. Hinnant).
 fn utc_stamp(t: std::time::SystemTime) -> String {
-    let secs = t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as i64;
+    let secs = t
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0) as i64;
     let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -413,7 +492,12 @@ fn utc_stamp(t: std::time::SystemTime) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + i64::from(m <= 2);
-    format!("{y:04}{m:02}{d:02}-{:02}{:02}{:02}Z", rem / 3600, (rem % 3600) / 60, rem % 60)
+    format!(
+        "{y:04}{m:02}{d:02}-{:02}{:02}{:02}Z",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
 }
 
 /// One vector-search hit: the record's uri, its slot id (`slot_of(uri, scope)` of the record the
@@ -463,7 +547,11 @@ fn sync_tree(dir: &Path) -> std::io::Result<()> {
         } else if path.file_name().is_some_and(|n| n == "LOCK") {
             continue;
         // Windows needs write access to flush a file's buffers.
-        } else if let Ok(f) = std::fs::OpenOptions::new().read(true).write(cfg!(windows)).open(&path) {
+        } else if let Ok(f) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(cfg!(windows))
+            .open(&path)
+        {
             f.sync_all()?;
         }
     }
@@ -512,10 +600,19 @@ impl ZvecIndex {
         let collection = open_collection(dir)?;
         // Open now: until a clean close removes it, the marker says the index may be dirty.
         let marker = dirty_marker(dir);
-        if let Err(e) = std::fs::write(&marker, "this vector index is open, or its process stopped without closing it\n") {
-            eprintln!("dmem: could not write {} ({e}); an unclean stop is not detected for this index", marker.display());
+        if let Err(e) = std::fs::write(
+            &marker,
+            "this vector index is open, or its process stopped without closing it\n",
+        ) {
+            eprintln!(
+                "dmem: could not write {} ({e}); an unclean stop is not detected for this index",
+                marker.display()
+            );
         }
-        Ok(Self { collection: std::sync::RwLock::new(Some(collection)), dir: Some(dir.to_path_buf()) })
+        Ok(Self {
+            collection: std::sync::RwLock::new(Some(collection)),
+            dir: Some(dir.to_path_buf()),
+        })
     }
 
     /// The directory the index lives in (None for an index opened without one).
@@ -525,7 +622,9 @@ impl ZvecIndex {
 
     fn with_col<R>(&self, f: impl FnOnce(&Collection) -> R) -> Result<R> {
         let guard = self.collection.read().unwrap_or_else(|p| p.into_inner());
-        let col = guard.as_ref().ok_or_else(|| anyhow!("vector index closed: its rebuild could not reopen it"))?;
+        let col = guard
+            .as_ref()
+            .ok_or_else(|| anyhow!("vector index closed: its rebuild could not reopen it"))?;
         Ok(f(col))
     }
 
@@ -546,7 +645,8 @@ impl ZvecIndex {
         }
         // Best-effort clear the full chunk range so a shrink leaves no orphans.
         let stale: Vec<String> = (0..MAX_CHUNKS).map(|i| chunk_pk(uri, scope, i)).collect();
-        let _ = self.with_col(|c| c.delete(&stale.iter().map(|s| s.as_str()).collect::<Vec<_>>()))?;
+        let _ =
+            self.with_col(|c| c.delete(&stale.iter().map(|s| s.as_str()).collect::<Vec<_>>()))?;
         let mut docs = Vec::with_capacity(vectors.len());
         for (i, v) in vectors.iter().take(MAX_CHUNKS).enumerate() {
             let mut doc = Doc::new().map_err(ze)?;
@@ -573,7 +673,10 @@ impl ZvecIndex {
         self.with_col(|c| c.flush())?.map_err(ze)?;
         if let Some(dir) = &self.dir {
             if let Err(e) = sync_tree(dir) {
-                eprintln!("dmem: vector index {} flushed but not synced ({e})", dir.display());
+                eprintln!(
+                    "dmem: vector index {} flushed but not synced ({e})",
+                    dir.display()
+                );
             }
         }
         Ok(())
@@ -598,29 +701,41 @@ impl ZvecIndex {
     /// old files are deleted. A stop in between is finished by `finish_interrupted_rebuild`
     /// on the next open.
     pub fn rebuild_keeping(&self, keep: &[(String, String)]) -> Result<()> {
-        let dir = self.dir.clone().ok_or_else(|| anyhow!("this vector index has no directory to rebuild in"))?;
+        let dir = self
+            .dir
+            .clone()
+            .ok_or_else(|| anyhow!("this vector index has no directory to rebuild in"))?;
         let (new, old) = rebuild_paths(&dir);
-        let _lock = try_rebuild_lock(&dir)?.ok_or_else(|| anyhow!("another process is rebuilding this vector index"))?;
+        let _lock = try_rebuild_lock(&dir)?
+            .ok_or_else(|| anyhow!("another process is rebuilding this vector index"))?;
         let mut guard = self.collection.write().unwrap_or_else(|p| p.into_inner());
         if guard.is_none() {
             // A rebuild that could not reopen the index left it closed: try again.
             *guard = Some(Collection::open(&dir.to_string_lossy(), None).map_err(ze)?);
         }
-        let current = guard.as_ref().ok_or_else(|| anyhow!("vector index closed: its rebuild could not reopen it"))?;
+        let current = guard
+            .as_ref()
+            .ok_or_else(|| anyhow!("vector index closed: its rebuild could not reopen it"))?;
         if new.exists() {
             std::fs::remove_dir_all(&new)?;
         }
         {
             let fresh = open_collection(&new)?;
             for batch in keep.chunks(16) {
-                let pks: Vec<String> =
-                    batch.iter().flat_map(|(uri, scope)| (0..MAX_CHUNKS).map(move |i| chunk_pk(uri, scope, i))).collect();
-                let found = current.fetch(&pks.iter().map(|s| s.as_str()).collect::<Vec<_>>()).map_err(ze)?;
+                let pks: Vec<String> = batch
+                    .iter()
+                    .flat_map(|(uri, scope)| (0..MAX_CHUNKS).map(move |i| chunk_pk(uri, scope, i)))
+                    .collect();
+                let found = current
+                    .fetch(&pks.iter().map(|s| s.as_str()).collect::<Vec<_>>())
+                    .map_err(ze)?;
                 let mut docs = Vec::with_capacity(found.len());
                 for d in &found {
-                    let (Some(pk), Some(uri), Some(v)) =
-                        (d.get_pk(), d.get_string("uri").map_err(ze)?, d.get_vector_f32("embedding").map_err(ze)?)
-                    else {
+                    let (Some(pk), Some(uri), Some(v)) = (
+                        d.get_pk(),
+                        d.get_string("uri").map_err(ze)?,
+                        d.get_vector_f32("embedding").map_err(ze)?,
+                    ) else {
                         continue;
                     };
                     let mut doc = Doc::new().map_err(ze)?;
@@ -697,7 +812,11 @@ impl ZvecIndex {
                 };
                 // First occurrence of a slot is its best chunk (results are best-first) -> max-pool.
                 if seen.insert(slot.clone()) {
-                    out.push(VectorHit { uri, slot, score: 1.0 - r.get_score() });
+                    out.push(VectorHit {
+                        uri,
+                        slot,
+                        score: 1.0 - r.get_score(),
+                    });
                     if out.len() >= k {
                         break;
                     }
@@ -721,7 +840,11 @@ mod tests {
     fn a_torn_index_is_one_whose_newest_manifest_is_empty_or_missing() {
         let base = tmp("reason");
         let idx = base.join("t");
-        assert_eq!(torn_reason(&idx), None, "no directory: a fresh index, not a torn one");
+        assert_eq!(
+            torn_reason(&idx),
+            None,
+            "no directory: a fresh index, not a torn one"
+        );
         std::fs::create_dir_all(idx.join("0")).unwrap();
         assert_eq!(torn_reason(&idx).as_deref(), Some("it has no manifest"));
         std::fs::write(idx.join("manifest.0"), [1u8; 100]).unwrap();
@@ -729,20 +852,31 @@ mod tests {
         // The 27-10-2026 shape: older manifests whole, the newest one written as 0 bytes.
         std::fs::write(idx.join("manifest.2"), [1u8; 375]).unwrap();
         std::fs::write(idx.join("manifest.3"), b"").unwrap();
-        assert_eq!(torn_reason(&idx).as_deref(), Some("its newest manifest, manifest.3, is empty"));
+        assert_eq!(
+            torn_reason(&idx).as_deref(),
+            Some("its newest manifest, manifest.3, is empty")
+        );
         // Numeric order, not text order: manifest.10 is newer than manifest.3.
         std::fs::write(idx.join("manifest.10"), [1u8; 200]).unwrap();
         assert_eq!(torn_reason(&idx), None);
         std::fs::write(idx.join("manifest.x"), b"").unwrap();
-        assert_eq!(torn_reason(&idx), None, "names that are not manifest.<number> are ignored");
+        assert_eq!(
+            torn_reason(&idx),
+            None,
+            "names that are not manifest.<number> are ignored"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn only_the_vector_refusal_is_skipped_by_a_backfill() {
         assert!(is_vector_refusal(&anyhow!("zvec: refusing a zero vector")));
-        assert!(is_vector_refusal(&anyhow!("zvec: refusing an empty or wrong-size vector")));
-        assert!(!is_vector_refusal(&anyhow!("vector index closed: its rebuild could not reopen it")));
+        assert!(is_vector_refusal(&anyhow!(
+            "zvec: refusing an empty or wrong-size vector"
+        )));
+        assert!(!is_vector_refusal(&anyhow!(
+            "vector index closed: its rebuild could not reopen it"
+        )));
     }
 
     #[cfg(unix)]
@@ -756,7 +890,10 @@ mod tests {
         let r = remove_quarantined(&parent.join("tenant-a"));
         std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
         let _ = std::fs::remove_dir_all(parent.parent().unwrap());
-        assert!(listable || r.is_err(), "an unlistable parent must not look like a finished purge");
+        assert!(
+            listable || r.is_err(),
+            "an unlistable parent must not look like a finished purge"
+        );
     }
 
     #[test]
@@ -788,10 +925,16 @@ mod tests {
         let first = quarantine(&idx).unwrap();
         assert!(!idx.exists() && first.join("manifest.3").exists());
         let name = first.file_name().unwrap().to_string_lossy().into_owned();
-        assert!(name.starts_with("tenant-a.corrupt-") && name.ends_with('Z'), "{name}");
+        assert!(
+            name.starts_with("tenant-a.corrupt-") && name.ends_with('Z'),
+            "{name}"
+        );
         std::fs::create_dir_all(&idx).unwrap();
         let second = quarantine(&idx).unwrap();
-        assert_ne!(first, second, "a second quarantine in the same second gets its own name");
+        assert_ne!(
+            first, second,
+            "a second quarantine in the same second gets its own name"
+        );
         assert!(first.exists() && second.exists());
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -821,15 +964,29 @@ mod tests {
         let uri = "daimon://resources/workspace/runbook/shared-runbook";
         assert_eq!(slot_of(uri, ""), pk_for(uri));
         assert_eq!(chunk_pk(uri, "", 0), pk_for(uri));
-        assert_ne!(slot_of(uri, "room:a"), slot_of(uri, ""), "a scoped record has its own slot");
+        assert_ne!(
+            slot_of(uri, "room:a"),
+            slot_of(uri, ""),
+            "a scoped record has its own slot"
+        );
         assert_ne!(slot_of(uri, "room:a"), slot_of(uri, "room:b"));
         // injective encoding: the scope's length is part of the key
         assert_ne!(slot_of("xdaimon://u", "ab"), slot_of("daimon://u", "abx"));
         assert_eq!(slot_of(uri, "room:a").len(), SLOT_LEN);
         // a scoped slot is SHA-256 over the length-prefixed key (charset-safe hex, 128 bits)
-        assert_eq!(slot_of("daimon://u", "room:a"), "2fa2727abc1c4b14071d892f79584bb0", "sha256(\"s6:room:adaimon://u\")[..16 bytes]");
-        assert!(slot_of(uri, "room:a").bytes().all(|b| b.is_ascii_hexdigit()));
-        assert_ne!(slot_of(uri, "room:a"), pk_for(&format!("s6:room:a{uri}")), "not the FNV form");
+        assert_eq!(
+            slot_of("daimon://u", "room:a"),
+            "2fa2727abc1c4b14071d892f79584bb0",
+            "sha256(\"s6:room:adaimon://u\")[..16 bytes]"
+        );
+        assert!(slot_of(uri, "room:a")
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(
+            slot_of(uri, "room:a"),
+            pk_for(&format!("s6:room:a{uri}")),
+            "not the FNV form"
+        );
     }
 
     #[test]
@@ -838,10 +995,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let idx = ZvecIndex::open(&dir).expect("open");
         idx.upsert_chunks("uri-k", "", &[unit(7)]).expect("good");
-        assert!(idx.upsert_chunks("uri-k", "", &[vec![1.0; DIM + 1]]).is_err());
+        assert!(idx
+            .upsert_chunks("uri-k", "", &[vec![1.0; DIM + 1]])
+            .is_err());
         assert!(idx.upsert_chunks("uri-k", "", &[]).is_err());
         let h = idx.search(&unit(7), 5).unwrap();
-        assert!(h.iter().any(|h| h.uri == "uri-k" && h.score > 0.99), "old vector kept: {h:?}");
+        assert!(
+            h.iter().any(|h| h.uri == "uri-k" && h.score > 0.99),
+            "old vector kept: {h:?}"
+        );
     }
 
     #[test]
@@ -851,21 +1013,46 @@ mod tests {
         let idx = ZvecIndex::open(&dir).expect("open");
         let uri = "daimon://resources/workspace/runbook/shared-runbook";
         idx.upsert_chunks(uri, "", &[unit(0)]).expect("global");
-        idx.upsert_chunks(uri, "room:a", &[unit(100), unit(101)]).expect("room a, two chunks");
-        idx.upsert_chunks("daimon://other", "", &[unit(200)]).expect("other");
+        idx.upsert_chunks(uri, "room:a", &[unit(100), unit(101)])
+            .expect("room a, two chunks");
+        idx.upsert_chunks("daimon://other", "", &[unit(200)])
+            .expect("other");
         // the room save did not overwrite the global vector: each slot answers its own text
         let g = idx.search(&unit(0), 5).unwrap();
-        assert_eq!((g[0].uri.as_str(), g[0].slot.clone()), (uri, slot_of(uri, "")));
+        assert_eq!(
+            (g[0].uri.as_str(), g[0].slot.clone()),
+            (uri, slot_of(uri, ""))
+        );
         assert!(g[0].score > 0.99);
         let r = idx.search(&unit(101), 5).unwrap();
-        assert_eq!((r[0].uri.as_str(), r[0].slot.clone()), (uri, slot_of(uri, "room:a")), "a later chunk maps to its slot");
-        assert_eq!(r.iter().filter(|h| h.slot == slot_of(uri, "room:a")).count(), 1, "chunks max-pool per slot");
-        assert!(r.iter().any(|h| h.slot == slot_of(uri, "")), "the same uri's other slot is a separate hit");
+        assert_eq!(
+            (r[0].uri.as_str(), r[0].slot.clone()),
+            (uri, slot_of(uri, "room:a")),
+            "a later chunk maps to its slot"
+        );
+        assert_eq!(
+            r.iter()
+                .filter(|h| h.slot == slot_of(uri, "room:a"))
+                .count(),
+            1,
+            "chunks max-pool per slot"
+        );
+        assert!(
+            r.iter().any(|h| h.slot == slot_of(uri, "")),
+            "the same uri's other slot is a separate hit"
+        );
         // removing one slot leaves the other
         idx.remove(uri, "room:a").unwrap();
         let after = idx.search(&unit(101), 5).unwrap();
-        assert!(after.iter().all(|h| h.slot != slot_of(uri, "room:a")), "room slot gone: {after:?}");
-        assert!(idx.search(&unit(0), 5).unwrap().iter().any(|h| h.slot == slot_of(uri, "") && h.score > 0.99));
+        assert!(
+            after.iter().all(|h| h.slot != slot_of(uri, "room:a")),
+            "room slot gone: {after:?}"
+        );
+        assert!(idx
+            .search(&unit(0), 5)
+            .unwrap()
+            .iter()
+            .any(|h| h.slot == slot_of(uri, "") && h.score > 0.99));
     }
 
     #[test]
@@ -877,8 +1064,10 @@ mod tests {
         a[0] = 1.0;
         let mut b = vec![0f32; DIM];
         b[100] = 1.0;
-        idx.upsert_chunks("uri-a", "", std::slice::from_ref(&a)).expect("upsert a");
-        idx.upsert_chunks("uri-b", "", std::slice::from_ref(&b)).expect("upsert b");
+        idx.upsert_chunks("uri-a", "", std::slice::from_ref(&a))
+            .expect("upsert a");
+        idx.upsert_chunks("uri-b", "", std::slice::from_ref(&b))
+            .expect("upsert b");
         let hits = pairs(idx.search(&a, 5).expect("search"));
         assert!(
             hits.first().map(|(s, _)| s == "uri-a").unwrap_or(false),
@@ -887,7 +1076,11 @@ mod tests {
         );
         // search() returns cosine SIMILARITY (higher = nearer): self-match ~1.0, orthogonal ~0.0
         let by: std::collections::HashMap<_, _> = hits.iter().cloned().collect();
-        assert!(by["uri-a"] > 0.9, "self-match similarity should be ~1.0, got {:?}", hits);
+        assert!(
+            by["uri-a"] > 0.9,
+            "self-match similarity should be ~1.0, got {:?}",
+            hits
+        );
         assert!(
             by["uri-a"] > by.get("uri-b").copied().unwrap_or(f32::MIN),
             "aligned vector must outscore the orthogonal one, got {:?}",
@@ -900,9 +1093,15 @@ mod tests {
         let dir = crate::testutil::tmp_dir("zvecflushlock");
         let _ = std::fs::remove_dir_all(&dir);
         let idx = ZvecIndex::open(&dir).expect("open(create)");
-        assert!(ZvecIndex::open(&dir).is_err(), "a second open is refused while the first is open");
+        assert!(
+            ZvecIndex::open(&dir).is_err(),
+            "a second open is refused while the first is open"
+        );
         idx.flush().expect("flush");
-        assert!(ZvecIndex::open(&dir).is_err(), "still refused after a flush: syncing must not release the lock");
+        assert!(
+            ZvecIndex::open(&dir).is_err(),
+            "still refused after a flush: syncing must not release the lock"
+        );
         drop(idx);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -917,11 +1116,14 @@ mod tests {
         a[7] = 1.0;
         {
             let idx = ZvecIndex::open(&dir).expect("open(create)");
-            idx.upsert_chunks("uri-f", "", std::slice::from_ref(&a)).expect("upsert");
+            idx.upsert_chunks("uri-f", "", std::slice::from_ref(&a))
+                .expect("upsert");
             idx.flush().expect("flush");
         }
         let idx2 = ZvecIndex::open(&dir).expect("reopen after flush + close");
-        assert!(pairs(idx2.search(&a, 5).unwrap()).iter().any(|(u, _)| u == "uri-f"));
+        assert!(pairs(idx2.search(&a, 5).unwrap())
+            .iter()
+            .any(|(u, _)| u == "uri-f"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -934,7 +1136,8 @@ mod tests {
         a[5] = 1.0;
         {
             let idx = ZvecIndex::open(&dir).expect("open(create)");
-            idx.upsert_chunks("uri-a", "", std::slice::from_ref(&a)).expect("upsert");
+            idx.upsert_chunks("uri-a", "", std::slice::from_ref(&a))
+                .expect("upsert");
         } // drop / close
         let idx2 = ZvecIndex::open(&dir).expect("open(existing)");
         let hits = pairs(idx2.search(&a, 5).expect("search after reopen"));
@@ -958,15 +1161,28 @@ mod tests {
         tail[100] = 1.0;
         let mut other = vec![0f32; DIM];
         other[200] = 1.0;
-        idx.upsert_chunks("uri-doc", "", &[head.clone(), tail.clone()]).expect("upsert chunks");
-        idx.upsert_chunks("uri-other", "", &[other]).expect("upsert other");
+        idx.upsert_chunks("uri-doc", "", &[head.clone(), tail.clone()])
+            .expect("upsert chunks");
+        idx.upsert_chunks("uri-other", "", &[other])
+            .expect("upsert other");
         // a query matching the TAIL chunk surfaces the record, even though the head is its chunk 0
         let hits = pairs(idx.search(&tail, 5).expect("search tail"));
-        assert_eq!(hits.first().map(|(u, _)| u.as_str()), Some("uri-doc"), "tail query should hit the doc, got {hits:?}");
-        assert_eq!(hits.iter().filter(|(u, _)| u == "uri-doc").count(), 1, "doc must dedup to one hit, got {hits:?}");
+        assert_eq!(
+            hits.first().map(|(u, _)| u.as_str()),
+            Some("uri-doc"),
+            "tail query should hit the doc, got {hits:?}"
+        );
+        assert_eq!(
+            hits.iter().filter(|(u, _)| u == "uri-doc").count(),
+            1,
+            "doc must dedup to one hit, got {hits:?}"
+        );
         // and a query matching the HEAD chunk surfaces it too
         let hits_h = pairs(idx.search(&head, 5).expect("search head"));
-        assert!(hits_h.iter().any(|(u, _)| u == "uri-doc"), "head query should hit the doc, got {hits_h:?}");
+        assert!(
+            hits_h.iter().any(|(u, _)| u == "uri-doc"),
+            "head query should hit the doc, got {hits_h:?}"
+        );
     }
 
     #[test]
@@ -981,15 +1197,23 @@ mod tests {
         b[100] = 1.0;
         let mut c = vec![0f32; DIM];
         c[200] = 1.0;
-        idx.upsert_chunks("uri-x", "", &[a.clone(), b, c.clone()]).expect("upsert 3");
-        idx.upsert_chunks("uri-x", "", &[a.clone()]).expect("upsert 1"); // shrink to one chunk
+        idx.upsert_chunks("uri-x", "", &[a.clone(), b, c.clone()])
+            .expect("upsert 3");
+        idx.upsert_chunks("uri-x", "", &[a.clone()])
+            .expect("upsert 1"); // shrink to one chunk
         let hits = pairs(idx.search(&c, 5).expect("search c"));
         // the exact c-chunk would score ~1.0 if it survived; after clearing, uri-x can still appear
         // (only the head chunk remains) but at the orthogonal ~0.0 score, proving the tail is gone.
         let cx = hits.iter().find(|(u, _)| u == "uri-x").map(|(_, s)| *s);
-        assert!(cx.unwrap_or(0.0) < 0.5, "stale tail chunk (sim ~1.0) must be cleared; uri-x score for c was {cx:?}");
+        assert!(
+            cx.unwrap_or(0.0) < 0.5,
+            "stale tail chunk (sim ~1.0) must be cleared; uri-x score for c was {cx:?}"
+        );
         let hits_a = pairs(idx.search(&a, 5).expect("search a"));
-        assert!(hits_a.iter().any(|(u, _)| u == "uri-x"), "surviving head chunk must still match, got {hits_a:?}");
+        assert!(
+            hits_a.iter().any(|(u, _)| u == "uri-x"),
+            "surviving head chunk must still match, got {hits_a:?}"
+        );
     }
 
     #[test]
@@ -1003,9 +1227,15 @@ mod tests {
         assert!(uri.len() > 64, "fixture must exceed the 64-byte PK cap");
         let mut v = vec![0f32; DIM];
         v[7] = 1.0;
-        idx.upsert_chunks(uri, "", std::slice::from_ref(&v)).expect("upsert long daimon uri");
+        idx.upsert_chunks(uri, "", std::slice::from_ref(&v))
+            .expect("upsert long daimon uri");
         let hits = pairs(idx.search(&v, 5).expect("search"));
-        assert_eq!(hits.first().map(|(s, _)| s.as_str()), Some(uri), "got {:?}", hits);
+        assert_eq!(
+            hits.first().map(|(s, _)| s.as_str()),
+            Some(uri),
+            "got {:?}",
+            hits
+        );
     }
 }
 
@@ -1020,7 +1250,8 @@ mod erase_tests {
             let p = e.path();
             if p.is_dir() {
                 hits.extend(files_with(&p, needle));
-            } else if std::fs::read(&p).is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle)) {
+            } else if std::fs::read(&p).is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle))
+            {
                 hits.push(p.display().to_string());
             }
         }
@@ -1041,7 +1272,9 @@ mod erase_tests {
     }
 
     fn unit(seed: usize) -> Vec<f32> {
-        let raw: Vec<f32> = (0..DIM).map(|i| ((i as f32 + 1.0) * (seed as f32 + 1.3)).sin().abs() + 0.01).collect();
+        let raw: Vec<f32> = (0..DIM)
+            .map(|i| ((i as f32 + 1.0) * (seed as f32 + 1.3)).sin().abs() + 0.01)
+            .collect();
         let n = raw.iter().map(|x| x * x).sum::<f32>().sqrt();
         raw.iter().map(|x| x / n).collect()
     }
@@ -1057,11 +1290,20 @@ mod erase_tests {
         let idx = ZvecIndex::open(&dir).unwrap();
         let gone = "daimon://knowledge/org-q/person-erase-me/area";
         for k in 0..30 {
-            idx.upsert_chunks(&format!("daimon://keep/{k}"), if k % 2 == 0 { "" } else { "room" }, &[unit(k)]).unwrap();
+            idx.upsert_chunks(
+                &format!("daimon://keep/{k}"),
+                if k % 2 == 0 { "" } else { "room" },
+                &[unit(k)],
+            )
+            .unwrap();
         }
-        idx.upsert_chunks(gone, "", &[unit(999), unit(998)]).unwrap();
+        idx.upsert_chunks(gone, "", &[unit(999), unit(998)])
+            .unwrap();
         idx.flush().unwrap();
-        assert!(!files_with(&dir, gone.as_bytes()).is_empty(), "control: the uri is in the files before the delete");
+        assert!(
+            !files_with(&dir, gone.as_bytes()).is_empty(),
+            "control: the uri is in the files before the delete"
+        );
 
         idx.remove(gone, "").unwrap();
         idx.with_col(|c| c.optimize()).unwrap().unwrap();
@@ -1072,31 +1314,62 @@ mod erase_tests {
         );
 
         let before = files(&dir);
-        let keep: Vec<(String, String)> =
-            (0..30).map(|k| (format!("daimon://keep/{k}"), if k % 2 == 0 { String::new() } else { "room".into() })).collect();
+        let keep: Vec<(String, String)> = (0..30)
+            .map(|k| {
+                (
+                    format!("daimon://keep/{k}"),
+                    if k % 2 == 0 {
+                        String::new()
+                    } else {
+                        "room".into()
+                    },
+                )
+            })
+            .collect();
         idx.rebuild_keeping(&keep).unwrap();
 
-        assert_eq!(files_with(&dir, gone.as_bytes()), Vec::<String>::new(), "the erased uri is in no file of the rebuilt index");
+        assert_eq!(
+            files_with(&dir, gone.as_bytes()),
+            Vec::<String>::new(),
+            "the erased uri is in no file of the rebuilt index"
+        );
         for f in &before {
-            let still = f.exists() && !f.ends_with("LOCK") && std::fs::read(f).is_ok_and(|b| b.windows(gone.len()).any(|w| w == gone.as_bytes()));
+            let still = f.exists()
+                && !f.ends_with("LOCK")
+                && std::fs::read(f)
+                    .is_ok_and(|b| b.windows(gone.len()).any(|w| w == gone.as_bytes()));
             assert!(!still, "an old file still holds the uri: {}", f.display());
         }
         let (new, old) = rebuild_paths(&dir);
         assert!(!new.exists() && !old.exists(), "no rebuild leftovers");
-        let none = idx.with_col(|c| c.fetch(&[chunk_pk(gone, "", 0).as_str()])).unwrap().unwrap();
+        let none = idx
+            .with_col(|c| c.fetch(&[chunk_pk(gone, "", 0).as_str()]))
+            .unwrap()
+            .unwrap();
         assert!(none.is_empty(), "the erased record cannot be fetched");
         for (k, (uri, scope)) in keep.iter().enumerate() {
-            let d = idx.with_col(|c| c.fetch(&[chunk_pk(uri, scope, 0).as_str()])).unwrap().unwrap();
+            let d = idx
+                .with_col(|c| c.fetch(&[chunk_pk(uri, scope, 0).as_str()]))
+                .unwrap()
+                .unwrap();
             assert_eq!(d.len(), 1, "kept record {uri} in scope {scope:?}");
-            assert_eq!(d[0].get_vector_f32("embedding").unwrap().unwrap(), unit(k), "kept vector unchanged");
+            assert_eq!(
+                d[0].get_vector_f32("embedding").unwrap().unwrap(),
+                unit(k),
+                "kept vector unchanged"
+            );
         }
         let hit = idx.search(&unit(7), 1).unwrap();
         assert_eq!(hit[0].uri, "daimon://keep/7", "the rebuilt index searches");
         // Writes go to the new collection, and it survives a close and reopen.
-        idx.upsert_chunks("daimon://after/rebuild", "", &[unit(500)]).unwrap();
+        idx.upsert_chunks("daimon://after/rebuild", "", &[unit(500)])
+            .unwrap();
         drop(idx);
         let again = ZvecIndex::open(&dir).unwrap();
-        assert_eq!(again.search(&unit(500), 1).unwrap()[0].uri, "daimon://after/rebuild");
+        assert_eq!(
+            again.search(&unit(500), 1).unwrap()[0].uri,
+            "daimon://after/rebuild"
+        );
         drop(again);
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1106,14 +1379,19 @@ mod erase_tests {
         let base = crate::testutil::tmp_dir("erase4");
         let dir = base.join("t");
         let idx = ZvecIndex::open(&dir).unwrap();
-        idx.upsert_chunks("daimon://keep/1", "", &[unit(1)]).unwrap();
+        idx.upsert_chunks("daimon://keep/1", "", &[unit(1)])
+            .unwrap();
         // A non-empty directory in the way makes the first rename fail.
         let (_new, old) = rebuild_paths(&dir);
         std::fs::create_dir_all(old.join("x")).unwrap();
         std::fs::write(old.join("x/f"), b"x").unwrap();
         let keep = vec![("daimon://keep/1".to_string(), String::new())];
         assert!(idx.rebuild_keeping(&keep).is_err());
-        assert_eq!(idx.search(&unit(1), 1).unwrap()[0].uri, "daimon://keep/1", "the index is still open after the failed swap");
+        assert_eq!(
+            idx.search(&unit(1), 1).unwrap()[0].uri,
+            "daimon://keep/1",
+            "the index is still open after the failed swap"
+        );
         drop(idx);
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1126,13 +1404,24 @@ mod erase_tests {
         let (new, old) = rebuild_paths(&dir);
         std::fs::create_dir_all(new.join("0")).unwrap();
         std::fs::create_dir_all(old.join("0")).unwrap();
-        let lock = try_rebuild_lock(&dir).unwrap().expect("the first lock is free");
-        assert!(try_rebuild_lock(&dir).unwrap().is_none(), "a second lock is refused while the first is held");
+        let lock = try_rebuild_lock(&dir)
+            .unwrap()
+            .expect("the first lock is free");
+        assert!(
+            try_rebuild_lock(&dir).unwrap().is_none(),
+            "a second lock is refused while the first is held"
+        );
         finish_interrupted_rebuild(&dir).unwrap();
-        assert!(new.exists() && old.exists(), "a live rebuild's directories are left alone");
+        assert!(
+            new.exists() && old.exists(),
+            "a live rebuild's directories are left alone"
+        );
         drop(lock);
         finish_interrupted_rebuild(&dir).unwrap();
-        assert!(!old.exists(), "with no live rebuild the leftovers are cleaned up");
+        assert!(
+            !old.exists(),
+            "with no live rebuild the leftovers are cleaned up"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

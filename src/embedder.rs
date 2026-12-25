@@ -71,7 +71,10 @@ impl Embedder for HashEmbedder {
 
     fn embed(&self, text: &str) -> Vec<f32> {
         let mut v = vec![0f32; DIM];
-        for tok in text.to_lowercase().split(|c: char| !c.is_ascii_alphanumeric()) {
+        for tok in text
+            .to_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric())
+        {
             if tok.len() < 2 {
                 continue;
             }
@@ -136,9 +139,15 @@ pub struct Model2VecEmbedder {
 #[cfg(feature = "model2vec")]
 impl Model2VecEmbedder {
     pub fn new() -> anyhow::Result<Self> {
-        let repo = std::env::var("DM_M2V_MODEL").unwrap_or_else(|_| "minishlab/potion-base-8M".to_string());
-        let model = model2vec_rs::model::StaticModel::from_pretrained(repo.as_str(), None, Some(true), None)
-            .map_err(|e| anyhow::anyhow!("model2vec load {repo}: {e:#}"))?;
+        let repo = std::env::var("DM_M2V_MODEL")
+            .unwrap_or_else(|_| "minishlab/potion-base-8M".to_string());
+        let model = model2vec_rs::model::StaticModel::from_pretrained(
+            repo.as_str(),
+            None,
+            Some(true),
+            None,
+        )
+        .map_err(|e| anyhow::anyhow!("model2vec load {repo}: {e:#}"))?;
         Ok(Self { model })
     }
 }
@@ -194,19 +203,32 @@ impl CandleEmbedder {
         use candle_nn::VarBuilder;
         use candle_transformers::models::bert::{BertModel, Config, DTYPE};
         use hf_hub::api::sync::ApiBuilder;
-        let repo = std::env::var("DM_CANDLE_MODEL").unwrap_or_else(|_| "BAAI/bge-small-en-v1.5".to_string());
+        let repo = std::env::var("DM_CANDLE_MODEL")
+            .unwrap_or_else(|_| "BAAI/bge-small-en-v1.5".to_string());
         let custom_model = repo != "BAAI/bge-small-en-v1.5";
         // hf-hub's `Api::new()` reads only ~/.cache/huggingface/hub and never honours
         // HF_HUB_OFFLINE, so the cache is resolved here (`hf_hub_cache_dir`) and handed over.
-        let hub = hf_hub_cache_dir().ok_or_else(|| anyhow::anyhow!("no model cache directory (no home directory; set HF_HOME)"))?;
+        let hub = hf_hub_cache_dir().ok_or_else(|| {
+            anyhow::anyhow!("no model cache directory (no home directory; set HF_HOME)")
+        })?;
         let cache = hf_hub::Cache::new(hub.clone());
-        let api = if hf_hub_offline() { None } else { Some(ApiBuilder::from_cache(cache.clone()).build()?.model(repo.clone())) };
+        let api = if hf_hub_offline() {
+            None
+        } else {
+            Some(
+                ApiBuilder::from_cache(cache.clone())
+                    .build()?
+                    .model(repo.clone()),
+            )
+        };
         let cached = cache.model(repo.clone());
         let get = |file: &str| -> anyhow::Result<std::path::PathBuf> {
             match &api {
                 // the cache first, then a download into it
                 Some(a) => a.get(file).map_err(|e| anyhow::anyhow!("{file}: {e}")),
-                None => cached.get(file).ok_or_else(|| anyhow::anyhow!("{file} is not cached, and HF_HUB_OFFLINE forbids a download")),
+                None => cached.get(file).ok_or_else(|| {
+                    anyhow::anyhow!("{file} is not cached, and HF_HUB_OFFLINE forbids a download")
+                }),
             }
         };
         let config: Config = serde_json::from_str(&std::fs::read_to_string(get("config.json")?)?)?;
@@ -216,7 +238,11 @@ impl CandleEmbedder {
         let weights = get("model.safetensors")?;
         // DM_CANDLE_F16=1 loads weights as f16 (half the model RAM). from_mmaped keeps the file's
         // f32 bytes zero-copy, so we load buffered and convert to the target dtype instead.
-        let dtype = if f16_requested(std::env::var("DM_CANDLE_F16").ok().as_deref()) { candle_core::DType::F16 } else { DTYPE };
+        let dtype = if f16_requested(std::env::var("DM_CANDLE_F16").ok().as_deref()) {
+            candle_core::DType::F16
+        } else {
+            DTYPE
+        };
         let vb = if dtype == DTYPE {
             unsafe { VarBuilder::from_mmaped_safetensors(&[weights], DTYPE, &device)? }
         } else {
@@ -224,10 +250,20 @@ impl CandleEmbedder {
             VarBuilder::from_buffered_safetensors(bytes, dtype, &device)?
         };
         let model = BertModel::load(vb, &config)?;
-        let mean_pool = std::env::var("DM_CANDLE_POOLING").map(|p| p.eq_ignore_ascii_case("mean")).unwrap_or(false);
+        let mean_pool = std::env::var("DM_CANDLE_POOLING")
+            .map(|p| p.eq_ignore_ascii_case("mean"))
+            .unwrap_or(false);
         let prefix_query = std::env::var("DM_CANDLE_PREFIX_QUERY").unwrap_or_default();
         let prefix_doc = std::env::var("DM_CANDLE_PREFIX_DOC").unwrap_or_default();
-        Ok(Self { model, tokenizer, device, mean_pool, prefix_query, prefix_doc, custom_model })
+        Ok(Self {
+            model,
+            tokenizer,
+            device,
+            mean_pool,
+            prefix_query,
+            prefix_doc,
+            custom_model,
+        })
     }
 
     /// Forward one already-bounded token window ([CLS] .. [SEP], <= 512 ids) to a normalized
@@ -239,7 +275,7 @@ impl CandleEmbedder {
         let type_ids = t_ids.zeros_like()?;
         let t_mask = Tensor::new(mask, &self.device)?.unsqueeze(0)?;
         let out = self.model.forward(&t_ids, &type_ids, Some(&t_mask))?; // [1, seq, hidden]
-        // F16 weights give an F16 output; to_vec* below read f32.
+                                                                         // F16 weights give an F16 output; to_vec* below read f32.
         let out = out.to_dtype(candle_core::DType::F32)?;
         let v: Vec<f32> = if self.mean_pool {
             // Mask-weighted mean pooling on the CPU side: seq <= 512 x hidden 384 makes tensor
@@ -267,7 +303,11 @@ impl CandleEmbedder {
             out.i((0, 0))?.to_vec1()? // CLS token
         };
         let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-        Ok(if norm > 0.0 { v.iter().map(|x| x / norm).collect() } else { v })
+        Ok(if norm > 0.0 {
+            v.iter().map(|x| x / norm).collect()
+        } else {
+            v
+        })
     }
 
     fn embed_inner(&self, text: &str) -> anyhow::Result<Vec<f32>> {
@@ -275,7 +315,10 @@ impl CandleEmbedder {
         // position index-select and fails the forward pass. Cap at the model max so long records
         // (and every query) embed from their leading 512 tokens instead of not at all.
         const MAX_TOKENS: usize = 512;
-        let enc = self.tokenizer.encode(text, true).map_err(|e| anyhow::anyhow!("encode: {e}"))?;
+        let enc = self
+            .tokenizer
+            .encode(text, true)
+            .map_err(|e| anyhow::anyhow!("encode: {e}"))?;
         let ids = enc.get_ids();
         let mask = enc.get_attention_mask();
         let n = ids.len().min(MAX_TOKENS);
@@ -299,7 +342,10 @@ impl CandleEmbedder {
                 .get_ids()
                 .to_vec()
         };
-        let enc = self.tokenizer.encode(text, true).map_err(|e| anyhow::anyhow!("encode: {e}"))?;
+        let enc = self
+            .tokenizer
+            .encode(text, true)
+            .map_err(|e| anyhow::anyhow!("encode: {e}"))?;
         let ids = enc.get_ids();
         let mask = enc.get_attention_mask();
         if ids.len() + pids.len() <= MAX_TOKENS && pids.is_empty() {
@@ -332,7 +378,11 @@ impl Embedder for CandleEmbedder {
     /// "candle-custom" for a DM_CANDLE_MODEL override: cosine magnitudes are model-relative, so
     /// the recall floor must not mistake a custom model's scores for bge-calibrated ones.
     fn name(&self) -> &'static str {
-        if self.custom_model { "candle-custom" } else { "candle-bge-small" }
+        if self.custom_model {
+            "candle-custom"
+        } else {
+            "candle-bge-small"
+        }
     }
     fn embed(&self, text: &str) -> Vec<f32> {
         // Query path: e5-family models want their role prefix on queries too.
@@ -380,10 +430,18 @@ pub struct EmbedderDiag {
 /// whatever the variables said). An empty variable counts as unset.
 pub fn hf_hub_cache_dir() -> Option<std::path::PathBuf> {
     let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-    resolve_hub_cache(var("HUGGINGFACE_HUB_CACHE"), var("HF_HOME"), dirs::home_dir())
+    resolve_hub_cache(
+        var("HUGGINGFACE_HUB_CACHE"),
+        var("HF_HOME"),
+        dirs::home_dir(),
+    )
 }
 
-fn resolve_hub_cache(hub_cache: Option<String>, hf_home: Option<String>, home: Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
+fn resolve_hub_cache(
+    hub_cache: Option<String>,
+    hf_home: Option<String>,
+    home: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
     match (hub_cache, hf_home) {
         (Some(c), _) => Some(c.into()),
         (None, Some(h)) => Some(std::path::PathBuf::from(h).join("hub")),
@@ -398,7 +456,10 @@ pub fn hf_hub_offline() -> bool {
 }
 
 fn parse_hf_offline(v: Option<&str>) -> bool {
-    matches!(v.map(|s| s.trim().to_ascii_lowercase()).as_deref(), Some("1" | "true" | "yes" | "on"))
+    matches!(
+        v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
 }
 
 /// Is `model_id` in the hub cache `hub` the way the loader reads it: `refs/main` names a
@@ -408,7 +469,9 @@ fn model_cached(hub: &std::path::Path, model_id: &str, files: &[&str]) -> bool {
     if files.is_empty() {
         return dir.join("snapshots").is_dir();
     }
-    let Ok(rev) = std::fs::read_to_string(dir.join("refs").join("main")) else { return false };
+    let Ok(rev) = std::fs::read_to_string(dir.join("refs").join("main")) else {
+        return false;
+    };
     let snap = dir.join("snapshots").join(rev);
     files.iter().all(|f| snap.join(f).exists())
 }
@@ -432,25 +495,60 @@ fn hf_model_cache(model_id: &str, files: &[&str]) -> (Option<std::path::PathBuf>
 pub fn active_embedder_diag() -> EmbedderDiag {
     #[cfg(feature = "fastembed")]
     {
-        let m = std::env::var("DM_CANDLE_MODEL").unwrap_or_else(|_| "BAAI/bge-small-en-v1.5".to_string());
+        let m = std::env::var("DM_CANDLE_MODEL")
+            .unwrap_or_else(|_| "BAAI/bge-small-en-v1.5".to_string());
         let (dir, present) = hf_model_cache(&m, &[]);
-        return EmbedderDiag { name: "fastembed-bge-small", model_id: Some(m), neural: true, cache_dir: dir, cache_present: present };
+        return EmbedderDiag {
+            name: "fastembed-bge-small",
+            model_id: Some(m),
+            neural: true,
+            cache_dir: dir,
+            cache_present: present,
+        };
     }
     #[cfg(all(feature = "candle", not(feature = "fastembed")))]
     {
-        let m = std::env::var("DM_CANDLE_MODEL").unwrap_or_else(|_| "BAAI/bge-small-en-v1.5".to_string());
-        let name = if m == "BAAI/bge-small-en-v1.5" { "candle-bge-small" } else { "candle-custom" };
+        let m = std::env::var("DM_CANDLE_MODEL")
+            .unwrap_or_else(|_| "BAAI/bge-small-en-v1.5".to_string());
+        let name = if m == "BAAI/bge-small-en-v1.5" {
+            "candle-bge-small"
+        } else {
+            "candle-custom"
+        };
         let (dir, present) = hf_model_cache(&m, &CANDLE_FILES);
-        return EmbedderDiag { name, model_id: Some(m), neural: true, cache_dir: dir, cache_present: present };
+        return EmbedderDiag {
+            name,
+            model_id: Some(m),
+            neural: true,
+            cache_dir: dir,
+            cache_present: present,
+        };
     }
-    #[cfg(all(feature = "model2vec", not(feature = "fastembed"), not(feature = "candle")))]
+    #[cfg(all(
+        feature = "model2vec",
+        not(feature = "fastembed"),
+        not(feature = "candle")
+    ))]
     {
-        let m = std::env::var("DM_M2V_MODEL").unwrap_or_else(|_| "minishlab/potion-base-8M".to_string());
+        let m = std::env::var("DM_M2V_MODEL")
+            .unwrap_or_else(|_| "minishlab/potion-base-8M".to_string());
         let (dir, present) = hf_model_cache(&m, &[]);
-        return EmbedderDiag { name: "model2vec", model_id: Some(m), neural: true, cache_dir: dir, cache_present: present };
+        return EmbedderDiag {
+            name: "model2vec",
+            model_id: Some(m),
+            neural: true,
+            cache_dir: dir,
+            cache_present: present,
+        };
     }
     #[allow(unreachable_code)]
-    EmbedderDiag { name: "hash-256", model_id: None, neural: false, cache_dir: None, cache_present: false }
+    EmbedderDiag {
+        name: "hash-256",
+        model_id: None,
+        neural: false,
+        cache_dir: None,
+        cache_present: false,
+    }
 }
 
 #[cfg(test)]
@@ -461,7 +559,12 @@ mod tests {
     #[test]
     fn only_an_explicit_yes_turns_f16_on() {
         assert!(f16_requested(Some("1")) && f16_requested(Some(" True ")));
-        assert!(!f16_requested(Some("0")) && !f16_requested(Some("false")) && !f16_requested(Some("")) && !f16_requested(None));
+        assert!(
+            !f16_requested(Some("0"))
+                && !f16_requested(Some("false"))
+                && !f16_requested(Some(""))
+                && !f16_requested(None)
+        );
     }
 
     #[test]
@@ -471,7 +574,10 @@ mod tests {
         let a = e.embed("lancedb vector substrate decision");
         let b = e.embed("we chose the lancedb vector substrate");
         let c = e.embed("totally unrelated cooking recipe");
-        assert!(cos(&a, &b) > cos(&a, &c), "shared-word text should score higher");
+        assert!(
+            cos(&a, &b) > cos(&a, &c),
+            "shared-word text should score higher"
+        );
     }
 
     // The model cache: HUGGINGFACE_HUB_CACHE, then HF_HOME/hub, then the old default under the
@@ -480,9 +586,18 @@ mod tests {
     fn hub_cache_honours_the_hf_variables_in_order() {
         let home = Some(std::path::PathBuf::from("/h"));
         let s = |v: &str| Some(v.to_string());
-        assert_eq!(resolve_hub_cache(None, None, home.clone()), Some("/h/.cache/huggingface/hub".into()));
-        assert_eq!(resolve_hub_cache(None, s("/srv/hf"), home.clone()), Some("/srv/hf/hub".into()));
-        assert_eq!(resolve_hub_cache(s("/c/hub"), s("/srv/hf"), home.clone()), Some("/c/hub".into()));
+        assert_eq!(
+            resolve_hub_cache(None, None, home.clone()),
+            Some("/h/.cache/huggingface/hub".into())
+        );
+        assert_eq!(
+            resolve_hub_cache(None, s("/srv/hf"), home.clone()),
+            Some("/srv/hf/hub".into())
+        );
+        assert_eq!(
+            resolve_hub_cache(s("/c/hub"), s("/srv/hf"), home.clone()),
+            Some("/c/hub".into())
+        );
         assert_eq!(resolve_hub_cache(None, None, None), None);
     }
 
@@ -510,11 +625,17 @@ mod tests {
         for f in &CANDLE_FILES[..2] {
             std::fs::write(repo.join("snapshots/abc").join(f), "x").unwrap();
         }
-        assert!(!model_cached(&hub, "o/m", &CANDLE_FILES), "the weights are missing");
+        assert!(
+            !model_cached(&hub, "o/m", &CANDLE_FILES),
+            "the weights are missing"
+        );
         std::fs::write(repo.join("snapshots/abc/model.safetensors"), "x").unwrap();
         assert!(model_cached(&hub, "o/m", &CANDLE_FILES));
         std::fs::write(repo.join("refs/main"), "def").unwrap();
-        assert!(!model_cached(&hub, "o/m", &CANDLE_FILES), "refs/main names another snapshot");
+        assert!(
+            !model_cached(&hub, "o/m", &CANDLE_FILES),
+            "refs/main names another snapshot"
+        );
         std::fs::remove_dir_all(&hub).unwrap();
     }
 
@@ -566,7 +687,10 @@ mod tests {
         let v = e.embed(&long);
         assert_eq!(v.len(), DIM, "must produce a DIM-length vector");
         let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-        assert!(norm > 0.5, "a >512-token input must embed (capped), not fail to the zero vector (norm={norm})");
+        assert!(
+            norm > 0.5,
+            "a >512-token input must embed (capped), not fail to the zero vector (norm={norm})"
+        );
     }
 
     // embed_chunks: a body within the limit is one vector; a longer body splits into several real
@@ -575,10 +699,18 @@ mod tests {
     #[test]
     fn candle_embed_chunks_splits_long_input() {
         let e = CandleEmbedder::new().expect("load bge-small model");
-        assert_eq!(e.embed_chunks("a brief note").len(), 1, "short text is a single chunk");
+        assert_eq!(
+            e.embed_chunks("a brief note").len(),
+            1,
+            "short text is a single chunk"
+        );
         let long = "word ".repeat(2000); // ~2000 tokens -> multiple 510-token windows
         let chunks = e.embed_chunks(&long);
-        assert!(chunks.len() > 1, "a >512-token body must split into multiple chunks, got {}", chunks.len());
+        assert!(
+            chunks.len() > 1,
+            "a >512-token body must split into multiple chunks, got {}",
+            chunks.len()
+        );
         for (i, c) in chunks.iter().enumerate() {
             assert_eq!(c.len(), DIM, "chunk {i} must be DIM-length");
             let norm: f32 = c.iter().map(|x| x * x).sum::<f32>().sqrt();
@@ -587,6 +719,10 @@ mod tests {
         // a body within the limit embeds identically via embed and embed_chunks, so a short record's
         // single chunk (PK = pk_for(uri)) matches the pre-chunking vector: no migration for it.
         let short = "a brief operational note about disk iowait on the mail relay";
-        assert_eq!(e.embed_chunks(short), vec![e.embed(short)], "short body: one chunk equal to embed()");
+        assert_eq!(
+            e.embed_chunks(short),
+            vec![e.embed(short)],
+            "short body: one chunk equal to embed()"
+        );
     }
 }

@@ -38,7 +38,8 @@ fn main() {
             if let Ok(entries) = std::fs::read_dir(build_dir) {
                 for e in entries.flatten() {
                     let p = e.path().join("out").join("zvec-prebuilt");
-                    if p.join("libzvec_c_api.dylib").exists() || p.join("libzvec_c_api.so").exists() {
+                    if p.join("libzvec_c_api.dylib").exists() || p.join("libzvec_c_api.so").exists()
+                    {
                         println!("cargo:rustc-link-arg=-Wl,-rpath,{}", p.display());
                     }
                 }

@@ -100,7 +100,13 @@ impl Kind {
     pub fn is_entity(&self) -> bool {
         matches!(
             self,
-            Kind::Org | Kind::Engagement | Kind::Product | Kind::SolutionStack | Kind::Person | Kind::Framework | Kind::Site
+            Kind::Org
+                | Kind::Engagement
+                | Kind::Product
+                | Kind::SolutionStack
+                | Kind::Person
+                | Kind::Framework
+                | Kind::Site
         )
     }
 }
@@ -201,7 +207,9 @@ pub fn split_agents_tree(namespace: &str) -> Option<&str> {
 /// write scope would stamp rows no adapter reader could ever name. Anything else is refused
 /// on both sides - never dropped, since a dropped scope means the token's default one.
 pub fn valid_write_scope(scope: &str) -> bool {
-    scope.bytes().all(|b| (0x20..0x7f).contains(&b) && b != b',')
+    scope
+        .bytes()
+        .all(|b| (0x20..0x7f).contains(&b) && b != b',')
 }
 
 pub fn now_ms() -> i64 {
@@ -213,9 +221,38 @@ pub fn now_ms() -> i64 {
 
 /// kebab-case slug from a title, capped, for the daimon:// URI.
 pub fn slug(s: &str) -> String {
+    let lower = s.to_lowercase();
+    let ascii = ascii_slug(&lower);
+    // No ASCII letters or digits (CJK, Arabic, emoji): hash the title so distinct titles keep
+    // distinct URIs. Truncated long titles are left as they were, to keep their old URIs.
+    if ascii.is_empty() && !s.trim().is_empty() {
+        return title_hash(s, 16);
+    }
+    // Mixed ('notes' + '日本語'): the ASCII part alone would collide with the ASCII-only title,
+    // so a hash of the whole title is appended. Non-letter symbols (dashes, quotes, emoji) do
+    // not count, so 'Plan — draft' keeps its old slug.
+    if !ascii.is_empty() && lower.chars().any(|c| !c.is_ascii() && c.is_alphanumeric()) {
+        let head: String = ascii.chars().take(51).collect();
+        return format!("{}-{}", head.trim_end_matches('-'), title_hash(s, 8));
+    }
+    ascii.chars().take(60).collect()
+}
+
+/// The slug the pre-fix code produced: the ASCII part of the title, with no hash suffix for
+/// mixed titles. Used only to find a record saved before the slug change (see `uri_for_save`).
+pub fn legacy_slug(s: &str) -> String {
+    let ascii = ascii_slug(&s.to_lowercase());
+    if ascii.is_empty() && !s.trim().is_empty() {
+        return title_hash(s, 16);
+    }
+    ascii.chars().take(60).collect()
+}
+
+/// The ASCII letters and digits of an already-lowercased title, kebab-joined, outer dashes out.
+fn ascii_slug(lower: &str) -> String {
     let mut out = String::new();
     let mut prev_dash = false;
-    for c in s.to_lowercase().chars() {
+    for c in lower.chars() {
         if c.is_ascii_alphanumeric() {
             out.push(c);
             prev_dash = false;
@@ -224,28 +261,41 @@ pub fn slug(s: &str) -> String {
             prev_dash = true;
         }
     }
-    let trimmed = out.trim_matches('-');
-    // No ASCII letters or digits (CJK, Arabic, emoji): hash the title so distinct titles keep
-    // distinct URIs. Truncated long titles are left as they were, to keep their old URIs.
-    if trimmed.is_empty() && !s.trim().is_empty() {
-        use sha2::{Digest, Sha256};
-        let h = Sha256::digest(s.trim().to_lowercase().as_bytes());
-        return h[..8].iter().map(|b| format!("{b:02x}")).collect();
-    }
-    trimmed.chars().take(60).collect()
+    out.trim_matches('-').to_string()
+}
+
+/// The first `n` hex digits of sha256 over the trimmed, lowercased title.
+fn title_hash(s: &str, n: usize) -> String {
+    use sha2::{Digest, Sha256};
+    let h = Sha256::digest(s.trim().to_lowercase().as_bytes());
+    h.iter().map(|b| format!("{b:02x}")).collect::<String>()[..n].to_string()
 }
 
 /// daimon://<namespace>/<kind>/<slug>
 pub fn make_uri(namespace: &str, kind: Kind, title: &str) -> String {
-    format!("daimon://{}/{}/{}", namespace.trim_matches('/'), kind.as_str(), slug(title))
+    uri_with_slug(namespace, kind, &slug(title))
+}
+
+/// The uri for a slug already computed (`slug` or `legacy_slug`).
+pub fn uri_with_slug(namespace: &str, kind: Kind, slug: &str) -> String {
+    format!(
+        "daimon://{}/{}/{}",
+        namespace.trim_matches('/'),
+        kind.as_str(),
+        slug
+    )
 }
 
 /// Parse a template markdown file with a YAML-ish frontmatter header into
 /// (kind, namespace, title, body). Only `kind`, `namespace`, `title` keys are read.
 pub fn parse_frontmatter(text: &str) -> Result<(Kind, String, String, String), String> {
     let t = text.trim_start();
-    let rest = t.strip_prefix("---").ok_or("missing frontmatter (expected a leading ---)")?;
-    let end = rest.find("\n---").ok_or("unterminated frontmatter (expected a closing ---)")?;
+    let rest = t
+        .strip_prefix("---")
+        .ok_or("missing frontmatter (expected a leading ---)")?;
+    let end = rest
+        .find("\n---")
+        .ok_or("unterminated frontmatter (expected a closing ---)")?;
     let header = &rest[..end];
     let body = rest[end + 4..].trim_start_matches(['\n', '\r']).to_string();
 
@@ -290,10 +340,24 @@ mod tests {
 
     #[test]
     fn valid_write_scope_is_printable_ascii_without_commas() {
-        for ok in ["", "room:abc123", "user:bob", "user:Jane Doe", "room:a-b_c.d@e", "~!"] {
+        for ok in [
+            "",
+            "room:abc123",
+            "user:bob",
+            "user:Jane Doe",
+            "room:a-b_c.d@e",
+            "~!",
+        ] {
             assert!(valid_write_scope(ok), "{ok:?}");
         }
-        for bad in ["room:caf\u{e9}", "room:a,room:b", "room\tx", "room\nx", "a\u{7f}", "\u{0}"] {
+        for bad in [
+            "room:caf\u{e9}",
+            "room:a,room:b",
+            "room\tx",
+            "room\nx",
+            "a\u{7f}",
+            "\u{0}",
+        ] {
             assert!(!valid_write_scope(bad), "{bad:?}");
         }
     }
@@ -306,11 +370,92 @@ mod tests {
 
     #[test]
     fn slug_of_non_ascii_titles_is_distinct_and_stable() {
-        let (a, b, c) = (slug("\u{4eca}\u{65e5}\u{306e}\u{30e1}\u{30e2}"), slug("\u{645}\u{644}\u{627}\u{62d}\u{638}\u{629}"), slug("\u{1f600}"));
+        let (a, b, c) = (
+            slug("\u{4eca}\u{65e5}\u{306e}\u{30e1}\u{30e2}"),
+            slug("\u{645}\u{644}\u{627}\u{62d}\u{638}\u{629}"),
+            slug("\u{1f600}"),
+        );
         assert!(a.len() == 16 && a != b && b != c && a != c, "{a} {b} {c}");
         assert_eq!(a, slug("\u{4eca}\u{65e5}\u{306e}\u{30e1}\u{30e2}"));
         // Same rule as the ASCII path: case and outer spaces do not make a new record.
-        assert_eq!(slug("\u{41f}\u{440}\u{438}\u{432}\u{435}\u{442}"), slug("  \u{43f}\u{440}\u{438}\u{432}\u{435}\u{442} "));
+        assert_eq!(
+            slug("\u{41f}\u{440}\u{438}\u{432}\u{435}\u{442}"),
+            slug("  \u{43f}\u{440}\u{438}\u{432}\u{435}\u{442} ")
+        );
+    }
+
+    #[test]
+    fn slug_golden_stable_titles_keep_their_uris() {
+        // Values from the pre-fix code. Every title here has no non-ASCII letter or digit, or
+        // no ASCII one, so its uri must not move. Pure non-ASCII titles keep the 16-hex hash.
+        let cases = [
+            ("Ride along on ma8e!", "ride-along-on-ma8e"),
+            ("  weird __ spacing  ", "weird-spacing"),
+            ("Plan \u{2014} draft", "plan-draft"),
+            ("Hello, world", "hello-world"),
+            ("Lock LanceDB", "lock-lancedb"),
+            ("Launch \u{1f680} now", "launch-now"),
+            ("Notes: \u{201c}smart\u{201d} \u{2013} dash & more", "notes-smart-dash-more"),
+            ("copyright \u{a9} 2026 team", "copyright-2026-team"),
+            ("done\u{3002}", "done"),
+            ("v1.2.3 release notes", "v1-2-3-release-notes"),
+            ("a-b_c.d", "a-b-c-d"),
+            ("   ", ""),
+            ("!!!", "e84c538e7fe25073"),
+            (
+                "The quick brown fox jumps over the lazy dog and keeps running far past sixty characters",
+                "the-quick-brown-fox-jumps-over-the-lazy-dog-and-keeps-runnin",
+            ),
+            ("ORDER  book", "order-book"),
+            ("\u{65e5}\u{672c}\u{8a9e}", "77710aedc74ecfa3"),
+            ("\u{30e9}\u{30a4}\u{30d6}", "eccfefff38f59e4e"),
+            ("\u{41f}\u{440}\u{438}\u{432}\u{435}\u{442} \u{43c}\u{438}\u{440}", "527c01ee137e87ea"),
+            ("  \u{645}\u{631}\u{627}\u{62c}\u{639}\u{629}  ", "c18e0d550ebebb1a"),
+        ];
+        for (title, want) in cases {
+            assert_eq!(slug(title), want, "{title:?}");
+        }
+        // 59 letters, then a space: the 60th char of the slug is the dash, and it is kept.
+        let long = format!("{} bbb", "a".repeat(59));
+        assert_eq!(slug(&long), format!("{}-", "a".repeat(59)));
+    }
+
+    #[test]
+    fn slug_golden_mixed_titles_get_an_ascii_prefix_and_a_hash() {
+        // ASCII slug (capped at 51, trailing dash trimmed), then '-' and the first 8 hex of
+        // sha256 of the trimmed lowercase title.
+        let cases = [
+            ("\u{65e5}\u{672c}\u{8a9e} notes", "notes-2f8ca0d3"),
+            ("\u{30e9}\u{30a4}\u{30d6} notes", "notes-eb034cc5"),
+            ("caf\u{e9}", "caf-850f7dc4"),
+            ("R\u{e9}sum\u{e9}", "r-sum-e9f7b5b6"),
+            ("na\u{ef}ve plan", "na-ve-plan-1a4a314e"),
+            ("Plan \u{8a08}\u{753b}", "plan-b7a465f9"),
+            ("M\u{fc}ller report", "m-ller-report-c6261761"),
+            ("\u{c4}rger", "rger-55fb019d"),
+            ("notes \u{f1}", "notes-da253623"),
+            ("\u{dc}n\u{ef}c\u{f6}d\u{e9} 2026", "n-c-d-2026-889275af"),
+        ];
+        for (title, want) in cases {
+            assert_eq!(slug(title), want, "{title:?}");
+        }
+    }
+
+    #[test]
+    fn mixed_script_titles_get_distinct_uris() {
+        let titles = [
+            "\u{65e5}\u{672c}\u{8a9e} notes",
+            "notes",
+            "\u{30e9}\u{30a4}\u{30d6} notes",
+            "caf\u{e9}",
+            "cafe",
+            "caf",
+        ];
+        let uris: std::collections::HashSet<String> = titles
+            .iter()
+            .map(|t| make_uri("resources/notes", Kind::Memory, t))
+            .collect();
+        assert_eq!(uris.len(), titles.len(), "{uris:?}");
     }
 
     #[test]
@@ -319,14 +464,34 @@ mod tests {
         // (Persona/Protocol) and Memory included: persona() and the MCP instructions field
         // depend on those resolving.
         for k in [
-            Kind::Decision, Kind::Runbook, Kind::IncidentSummary, Kind::ServiceTopology,
-            Kind::KnownFailureMode, Kind::RemediationPattern, Kind::ProjectConvention,
-            Kind::AgentLesson, Kind::ResourceSummary, Kind::Persona, Kind::Protocol,
-            Kind::Reminder, Kind::Memory, Kind::Skill,
-            Kind::Org, Kind::Engagement, Kind::Product, Kind::SolutionStack,
-            Kind::Person, Kind::Framework, Kind::Site,
+            Kind::Decision,
+            Kind::Runbook,
+            Kind::IncidentSummary,
+            Kind::ServiceTopology,
+            Kind::KnownFailureMode,
+            Kind::RemediationPattern,
+            Kind::ProjectConvention,
+            Kind::AgentLesson,
+            Kind::ResourceSummary,
+            Kind::Persona,
+            Kind::Protocol,
+            Kind::Reminder,
+            Kind::Memory,
+            Kind::Skill,
+            Kind::Org,
+            Kind::Engagement,
+            Kind::Product,
+            Kind::SolutionStack,
+            Kind::Person,
+            Kind::Framework,
+            Kind::Site,
         ] {
-            assert_eq!(Kind::from_str(k.as_str()), Some(k), "kind {:?} must round-trip", k);
+            assert_eq!(
+                Kind::from_str(k.as_str()),
+                Some(k),
+                "kind {:?} must round-trip",
+                k
+            );
         }
         // the short aliases dm-lite briefly emitted still resolve
         assert_eq!(Kind::from_str("incident"), Some(Kind::IncidentSummary));
@@ -337,11 +502,31 @@ mod tests {
 
     #[test]
     fn is_entity_only_for_entity_kinds() {
-        for k in [Kind::Org, Kind::Engagement, Kind::Product, Kind::SolutionStack, Kind::Person, Kind::Framework, Kind::Site] {
+        for k in [
+            Kind::Org,
+            Kind::Engagement,
+            Kind::Product,
+            Kind::SolutionStack,
+            Kind::Person,
+            Kind::Framework,
+            Kind::Site,
+        ] {
             assert!(k.is_entity(), "{:?} should be an entity", k);
         }
-        for k in [Kind::Persona, Kind::Protocol, Kind::Decision, Kind::Memory, Kind::Reminder, Kind::AgentLesson, Kind::Skill] {
-            assert!(!k.is_entity(), "{:?} must not be an entity (would pollute non-entity layers)", k);
+        for k in [
+            Kind::Persona,
+            Kind::Protocol,
+            Kind::Decision,
+            Kind::Memory,
+            Kind::Reminder,
+            Kind::AgentLesson,
+            Kind::Skill,
+        ] {
+            assert!(
+                !k.is_entity(),
+                "{:?} must not be an entity (would pollute non-entity layers)",
+                k
+            );
         }
     }
 
@@ -354,8 +539,14 @@ mod tests {
     #[test]
     fn new_now_is_open_ended_on_both_axes() {
         let e = Entry::new_now(
-            "daimon://x".into(), Kind::Memory, "x".into(), "t".into(),
-            "b".into(), vec![], 50, "daimon://x".into(),
+            "daimon://x".into(),
+            Kind::Memory,
+            "x".into(),
+            "t".into(),
+            "b".into(),
+            vec![],
+            50,
+            "daimon://x".into(),
         );
         assert!(e.valid_to_ms.is_none() && e.system_to_ms.is_none());
         assert_eq!(e.valid_from_ms, e.system_from_ms);

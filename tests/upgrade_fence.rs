@@ -66,7 +66,11 @@ impl Install {
         std::fs::copy(env!("CARGO_BIN_EXE_dmem"), &real).unwrap();
         let link = link_dir.join("dmem");
         symlink(&real, &link).unwrap();
-        Install { scratch, real, link }
+        Install {
+            scratch,
+            real,
+            link,
+        }
     }
 
     /// The marker, beside the real file.
@@ -109,7 +113,12 @@ impl Proxy {
                 Err(_) => return,
             }
         });
-        Proxy { port, hits, stop, thread: Some(thread) }
+        Proxy {
+            port,
+            hits,
+            stop,
+            thread: Some(thread),
+        }
     }
 
     /// The number of connections made so far; call it after the process under test has exited.
@@ -148,7 +157,14 @@ fn run(install: &Install, exe: &Path, args: &[&str], env: &[(&str, Option<&str>)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    for k in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+    for k in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
         cmd.env(k, &url);
     }
     for (k, v) in env {
@@ -177,7 +193,12 @@ fn run(install: &Install, exe: &Path, args: &[&str], env: &[(&str, Option<&str>)
     if let Some(mut p) = child.stderr.take() {
         let _ = p.read_to_string(&mut stderr);
     }
-    Run { code: status.code(), stdout, stderr, connections: proxy.finish() }
+    Run {
+        code: status.code(),
+        stdout,
+        stderr,
+        connections: proxy.finish(),
+    }
 }
 
 /// `spawn`, again for a moment when the kernel says the file is busy: another test's `fork`
@@ -198,9 +219,23 @@ fn spawn(cmd: &mut Command) -> std::process::Child {
 
 /// A refused upgrade: exit status 3, the installer named, no output of an upgrade, no connection.
 fn assert_refused(r: &Run, what: &str) {
-    assert_eq!(r.code, Some(3), "{what}: exit status; stdout {:?}, stderr {:?}", r.stdout, r.stderr);
-    assert!(r.stderr.contains("dmem upgrade refused"), "{what}: {:?}", r.stderr);
-    assert!(r.stderr.contains("daimon-expert upgrade"), "{what}: {:?}", r.stderr);
+    assert_eq!(
+        r.code,
+        Some(3),
+        "{what}: exit status; stdout {:?}, stderr {:?}",
+        r.stdout,
+        r.stderr
+    );
+    assert!(
+        r.stderr.contains("dmem upgrade refused"),
+        "{what}: {:?}",
+        r.stderr
+    );
+    assert!(
+        r.stderr.contains("daimon-expert upgrade"),
+        "{what}: {:?}",
+        r.stderr
+    );
     assert!(r.stdout.is_empty(), "{what}: printed {:?}", r.stdout);
     assert_eq!(r.connections, 0, "{what}: a refused upgrade connected");
 }
@@ -210,7 +245,12 @@ fn the_marker_beside_the_real_file_stops_every_form_of_upgrade() {
     let i = Install::new("marker");
     i.mark_managed();
     for exe in [&i.real, &i.link] {
-        for args in [&["upgrade"][..], &["upgrade", "--yes"], &["upgrade", "-y"], &["upgrade", "--pre", "--yes"]] {
+        for args in [
+            &["upgrade"][..],
+            &["upgrade", "--yes"],
+            &["upgrade", "-y"],
+            &["upgrade", "--pre", "--yes"],
+        ] {
             let r = run(&i, exe, args, &[]);
             assert_refused(&r, &format!("{} {}", exe.display(), args.join(" ")));
         }
@@ -223,7 +263,11 @@ fn the_variable_stops_upgrade_where_there_is_no_marker() {
     for v in ["1", "true", "On", " yes "] {
         let r = run(&i, &i.real, &["upgrade", "--yes"], &[(VAR, Some(v))]);
         assert_refused(&r, &format!("{VAR}={v:?}"));
-        assert!(r.stderr.contains(VAR), "the message names the variable: {:?}", r.stderr);
+        assert!(
+            r.stderr.contains(VAR),
+            "the message names the variable: {:?}",
+            r.stderr
+        );
     }
 }
 
@@ -233,8 +277,17 @@ fn an_install_nothing_marks_goes_on_to_its_usual_checks() {
     let i = Install::new("control");
     for env in [None, Some("0"), Some("false"), Some("")] {
         let r = run(&i, &i.link, &["upgrade", "--yes"], &[(VAR, env)]);
-        assert_ne!(r.code, Some(3), "{env:?}: not refused; stderr {:?}", r.stderr);
-        assert!(r.connections >= 1, "{env:?}: it never tried the network; stderr {:?}", r.stderr);
+        assert_ne!(
+            r.code,
+            Some(3),
+            "{env:?}: not refused; stderr {:?}",
+            r.stderr
+        );
+        assert!(
+            r.connections >= 1,
+            "{env:?}: it never tried the network; stderr {:?}",
+            r.stderr
+        );
     }
 }
 

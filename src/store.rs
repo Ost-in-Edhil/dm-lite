@@ -26,12 +26,21 @@ pub trait MemoryStore {
     /// (a literal prefix, never a pattern). The restriction is part of the query, so the
     /// `limit` counts only matching records: a small folder is not crowded out by a large one.
     /// Empty `prefixes` = no restriction.
-    fn recall_scored_in(&self, query: &str, limit: usize, prefixes: &[String]) -> Result<Vec<(Entry, f64)>>;
+    fn recall_scored_in(
+        &self,
+        query: &str,
+        limit: usize,
+        prefixes: &[String],
+    ) -> Result<Vec<(Entry, f64)>>;
 
     /// Live records best first (scores dropped). Derived from `recall_scored` so there is a single
     /// query path; callers that do not need magnitudes use this.
     fn recall(&self, query: &str, limit: usize) -> Result<Vec<Entry>> {
-        Ok(self.recall_scored(query, limit)?.into_iter().map(|(e, _)| e).collect())
+        Ok(self
+            .recall_scored(query, limit)?
+            .into_iter()
+            .map(|(e, _)| e)
+            .collect())
     }
 
     /// Recent high-importance live records (empty-query recall, for SessionStart).
@@ -46,12 +55,23 @@ pub trait MemoryStore {
     /// governance goes to everyone) plus those under `agents/<a>` (that agent's own); another
     /// agent's `agents/<b>/...` records are excluded. Filtering happens at the query so the
     /// LIMIT applies to the visible set, not before it.
-    fn by_kind_for_agent(&self, kind: &str, agent: Option<&str>, limit: usize) -> Result<Vec<Entry>>;
+    fn by_kind_for_agent(
+        &self,
+        kind: &str,
+        agent: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Entry>>;
 
     /// Recall as the store existed AS OF system-time `as_of_ms`, for facts VALID AT
     /// `valid_ms`. Keyword-only (the FTS + vector indexes hold only the current version);
     /// a linear scan over history reconstructs the past slice. Best first.
-    fn recall_as_of(&self, query: &str, limit: usize, as_of_ms: i64, valid_ms: i64) -> Result<Vec<Entry>>;
+    fn recall_as_of(
+        &self,
+        query: &str,
+        limit: usize,
+        as_of_ms: i64,
+        valid_ms: i64,
+    ) -> Result<Vec<Entry>>;
 
     /// All recorded versions of a uri, newest system-time first (full append-only lineage).
     fn history(&self, uri: &str, limit: usize) -> Result<Vec<Entry>>;
@@ -105,6 +125,11 @@ pub trait MemoryStore {
     /// no-op). Edges are curated relations, not bitemporal facts: re-deriving them is safe.
     fn link(&self, from_uri: &str, to_uri: &str, rel: &str) -> Result<()>;
 
+    /// Derive the `links` edges of every live record from its `[[name]]` references; idempotent.
+    /// Saves already do this per record (#60), so this is a repair, not routine upkeep. Returns the
+    /// number of references that resolved.
+    fn rebuild_links(&self) -> Result<usize>;
+
     /// Remove a specific edge. Returns how many rows were deleted (0 or 1).
     fn unlink(&self, from_uri: &str, to_uri: &str, rel: &str) -> Result<usize>;
 
@@ -143,7 +168,11 @@ pub trait MemoryStore {
             let mut next: Vec<(String, f64)> = Vec::new();
             for (u, w) in &frontier {
                 for edge in self.edges_of(u)? {
-                    let other = if edge.from_uri == *u { &edge.to_uri } else { &edge.from_uri };
+                    let other = if edge.from_uri == *u {
+                        &edge.to_uri
+                    } else {
+                        &edge.from_uri
+                    };
                     if other == u || seed_set.contains(other.as_str()) {
                         continue;
                     }
@@ -167,7 +196,13 @@ pub trait MemoryStore {
                             }
                             best.insert(
                                 other.clone(),
-                                NeighborHit { uri: other.clone(), hop, via: u.clone(), rel: edge.rel.clone(), score },
+                                NeighborHit {
+                                    uri: other.clone(),
+                                    hop,
+                                    via: u.clone(),
+                                    rel: edge.rel.clone(),
+                                    score,
+                                },
                             );
                             next.push((other.clone(), score));
                         }

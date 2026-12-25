@@ -99,6 +99,10 @@ pub struct LocalMemory {
     /// `X-DM-Write-Scope`? That is the operator, who keeps the migration levers of
     /// `import_record_at` when it writes as a room. False unless set (fail closed).
     scope_unbound: bool,
+    /// Is this request one an HTTP tenant token made (server mode, per request, beside the identity)?
+    /// Then it may not import a skill record, by any token (#43). False unless set: the embedded
+    /// operator and the root admin route write skills.
+    http_tenant: bool,
     /// Shared (`Arc`) so work outside the tenant lock can reach it: `dmem serve` re-embeds the
     /// records a keyword-only period left without a vector while requests go on.
     #[cfg(feature = "zvec")]
@@ -134,10 +138,16 @@ pub struct EmbedPlan {
 
 impl EmbedPlan {
     pub fn doc(body: impl Into<String>) -> Self {
-        Self { docs: vec![body.into()], queries: Vec::new() }
+        Self {
+            docs: vec![body.into()],
+            queries: Vec::new(),
+        }
     }
     pub fn query(q: impl Into<String>) -> Self {
-        Self { docs: Vec::new(), queries: vec![q.into()] }
+        Self {
+            docs: Vec::new(),
+            queries: vec![q.into()],
+        }
     }
     pub fn is_empty(&self) -> bool {
         self.docs.is_empty() && self.queries.is_empty()
@@ -203,11 +213,16 @@ fn make_embedder() -> std::sync::Arc<dyn crate::embedder::Embedder> {
 /// The process-wide embedder and, when the model did not load and the placeholder stands in,
 /// why (the refusal or the degraded warning carries it).
 #[cfg(feature = "zvec")]
-static EMBEDDER: std::sync::OnceLock<(std::sync::Arc<dyn crate::embedder::Embedder>, Option<String>)> =
-    std::sync::OnceLock::new();
+static EMBEDDER: std::sync::OnceLock<(
+    std::sync::Arc<dyn crate::embedder::Embedder>,
+    Option<String>,
+)> = std::sync::OnceLock::new();
 
 #[cfg(feature = "zvec")]
-fn loaded_embedder() -> &'static (std::sync::Arc<dyn crate::embedder::Embedder>, Option<String>) {
+fn loaded_embedder() -> &'static (
+    std::sync::Arc<dyn crate::embedder::Embedder>,
+    Option<String>,
+) {
     EMBEDDER.get_or_init(build_embedder)
 }
 
@@ -229,7 +244,10 @@ pub fn warm_embedder() {
             "dmem: embedder={} model={} cache={} ({})",
             d.name,
             d.model_id.as_deref().unwrap_or("?"),
-            d.cache_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "unknown".into()),
+            d.cache_dir
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "unknown".into()),
             if d.cache_present {
                 "cached"
             } else if crate::embedder::hf_hub_offline() {
@@ -246,7 +264,10 @@ pub fn warm_embedder() {
 /// the model does not load, the placeholder stands in and the error comes back with it:
 /// `enforce_model_requirement` refuses with it, or warns with it under `DM_REQUIRE_MODEL=0`.
 #[cfg(feature = "zvec")]
-fn build_embedder() -> (std::sync::Arc<dyn crate::embedder::Embedder>, Option<String>) {
+fn build_embedder() -> (
+    std::sync::Arc<dyn crate::embedder::Embedder>,
+    Option<String>,
+) {
     use crate::embedder::Embedder;
     use std::sync::Arc;
     type Loaded = std::result::Result<Arc<dyn Embedder>, String>;
@@ -258,7 +279,11 @@ fn build_embedder() -> (std::sync::Arc<dyn crate::embedder::Embedder>, Option<St
     let loaded: Loaded = crate::embedder::CandleEmbedder::new()
         .map(|e| Arc::new(e) as Arc<dyn Embedder>)
         .map_err(|e| format!("candle: {e:#}"));
-    #[cfg(all(feature = "model2vec", not(feature = "fastembed"), not(feature = "candle")))]
+    #[cfg(all(
+        feature = "model2vec",
+        not(feature = "fastembed"),
+        not(feature = "candle")
+    ))]
     let loaded: Loaded = crate::embedder::Model2VecEmbedder::new()
         .map(|e| Arc::new(e) as Arc<dyn Embedder>)
         .map_err(|e| format!("model2vec: {e:#}"));
@@ -267,7 +292,10 @@ fn build_embedder() -> (std::sync::Arc<dyn crate::embedder::Embedder>, Option<St
     let loaded: Loaded = Ok(Arc::new(crate::embedder::HashEmbedder::new()));
     match loaded.and_then(|e| probe_embedder(&*e).map(|()| e)) {
         Ok(e) => (e, None),
-        Err(e) => (Arc::new(crate::embedder::HashEmbedder::new()), Some(e.replace('\n', " "))),
+        Err(e) => (
+            Arc::new(crate::embedder::HashEmbedder::new()),
+            Some(e.replace('\n', " ")),
+        ),
     }
 }
 
@@ -288,8 +316,13 @@ fn probe_embedder(e: &dyn crate::embedder::Embedder) -> std::result::Result<(), 
     } else {
         return Ok(());
     };
-    let model = crate::embedder::active_embedder_diag().model_id.unwrap_or_else(|| e.name().to_string());
-    Err(format!("{}: {model} embeds a probe text as {bad}; dmem needs a non-zero {DIM}-d vector", e.name()))
+    let model = crate::embedder::active_embedder_diag()
+        .model_id
+        .unwrap_or_else(|| e.name().to_string());
+    Err(format!(
+        "{}: {model} embeds a probe text as {bad}; dmem needs a non-zero {DIM}-d vector",
+        e.name()
+    ))
 }
 
 /// `DM_REQUIRE_MODEL` (`required`, the default): refuse unless a real embedding model is active.
@@ -308,7 +341,8 @@ pub fn check_model_requirement(embedder_name: Option<&str>, required: bool) -> R
 /// The one error for a required model that is not there: which model, why it did not load, the
 /// cache dmem looked in, how to pre-install the model, and the escape hatch.
 fn model_refusal(embedder_name: Option<&str>) -> String {
-    const HATCH: &str = "The model is required unless DM_REQUIRE_MODEL is set to 0 (or false, no), which runs on \
+    const HATCH: &str =
+        "The model is required unless DM_REQUIRE_MODEL is set to 0 (or false, no), which runs on \
                          the placeholder with degraded recall: for tests and development only.";
     let d = crate::embedder::active_embedder_diag();
     match (embedder_name, d.model_id) {
@@ -379,7 +413,11 @@ pub struct VectorIndexRequired(pub String);
 
 impl std::fmt::Display for VectorIndexRequired {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "DM_REQUIRE_VECTORS is set and the vector index did not open: {}", self.0)
+        write!(
+            f,
+            "DM_REQUIRE_VECTORS is set and the vector index did not open: {}",
+            self.0
+        )
     }
 }
 
@@ -417,11 +455,13 @@ pub const EXPLICIT_WRITE_SCOPE_REQUIRED: &str = "this tenant requires an explici
 pub const IMPORTANCE_IS_SET_BY_THE_OPERATOR: &str = "importance is set by the operator";
 
 /// The refusal of an import of a governance kind (persona, protocol) by a write-restricted identity.
-pub const GOVERNANCE_KINDS_ARE_SET_BY_THE_OPERATOR: &str = "persona and protocol records are set by the operator";
+pub const GOVERNANCE_KINDS_ARE_SET_BY_THE_OPERATOR: &str =
+    "persona and protocol records are set by the operator";
 
-/// The refusal of an import of a skill record by a write-restricted identity: a skill is projected
-/// into every client's `~/.claude/skills`, so only the operator (`dmem skills import`) may write one.
-pub const SKILL_RECORDS_ARE_SET_BY_THE_OPERATOR: &str = "skill records are set by the operator";
+/// The refusal of an import of a skill record over HTTP, by any tenant token: a skill is projected
+/// into every client's `~/.claude/skills`, so only the operator writes one (#43).
+pub const SKILL_RECORDS_ARE_SET_BY_THE_OPERATOR: &str =
+    "skill records are set by the operator: run `dmem skills import <dir>` on the operator host";
 
 /// The refusal of an import by a write-restricted identity that sets `created_ms`
 /// (backdating is a migration capability of full-tenant writers only).
@@ -440,7 +480,8 @@ pub(crate) fn valid_rel(rel: &str) -> bool {
     let b = rel.as_bytes();
     (1..=32).contains(&b.len())
         && b[0].is_ascii_lowercase()
-        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_' || *c == b'-')
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_' || *c == b'-')
 }
 
 /// The write scope an embedded session takes from `--scope`/`DM_WRITE_SCOPE` (`write`), given
@@ -558,7 +599,10 @@ pub(crate) fn stamp_author(tags: &mut Vec<String>, author: Option<&str>) {
 /// The body `log_decision` saves. Pure, so a caller can embed it before taking the tenant lock
 /// (`EmbedPlan`); the typed save builds its body with the same function.
 pub fn decision_body(title: &str, context: &str, decision: &str, rationale: &str) -> String {
-    format!("# {}\n\n**Context:** {}\n\n**Decision:** {}\n\n**Rationale:** {}\n", title, context, decision, rationale)
+    format!(
+        "# {}\n\n**Context:** {}\n\n**Decision:** {}\n\n**Rationale:** {}\n",
+        title, context, decision, rationale
+    )
 }
 
 /// The body `log_lesson` saves (see `decision_body`).
@@ -568,7 +612,10 @@ pub fn lesson_body(title: &str, lesson: &str) -> String {
 
 /// The body `log_incident` saves (see `decision_body`).
 pub fn incident_body(title: &str, impact: &str, resolution: &str) -> String {
-    format!("# {}\n\n**Impact:** {}\n\n**Resolution:** {}\n", title, impact, resolution)
+    format!(
+        "# {}\n\n**Impact:** {}\n\n**Resolution:** {}\n",
+        title, impact, resolution
+    )
 }
 
 /// The body `add_reminder` saves (see `decision_body`).
@@ -681,7 +728,11 @@ fn floor_survivors_ref(
         // pool in hand is one folder of a larger tenant, so its gated hits stay gated, as they
         // are in a whole-tenant recall.
         let tenant_clears_floor = ref_kw.is_some_and(|r| r >= f.abs_keyword);
-        if survivors.is_empty() && !kw.is_empty() && kw.len() <= small_corpus_max && !tenant_clears_floor {
+        if survivors.is_empty()
+            && !kw.is_empty()
+            && kw.len() <= small_corpus_max
+            && !tenant_clears_floor
+        {
             return kw.iter().map(|(u, _)| u.clone()).collect();
         }
         return survivors;
@@ -731,12 +782,17 @@ fn channel_top(scores: impl Iterator<Item = f64>, reference: Option<f64>) -> f64
 
 const SKILL_REASON: &str = "skill records are not recalled";
 #[cfg(feature = "zvec")]
-const NO_COSINE_REASON: &str = "no cosine hit: hybrid mode keeps only vector candidates that clear the cosine floor";
-const OUTRANKED_REASON: &str = "kept by the floor but cut by the limit or by another scope's copy of the same uri";
+const NO_COSINE_REASON: &str =
+    "no cosine hit: hybrid mode keeps only vector candidates that clear the cosine floor";
+const OUTRANKED_REASON: &str =
+    "kept by the floor but cut by the limit or by another scope's copy of the same uri";
 
 fn keyword_reason(fail: GateFail, score: f64, f: &config::RecallFloor) -> String {
     match fail {
-        GateFail::Absolute => format!("keyword -bm25 {score:.3} below the absolute floor {}", f.abs_keyword),
+        GateFail::Absolute => format!(
+            "keyword -bm25 {score:.3} below the absolute floor {}",
+            f.abs_keyword
+        ),
         GateFail::Relative => format!("keyword -bm25 below {} of the top", f.rel_ratio),
     }
 }
@@ -744,7 +800,10 @@ fn keyword_reason(fail: GateFail, score: f64, f: &config::RecallFloor) -> String
 #[cfg(feature = "zvec")]
 fn cosine_reason(fail: GateFail, score: f64, f: &config::RecallFloor) -> String {
     match fail {
-        GateFail::Absolute => format!("cosine {score:.3} below the absolute floor {}", f.abs_cosine),
+        GateFail::Absolute => format!(
+            "cosine {score:.3} below the absolute floor {}",
+            f.abs_cosine
+        ),
         GateFail::Relative => format!("cosine below {} of the top cosine", f.rel_ratio),
     }
 }
@@ -765,7 +824,12 @@ fn explain_row(e: &Entry) -> (String, HitExplain) {
 }
 
 /// Explain rows of a keyword-only pool, in rank order. `keep` None = the floor is off.
-fn keyword_rows(scored: &[(Entry, f64)], keep: Option<&std::collections::HashSet<String>>, f: &config::RecallFloor, top: f64) -> ExplainRows {
+fn keyword_rows(
+    scored: &[(Entry, f64)],
+    keep: Option<&std::collections::HashSet<String>>,
+    f: &config::RecallFloor,
+    top: f64,
+) -> ExplainRows {
     scored
         .iter()
         .enumerate()
@@ -776,7 +840,9 @@ fn keyword_rows(scored: &[(Entry, f64)], keep: Option<&std::collections::HashSet
             h.kw_score = s.is_finite().then_some(*s);
             h.floor_kept = kept;
             if !kept {
-                h.drop_reason = gate_fail(*s, f.abs_keyword, f.rel_ratio, top).map(|g| keyword_reason(g, *s, f)).unwrap_or_default();
+                h.drop_reason = gate_fail(*s, f.abs_keyword, f.rel_ratio, top)
+                    .map(|g| keyword_reason(g, *s, f))
+                    .unwrap_or_default();
             }
             (scope, h)
         })
@@ -797,13 +863,28 @@ fn hybrid_rows(
     score: &std::collections::HashMap<String, f64>,
 ) -> ExplainRows {
     use std::collections::HashMap;
-    let kw_at: HashMap<&str, (usize, f64)> = kw.iter().enumerate().map(|(i, (k, s))| (k.as_str(), (i + 1, *s))).collect();
-    let vec_at: HashMap<&str, (usize, f64)> = vec.iter().enumerate().map(|(i, (k, s))| (k.as_str(), (i + 1, *s as f64))).collect();
-    let keys = kw.iter().map(|(k, _)| k).chain(vec.iter().map(|(k, _)| k).filter(|k| !kw_at.contains_key(k.as_str())));
+    let kw_at: HashMap<&str, (usize, f64)> = kw
+        .iter()
+        .enumerate()
+        .map(|(i, (k, s))| (k.as_str(), (i + 1, *s)))
+        .collect();
+    let vec_at: HashMap<&str, (usize, f64)> = vec
+        .iter()
+        .enumerate()
+        .map(|(i, (k, s))| (k.as_str(), (i + 1, *s as f64)))
+        .collect();
+    let keys = kw.iter().map(|(k, _)| k).chain(
+        vec.iter()
+            .map(|(k, _)| k)
+            .filter(|k| !kw_at.contains_key(k.as_str())),
+    );
     let mut rows = Vec::new();
     for key in keys {
         let Some(e) = entries.get(key) else { continue };
-        let (k_at, v_at) = (kw_at.get(key.as_str()).copied(), vec_at.get(key.as_str()).copied());
+        let (k_at, v_at) = (
+            kw_at.get(key.as_str()).copied(),
+            vec_at.get(key.as_str()).copied(),
+        );
         let kept = keep.is_none_or(|k| k.contains(key));
         let (scope, mut h) = explain_row(e);
         h.kw_rank = k_at.map(|x| x.0);
@@ -814,8 +895,12 @@ fn hybrid_rows(
         h.rrf = score.get(key).copied().unwrap_or(0.0);
         if !kept {
             h.drop_reason = match (vec.is_empty(), k_at, v_at) {
-                (true, Some((_, s)), _) => gate_fail(s, f.abs_keyword, f.rel_ratio, tops.0).map(|g| keyword_reason(g, s, f)).unwrap_or_default(),
-                (false, _, Some((_, c))) => gate_fail(c, f.abs_cosine, f.rel_ratio, tops.1).map(|g| cosine_reason(g, c, f)).unwrap_or_default(),
+                (true, Some((_, s)), _) => gate_fail(s, f.abs_keyword, f.rel_ratio, tops.0)
+                    .map(|g| keyword_reason(g, s, f))
+                    .unwrap_or_default(),
+                (false, _, Some((_, c))) => gate_fail(c, f.abs_cosine, f.rel_ratio, tops.1)
+                    .map(|g| cosine_reason(g, c, f))
+                    .unwrap_or_default(),
                 _ => NO_COSINE_REASON.to_string(),
             };
         }
@@ -826,7 +911,15 @@ fn hybrid_rows(
 
 /// Set the header of an explanation. A cosine gate that is switched off (`-inf`, the hash
 /// embedder) reports as cosine's lower bound, which admits every cosine.
-fn explain_header(ex: &mut RecallExplain, mode: &str, embedder: &str, f: &config::RecallFloor, pool: usize, keyword_hits: usize, vector_hits: usize) {
+fn explain_header(
+    ex: &mut RecallExplain,
+    mode: &str,
+    embedder: &str,
+    f: &config::RecallFloor,
+    pool: usize,
+    keyword_hits: usize,
+    vector_hits: usize,
+) {
     *ex = RecallExplain {
         mode: mode.into(),
         embedder: embedder.into(),
@@ -845,12 +938,26 @@ fn explain_header(ex: &mut RecallExplain, mode: &str, embedder: &str, f: &config
 /// the results and has no reason yet gets the skill reason or the outranked one.
 fn finish_explain(ex: &mut RecallExplain, mut rows: ExplainRows, out: &[Entry]) {
     for (scope, h) in rows.iter_mut() {
-        h.final_rank = out.iter().position(|o| o.uri == h.uri && o.scope == *scope).map(|i| i + 1);
+        h.final_rank = out
+            .iter()
+            .position(|o| o.uri == h.uri && o.scope == *scope)
+            .map(|i| i + 1);
         if h.final_rank.is_none() && h.drop_reason.is_empty() {
-            h.drop_reason = if h.kind == Kind::Skill.as_str() { SKILL_REASON } else { OUTRANKED_REASON }.to_string();
+            h.drop_reason = if h.kind == Kind::Skill.as_str() {
+                SKILL_REASON
+            } else {
+                OUTRANKED_REASON
+            }
+            .to_string();
         }
     }
-    let best = |h: &HitExplain| h.kw_rank.into_iter().chain(h.vec_rank).min().unwrap_or(usize::MAX);
+    let best = |h: &HitExplain| {
+        h.kw_rank
+            .into_iter()
+            .chain(h.vec_rank)
+            .min()
+            .unwrap_or(usize::MAX)
+    };
     rows.sort_by_key(|(_, h)| (h.final_rank.is_none(), h.final_rank.unwrap_or(0), best(h)));
     ex.hits = rows.into_iter().map(|(_, h)| h).collect();
 }
@@ -859,7 +966,10 @@ fn finish_explain(ex: &mut RecallExplain, mut rows: ExplainRows, out: &[Entry]) 
 /// record - per (uri, scope) - rather than the pre-0.3.7 one vector per uri.
 #[cfg(feature = "zvec")]
 fn slot_marker(vdir: &std::path::Path) -> std::path::PathBuf {
-    let name = vdir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = vdir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     vdir.with_file_name(format!("{name}.scope-slots"))
 }
 
@@ -873,13 +983,19 @@ fn slot_marker(vdir: &std::path::Path) -> std::path::PathBuf {
 /// before the backfill starts and removed when it ends, so an interrupted one resumes.
 #[cfg(feature = "zvec")]
 pub(crate) fn backfill_marker(vdir: &std::path::Path) -> std::path::PathBuf {
-    let name = vdir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = vdir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     vdir.with_file_name(format!("{name}.backfill"))
 }
 
 #[cfg(feature = "zvec")]
 pub(crate) fn backfill_progress(vdir: &std::path::Path) -> std::path::PathBuf {
-    let name = vdir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = vdir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     vdir.with_file_name(format!("{name}.backfill.progress"))
 }
 
@@ -898,15 +1014,24 @@ pub fn backfill_vectors(
     // Every uri the store has ever held (global ones too, which the slot migration skips),
     // in uri order (`uris_changed_since` sorts by uri, binary collation = Rust str order), so
     // the checkpoint resumes exactly where an interrupted run stopped.
-    let done_through = std::fs::read_to_string(&progress).ok().filter(|s| !s.is_empty());
+    let done_through = std::fs::read_to_string(&progress)
+        .ok()
+        .filter(|s| !s.is_empty());
     let uris = store.uris_changed_since(i64::MIN / 2)?;
-    let todo: Vec<&String> = uris.iter().filter(|u| done_through.as_deref().is_none_or(|d| u.as_str() > d)).collect();
+    let todo: Vec<&String> = uris
+        .iter()
+        .filter(|u| done_through.as_deref().is_none_or(|d| u.as_str() > d))
+        .collect();
     if !todo.is_empty() {
         eprintln!(
             "dmem: backfilling the vector index from the database: {} of {} uri(s) to do{}",
             todo.len(),
             uris.len(),
-            if done_through.is_some() { " (resuming an interrupted run)" } else { "" }
+            if done_through.is_some() {
+                " (resuming an interrupted run)"
+            } else {
+                ""
+            }
         );
     }
     let mut n = 0usize;
@@ -914,7 +1039,11 @@ pub fn backfill_vectors(
         n += migrate_uri_slots(store, vindex, embedder, uri)?;
         write_slot_checkpoint(&progress, uri);
         if (i + 1) % 100 == 0 {
-            eprintln!("dmem: vector index backfill: {}/{} uri(s) done", i + 1, todo.len());
+            eprintln!(
+                "dmem: vector index backfill: {}/{} uri(s) done",
+                i + 1,
+                todo.len()
+            );
         }
     }
     let _ = vindex.flush();
@@ -924,7 +1053,10 @@ pub fn backfill_vectors(
 }
 
 fn slot_progress(vdir: &std::path::Path) -> std::path::PathBuf {
-    let name = vdir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = vdir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     vdir.with_file_name(format!("{name}.scope-slots.progress"))
 }
 
@@ -972,7 +1104,10 @@ fn open_vector_index(
 ) -> Result<Option<crate::zvec_index::ZvecIndex>> {
     // A purge's rebuild that a stop interrupted: its old files hold what the purge erased.
     if let Err(e) = crate::zvec_index::finish_interrupted_rebuild(vdir) {
-        eprintln!("dmem: vector index {}: could not finish an interrupted rebuild ({e:#})", vdir.display());
+        eprintln!(
+            "dmem: vector index {}: could not finish an interrupted rebuild ({e:#})",
+            vdir.display()
+        );
     }
     // Never hand zvec a torn index: its native open dies with SIGSEGV on an empty manifest,
     // and a process that crashes opening a tenant crashes on every restart. Move it aside
@@ -1018,7 +1153,10 @@ fn open_vector_index(
                     Err(e) => {
                         eprintln!("dmem: vector index {} failed its open probe ({why}) and could not be moved aside ({e:#}); it is not opened", vdir.display());
                         if require_vectors {
-                            return Err(VectorIndexRequired(format!("vector index failed its open probe ({why})")).into());
+                            return Err(VectorIndexRequired(format!(
+                                "vector index failed its open probe ({why})"
+                            ))
+                            .into());
                         }
                         return Ok(None);
                     }
@@ -1045,7 +1183,10 @@ fn open_vector_index(
                 fresh = true;
                 opened = crate::zvec_index::ZvecIndex::open(vdir);
             }
-            Err(e) => eprintln!("dmem: vector index {} was never finished and could not be moved aside ({e:#})", vdir.display()),
+            Err(e) => eprintln!(
+                "dmem: vector index {} was never finished and could not be moved aside ({e:#})",
+                vdir.display()
+            ),
         }
     }
     let vindex = match opened {
@@ -1057,7 +1198,10 @@ fn open_vector_index(
         }
         Err(e) => {
             crate::metrics::zvec_failure(crate::metrics::ZvecOp::Open);
-            eprintln!("dmem: zvec vector index unavailable ({:#}); falling back to keyword-only recall", e);
+            eprintln!(
+                "dmem: zvec vector index unavailable ({:#}); falling back to keyword-only recall",
+                e
+            );
             return Ok(None);
         }
     };
@@ -1066,7 +1210,9 @@ fn open_vector_index(
     if !fresh && !marker.exists() {
         match migrate_vector_slots(store, &vindex, embedder, &progress) {
             Ok(0) => {}
-            Ok(n) => eprintln!("dmem: vector index re-keyed per scope ({n} record vector(s) rebuilt)"),
+            Ok(n) => {
+                eprintln!("dmem: vector index re-keyed per scope ({n} record vector(s) rebuilt)")
+            }
             Err(e) => {
                 crate::metrics::zvec_failure(crate::metrics::ZvecOp::Migrate);
                 eprintln!("dmem: vector index per-scope migration failed ({e:#}); it resumes on the next open");
@@ -1077,7 +1223,10 @@ fn open_vector_index(
     if !marker.exists() {
         let note = "vector slots are per (uri, scope) - written by dmem 0.3.7+; delete to re-run the migration\n";
         if let Err(e) = std::fs::write(&marker, note) {
-            eprintln!("dmem: could not write {} ({e}); the slot migration re-runs next open", marker.display());
+            eprintln!(
+                "dmem: could not write {} ({e}); the slot migration re-runs next open",
+                marker.display()
+            );
             return Ok(Some(vindex));
         }
     }
@@ -1089,15 +1238,24 @@ fn open_vector_index(
         // A checkpoint of an interrupted backfill belongs to the old index; the new one is empty.
         let _ = std::fs::remove_file(backfill_progress(vdir));
     }
-    if fresh && !store.uris_changed_since(i64::MIN / 2).map(|u| u.is_empty()).unwrap_or(true) {
+    if fresh
+        && !store
+            .uris_changed_since(i64::MIN / 2)
+            .map(|u| u.is_empty())
+            .unwrap_or(true)
+    {
         if let Err(e) = std::fs::write(&marker, "this index was created while the database had records: their vectors are being rebuilt; delete to skip\n") {
             eprintln!("dmem: could not write {} ({e}); the records already saved get no vector until `dmem reindex_embeddings`", marker.display());
         }
     }
     if marker.exists() && !defer_backfill {
         match backfill_vectors(store, &vindex, embedder, vdir) {
-            Ok(n) => eprintln!("dmem: vector index backfilled from the database ({n} record vector(s))"),
-            Err(e) => eprintln!("dmem: vector index backfill failed ({e:#}); it resumes on the next open"),
+            Ok(n) => {
+                eprintln!("dmem: vector index backfilled from the database ({n} record vector(s))")
+            }
+            Err(e) => {
+                eprintln!("dmem: vector index backfill failed ({e:#}); it resumes on the next open")
+            }
         }
     }
     Ok(Some(vindex))
@@ -1109,7 +1267,10 @@ fn open_vector_index(
 #[cfg(feature = "zvec")]
 pub(crate) fn write_slot_checkpoint(progress: &std::path::Path, uri: &str) {
     let tmp = progress.with_extension("progress.tmp");
-    if std::fs::write(&tmp, uri).and_then(|_| std::fs::rename(&tmp, progress)).is_err() {
+    if std::fs::write(&tmp, uri)
+        .and_then(|_| std::fs::rename(&tmp, progress))
+        .is_err()
+    {
         let _ = std::fs::remove_file(&tmp);
     }
 }
@@ -1131,19 +1292,28 @@ fn migrate_vector_slots(
     progress: &std::path::Path,
 ) -> Result<usize> {
     // The uri text exactly as checkpointed (uris may hold any character, so no trimming).
-    let done_through = std::fs::read_to_string(progress).ok().filter(|s| !s.is_empty());
+    let done_through = std::fs::read_to_string(progress)
+        .ok()
+        .filter(|s| !s.is_empty());
     let uris = store.uris_with_scoped_rows()?;
     let total = uris.len();
     // uris_with_scoped_rows sorts by the BINARY collation (byte order), which is how Rust orders str.
     let todo: Vec<String> = match &done_through {
-        Some(d) => uris.into_iter().filter(|u| u.as_str() > d.as_str()).collect(),
+        Some(d) => uris
+            .into_iter()
+            .filter(|u| u.as_str() > d.as_str())
+            .collect(),
         None => uris,
     };
     if total > 0 {
         eprintln!(
             "dmem: re-keying the vector index per scope: {} of {total} uri(s) to do{}",
             todo.len(),
-            if done_through.is_some() { " (resuming an interrupted run)" } else { "" }
+            if done_through.is_some() {
+                " (resuming an interrupted run)"
+            } else {
+                ""
+            }
         );
     }
     let mut rebuilt = 0usize;
@@ -1151,7 +1321,11 @@ fn migrate_vector_slots(
         rebuilt += migrate_uri_slots(store, vindex, embedder, uri)?;
         write_slot_checkpoint(progress, uri);
         if (i + 1) % 100 == 0 {
-            eprintln!("dmem: vector index re-keying: {}/{} uri(s) done", i + 1, todo.len());
+            eprintln!(
+                "dmem: vector index re-keying: {}/{} uri(s) done",
+                i + 1,
+                todo.len()
+            );
         }
     }
     Ok(rebuilt)
@@ -1186,7 +1360,9 @@ fn migrate_uri_slots(
     let mut put = |scope: &str, body: &str| -> Result<()> {
         match vindex.upsert_chunks(uri, scope, &embedder.embed_chunks(body)) {
             Ok(()) => rebuilt += 1,
-            Err(e) if crate::zvec_index::is_vector_refusal(&e) => eprintln!("dmem: no vector for {uri} scope '{scope}' ({e:#})"),
+            Err(e) if crate::zvec_index::is_vector_refusal(&e) => {
+                eprintln!("dmem: no vector for {uri} scope '{scope}' ({e:#})")
+            }
             Err(e) => return Err(e),
         }
         Ok(())
@@ -1195,7 +1371,11 @@ fn migrate_uri_slots(
         Some(g) => put("", &g.body)?,
         None => vindex.remove(uri, "")?,
     }
-    for scope in store.live_scopes_of(uri)?.into_iter().filter(|s| !s.is_empty()) {
+    for scope in store
+        .live_scopes_of(uri)?
+        .into_iter()
+        .filter(|s| !s.is_empty())
+    {
         if let Some(e) = store.newest_live(uri, Some(&scope))? {
             put(&scope, &e.body)?;
         }
@@ -1210,6 +1390,11 @@ fn migrate_uri_slots(
 /// (one uri, one hit, as before per-scope records). Which one: the copy in the reader's own
 /// write scope (`own`) if it made the ranking, else the newest; the E4 rule, deterministic
 /// rather than decided by near-equal scores. The others add nothing to its score.
+thread_local! {
+    /// How many hits the last recall left out because a live newer record supersedes them.
+    static HIDDEN_BY_SUPERSESSION: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn one_per_uri(scored: Vec<(Entry, f64)>, own: Option<&str>) -> Vec<Entry> {
     let mut order: Vec<String> = Vec::new();
     let mut pick: std::collections::HashMap<String, Entry> = std::collections::HashMap::new();
@@ -1220,8 +1405,13 @@ fn one_per_uri(scored: Vec<(Entry, f64)>, own: Option<&str>) -> Vec<Entry> {
                 pick.insert(e.uri.clone(), e);
             }
             Some(cur) => {
-                let (e_own, cur_own) = (own == Some(e.scope.as_str()), own == Some(cur.scope.as_str()));
-                if (e_own && !cur_own) || (e_own == cur_own && e.system_from_ms > cur.system_from_ms) {
+                let (e_own, cur_own) = (
+                    own == Some(e.scope.as_str()),
+                    own == Some(cur.scope.as_str()),
+                );
+                if (e_own && !cur_own)
+                    || (e_own == cur_own && e.system_from_ms > cur.system_from_ms)
+                {
                     *cur = e;
                 }
             }
@@ -1269,7 +1459,10 @@ impl LocalMemory {
     /// As `open_tenant`, embedding with `embedder` (server mode passes the embedder it also
     /// pre-embeds with, so a pre-embedded vector is exactly what this handle would compute).
     #[cfg(feature = "zvec")]
-    pub fn open_tenant_with_embedder(tenant: &str, embedder: std::sync::Arc<dyn crate::embedder::Embedder>) -> Result<Self> {
+    pub fn open_tenant_with_embedder(
+        tenant: &str,
+        embedder: std::sync::Arc<dyn crate::embedder::Embedder>,
+    ) -> Result<Self> {
         // `dmem serve` is the caller: it runs a pending backfill on a background thread
         // (`backfill_pending`), so a tenant with many records does not hold up readiness.
         Self::open_tenant_inner(tenant, embedder, true)
@@ -1297,7 +1490,14 @@ impl LocalMemory {
         #[cfg(feature = "zvec")]
         let m = {
             let vdir = config::vector_dir(tenant)?;
-            let vindex = open_vector_index(&store, &vdir, &*embedder, config::require_vectors(), defer_backfill)?.map(std::sync::Arc::new);
+            let vindex = open_vector_index(
+                &store,
+                &vdir,
+                &*embedder,
+                config::require_vectors(),
+                defer_backfill,
+            )?
+            .map(std::sync::Arc::new);
             let unopened_vdir = vindex.is_none().then_some(vdir);
             Self {
                 store,
@@ -1306,6 +1506,7 @@ impl LocalMemory {
                 project: None,
                 write_refusal: None,
                 scope_unbound: false,
+                http_tenant: false,
                 vindex,
                 embedder,
                 pre: PreEmbedded::default(),
@@ -1316,9 +1517,20 @@ impl LocalMemory {
         #[cfg(not(feature = "zvec"))]
         let m = {
             if config::require_vectors() {
-                return Err(VectorIndexRequired("this dmem build has no vector index (keyword-only)".into()).into());
+                return Err(VectorIndexRequired(
+                    "this dmem build has no vector index (keyword-only)".into(),
+                )
+                .into());
             }
-            Self { store, write_scope, agent_view: None, project: None, write_refusal: None, scope_unbound: false }
+            Self {
+                store,
+                write_scope,
+                agent_view: None,
+                project: None,
+                write_refusal: None,
+                scope_unbound: false,
+                http_tenant: false,
+            }
         };
         Ok(m)
     }
@@ -1327,9 +1539,19 @@ impl LocalMemory {
     /// mode calls this per request under the tenant lock, from the TOKEN's grants; tests use
     /// it directly. `write_scope`: Some("") = global writer, Some(s) = scoped writer, None =
     /// writes rejected (decision Q3). `read_scopes` None = full tenant.
-    pub fn set_scope_context(&mut self, write_scope: Option<&str>, read_scopes: Option<Vec<String>>) {
+    pub fn set_scope_context(
+        &mut self,
+        write_scope: Option<&str>,
+        read_scopes: Option<Vec<String>>,
+    ) {
         self.write_scope = write_scope.map(str::to_string);
         self.store.set_read_scopes(read_scopes);
+    }
+
+    /// Hide the global scope from this request's reads (a `no_global` token, #39). Server mode
+    /// sets it per request beside `set_scope_context`, and resets it after.
+    pub fn set_no_global(&mut self, on: bool) {
+        self.store.set_no_global(on);
     }
 
     /// Mark this request as one whose tenant requires an explicit write scope that the request
@@ -1351,6 +1573,12 @@ impl LocalMemory {
     /// migration levers of `import_record_at` read it.
     pub fn set_scope_unbound(&mut self, unbound: bool) {
         self.scope_unbound = unbound;
+    }
+
+    /// Mark this request as one an HTTP tenant token made (server mode, per request). Refuses a
+    /// skill record by any identity (`refuse_governance_kind`).
+    pub fn set_http_tenant(&mut self, http: bool) {
+        self.http_tenant = http;
     }
 
     /// Bind this handle to an agent identity's view (persona-tree protection). Server mode
@@ -1387,7 +1615,8 @@ impl LocalMemory {
     /// mode each one held the tenant lock while the model ran.
     #[cfg(feature = "zvec")]
     pub fn engine_embed_count(&self) -> u64 {
-        self.engine_embeds.load(std::sync::atomic::Ordering::Relaxed)
+        self.engine_embeds
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Flush this tenant's vector index to disk (`dmem serve` shutdown). Ok(false) when there
@@ -1411,7 +1640,9 @@ impl LocalMemory {
     /// handle opened with the backfill deferred (`dmem serve`), which runs `backfill_vectors`.
     #[cfg(feature = "zvec")]
     pub fn backfill_pending(tenant: &str) -> bool {
-        config::vector_dir(tenant).map(|d| backfill_marker(&d).exists()).unwrap_or(false)
+        config::vector_dir(tenant)
+            .map(|d| backfill_marker(&d).exists())
+            .unwrap_or(false)
     }
 
     /// The backfill of `tenant`'s index is complete (`dmem serve`'s background run): drop the
@@ -1440,7 +1671,8 @@ impl LocalMemory {
         if let Some(c) = self.pre.chunks.get(body) {
             return c.clone();
         }
-        self.engine_embeds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.engine_embeds
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let t = std::time::Instant::now();
         let chunks = self.embedder.embed_chunks(body);
         crate::metrics::embed(crate::metrics::EmbedPhase::UnderLock, t.elapsed());
@@ -1453,7 +1685,8 @@ impl LocalMemory {
         if let Some(v) = self.pre.queries.get(query) {
             return v.clone();
         }
-        self.engine_embeds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.engine_embeds
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let t = std::time::Instant::now();
         let v = self.embedder.embed(query);
         crate::metrics::embed(crate::metrics::EmbedPhase::UnderLock, t.elapsed());
@@ -1468,7 +1701,9 @@ impl LocalMemory {
         };
         match &self.agent_view {
             Some(a) if owner.eq_ignore_ascii_case(a) => Ok(()),
-            Some(_) => refuse(format!("namespace '{namespace}' belongs to another agent identity")),
+            Some(_) => refuse(format!(
+                "namespace '{namespace}' belongs to another agent identity"
+            )),
             // No agent label: only a FULLY unrestricted identity may touch the agents/ tree.
             // A scoped principal is a user, not an agent - without this, a scoped token could
             // plant records in an agent's tree that the (typically full-tenant) agent token
@@ -1510,7 +1745,9 @@ impl LocalMemory {
         match (self.write_scope.as_deref(), &self.write_refusal) {
             (Some(ws), _) => Ok(ws),
             (None, Some(reason)) => refuse(reason.clone()),
-            (None, None) => refuse("this identity has no write scope (writes are read-only for this token)"),
+            (None, None) => {
+                refuse("this identity has no write scope (writes are read-only for this token)")
+            }
         }
     }
 
@@ -1601,8 +1838,19 @@ impl LocalMemory {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn save(&self, kind: Kind, namespace: &str, title: &str, body: String, importance: i64, tags: Vec<String>, author: Option<&str>) -> Result<String> {
-        self.save_valid(kind, namespace, title, body, importance, tags, None, None, author)
+    fn save(
+        &self,
+        kind: Kind,
+        namespace: &str,
+        title: &str,
+        body: String,
+        importance: i64,
+        tags: Vec<String>,
+        author: Option<&str>,
+    ) -> Result<String> {
+        self.save_valid(
+            kind, namespace, title, body, importance, tags, None, None, author,
+        )
     }
 
     /// As `save`, but with a caller-supplied valid interval (the bitemporal application-time axis).
@@ -1610,7 +1858,18 @@ impl LocalMemory {
     /// does the valid-time splitting against any existing segments of this entity. `author`
     /// stamps write attribution (see `stamp_author`); None writes exactly as before.
     #[allow(clippy::too_many_arguments)]
-    fn save_valid(&self, kind: Kind, namespace: &str, title: &str, body: String, importance: i64, mut tags: Vec<String>, valid_from: Option<i64>, valid_to: Option<i64>, author: Option<&str>) -> Result<String> {
+    fn save_valid(
+        &self,
+        kind: Kind,
+        namespace: &str,
+        title: &str,
+        body: String,
+        importance: i64,
+        mut tags: Vec<String>,
+        valid_from: Option<i64>,
+        valid_to: Option<i64>,
+        author: Option<&str>,
+    ) -> Result<String> {
         // Persona-tree protection (audit High #1): an agent identity may not write into
         // another agent's agents/<b>/... namespace - attribution is a tag, this is the authz.
         // A leading '/' would dodge the guard and purge_prefix (make_uri trims it): normalise first.
@@ -1618,7 +1877,7 @@ impl LocalMemory {
         self.guard_agent_namespace(namespace)?;
         stamp_author(&mut tags, author);
         crate::project::stamp(&mut tags, self.project.as_deref());
-        let uri = make_uri(namespace, kind, title);
+        let uri = self.uri_for_save(kind, namespace, title)?;
         let mut e = Entry::new_now(
             uri.clone(),
             kind,
@@ -1641,6 +1900,29 @@ impl LocalMemory {
         Ok(uri)
     }
 
+    /// The uri a save writes to. A mixed-title record saved before the slug change sits at the
+    /// ASCII-only slug; saving the same title again adopts that row, so it is replaced in place
+    /// rather than duplicated under the hashed uri. Adoption needs a live row at the legacy uri
+    /// in the writer's own scope, with the same title; a row another title holds (the collision)
+    /// or another scope's row is left alone, and a live row already at the hashed uri wins.
+    fn uri_for_save(&self, kind: Kind, namespace: &str, title: &str) -> Result<String> {
+        let uri = make_uri(namespace, kind, title);
+        let legacy =
+            crate::entry::uri_with_slug(namespace, kind, &crate::entry::legacy_slug(title));
+        if legacy == uri {
+            return Ok(uri);
+        }
+        let scope = self.effective_write_scope()?;
+        if self.store.live_in_scope(&uri, scope)?.is_some() {
+            return Ok(uri);
+        }
+        let same_title = |t: &str| t.trim().to_lowercase() == title.trim().to_lowercase();
+        match self.store.live_in_scope(&legacy, scope)? {
+            Some(row) if same_title(&row.title) => Ok(legacy),
+            _ => Ok(uri),
+        }
+    }
+
     /// Put an entry and (under zvec) embed its body into the record's own (uri, scope) slot.
     /// Fail-open: a vector-index hiccup never blocks the canonical SQLite save. Bitemporal
     /// invariant: the hashed-PK upsert overwrites the slot's prior vector, so the index holds
@@ -1653,7 +1935,10 @@ impl LocalMemory {
             let chunks = self.body_chunks(&e.body);
             if let Err(err) = vindex.upsert_chunks(&e.uri, &e.scope, &chunks) {
                 crate::metrics::zvec_failure(crate::metrics::ZvecOp::Upsert);
-                eprintln!("dmem: vector index upsert failed for {} ({err:#}); keyword recall unaffected", e.uri);
+                eprintln!(
+                    "dmem: vector index upsert failed for {} ({err:#}); keyword recall unaffected",
+                    e.uri
+                );
             }
         } else if self.unopened_vdir.is_some() {
             // No vector from this handle; hybrid recall skips the record until `dmem reindex_embeddings` (server stopped).
@@ -1670,10 +1955,9 @@ impl LocalMemory {
     /// pool. Returns (records re-embedded, of which over 2048 bytes of body).
     #[cfg(feature = "zvec")]
     pub fn reindex_embeddings(&self) -> Result<(usize, usize)> {
-        let vindex = self
-            .vindex
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("vector index unavailable; cannot reindex embeddings"))?;
+        let vindex = self.vindex.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("vector index unavailable; cannot reindex embeddings")
+        })?;
         let all = self.store.recent(1_000_000)?;
         let mut long = 0usize;
         for e in &all {
@@ -1698,6 +1982,11 @@ impl LocalMemory {
     /// agent-labelled token is refused even when it is full tenant, since a global skill is what
     /// `sync` writes out.
     fn refuse_governance_kind(&self, kind: Kind) -> Result<()> {
+        // #43: no HTTP tenant token writes a skill, full-tenant or not. Remote operators import through
+        // the root admin route (`/admin/skills_import`), the embedded operator writes directly.
+        if kind == Kind::Skill && self.http_tenant {
+            return refuse(SKILL_RECORDS_ARE_SET_BY_THE_OPERATOR);
+        }
         // #42 (A): an agent label never imports the operator's persona or protocol, in any
         // namespace, even when the token is full tenant (its boot injection reaches every agent).
         if self.agent_view.is_some() && matches!(kind, Kind::Persona | Kind::Protocol) {
@@ -1725,7 +2014,15 @@ impl LocalMemory {
     /// token that names a room (`set_scope_unbound`): it could write the same record global,
     /// which reaches further, and the record still lands in the room it named. Persona, protocol
     /// and skill records are refused by `refuse_governance_kind`, on this path as on `import_record`.
-    pub fn import_record_at(&self, kind: Kind, namespace: &str, title: &str, body: &str, created_ms: i64, importance: Option<i64>) -> Result<String> {
+    pub fn import_record_at(
+        &self,
+        kind: Kind,
+        namespace: &str,
+        title: &str,
+        body: &str,
+        created_ms: i64,
+        importance: Option<i64>,
+    ) -> Result<String> {
         require(title, "title")?;
         let namespace = namespace.trim_matches('/');
         self.guard_agent_namespace(namespace)?;
@@ -1739,7 +2036,7 @@ impl LocalMemory {
             }
         }
         self.refuse_governance_kind(kind)?;
-        let uri = make_uri(namespace, kind, title);
+        let uri = self.uri_for_save(kind, namespace, title)?;
         let mut e = Entry::new_now(
             uri.clone(),
             kind,
@@ -1759,31 +2056,93 @@ impl LocalMemory {
         Ok(uri)
     }
 
-    pub fn log_decision(&self, title: &str, context: &str, decision: &str, rationale: &str, namespace: &str, author: Option<&str>) -> Result<String> {
+    pub fn log_decision(
+        &self,
+        title: &str,
+        context: &str,
+        decision: &str,
+        rationale: &str,
+        namespace: &str,
+        author: Option<&str>,
+    ) -> Result<String> {
         require(title, "title")?;
         require(decision, "decision")?;
         let body = decision_body(title, context, decision, rationale);
-        self.save(Kind::Decision, namespace, title, body, 70, vec!["decision".into()], author)
+        self.save(
+            Kind::Decision,
+            namespace,
+            title,
+            body,
+            70,
+            vec!["decision".into()],
+            author,
+        )
     }
 
-    pub fn log_lesson(&self, title: &str, lesson: &str, namespace: &str, author: Option<&str>) -> Result<String> {
+    pub fn log_lesson(
+        &self,
+        title: &str,
+        lesson: &str,
+        namespace: &str,
+        author: Option<&str>,
+    ) -> Result<String> {
         require(title, "title")?;
         require(lesson, "lesson")?;
         let body = lesson_body(title, lesson);
-        self.save(Kind::AgentLesson, namespace, title, body, 60, vec!["agent_lesson".into()], author)
+        self.save(
+            Kind::AgentLesson,
+            namespace,
+            title,
+            body,
+            60,
+            vec!["agent_lesson".into()],
+            author,
+        )
     }
 
-    pub fn log_incident(&self, title: &str, impact: &str, resolution: &str, namespace: &str, author: Option<&str>) -> Result<String> {
+    pub fn log_incident(
+        &self,
+        title: &str,
+        impact: &str,
+        resolution: &str,
+        namespace: &str,
+        author: Option<&str>,
+    ) -> Result<String> {
         require(title, "title")?;
         require(impact, "impact")?;
         let body = incident_body(title, impact, resolution);
-        self.save(Kind::IncidentSummary, namespace, title, body, 65, vec!["incident_summary".into()], author)
+        self.save(
+            Kind::IncidentSummary,
+            namespace,
+            title,
+            body,
+            65,
+            vec!["incident_summary".into()],
+            author,
+        )
     }
 
-    pub fn remember(&self, text: &str, namespace: &str, valid_from: Option<i64>, valid_to: Option<i64>, author: Option<&str>) -> Result<String> {
+    pub fn remember(
+        &self,
+        text: &str,
+        namespace: &str,
+        valid_from: Option<i64>,
+        valid_to: Option<i64>,
+        author: Option<&str>,
+    ) -> Result<String> {
         require(text, "text")?;
         let title = first_line(text);
-        self.save_valid(Kind::Memory, namespace, &title, text.to_string(), 50, vec![], valid_from, valid_to, author)
+        self.save_valid(
+            Kind::Memory,
+            namespace,
+            &title,
+            text.to_string(),
+            50,
+            vec![],
+            valid_from,
+            valid_to,
+            author,
+        )
     }
 
     /// Application-time invalidation: this entity's fact is no longer true from `valid_to_ms` on.
@@ -1792,7 +2151,9 @@ impl LocalMemory {
         self.guard_mutation_target(uri)?;
         #[cfg(feature = "zvec")]
         let slots = self.mutation_slots(uri)?;
-        let n = self.store.invalidate_in(uri, valid_to_ms, self.mutation_scope()?)?;
+        let n = self
+            .store
+            .invalidate_in(uri, valid_to_ms, self.mutation_scope()?)?;
         // A cut before a segment's start drops it outright: a slot left without a live row goes
         // (as after forget), the others follow what is left.
         #[cfg(feature = "zvec")]
@@ -1802,35 +2163,91 @@ impl LocalMemory {
         Ok(n)
     }
 
-    pub fn add_reminder(&self, title: &str, text: &str, namespace: &str, author: Option<&str>) -> Result<String> {
+    pub fn add_reminder(
+        &self,
+        title: &str,
+        text: &str,
+        namespace: &str,
+        author: Option<&str>,
+    ) -> Result<String> {
         require(title, "title")?;
         require(text, "text")?;
         let body = reminder_body(title, text);
-        self.save(Kind::Reminder, namespace, title, body, 55, vec!["reminder".into()], author)
+        self.save(
+            Kind::Reminder,
+            namespace,
+            title,
+            body,
+            55,
+            vec!["reminder".into()],
+            author,
+        )
     }
 
-    pub fn log_runbook(&self, title: &str, steps: &str, namespace: &str, author: Option<&str>) -> Result<String> {
+    pub fn log_runbook(
+        &self,
+        title: &str,
+        steps: &str,
+        namespace: &str,
+        author: Option<&str>,
+    ) -> Result<String> {
         require(title, "title")?;
         require(steps, "steps")?;
         let body = runbook_body(title, steps);
-        self.save(Kind::Runbook, namespace, title, body, 60, vec!["runbook".into()], author)
+        self.save(
+            Kind::Runbook,
+            namespace,
+            title,
+            body,
+            60,
+            vec!["runbook".into()],
+            author,
+        )
     }
 
-    pub fn log_convention(&self, title: &str, rule: &str, namespace: &str, author: Option<&str>) -> Result<String> {
+    pub fn log_convention(
+        &self,
+        title: &str,
+        rule: &str,
+        namespace: &str,
+        author: Option<&str>,
+    ) -> Result<String> {
         require(title, "title")?;
         require(rule, "rule")?;
         let body = convention_body(title, rule);
-        self.save(Kind::ProjectConvention, namespace, title, body, 65, vec!["project_convention".into()], author)
+        self.save(
+            Kind::ProjectConvention,
+            namespace,
+            title,
+            body,
+            65,
+            vec!["project_convention".into()],
+            author,
+        )
     }
 
     /// Import a record of any kind from a template/file (the write path for persona/protocol).
     /// No attribution here: imports are migration/seeding, preserving the original record as-is.
-    pub fn import_record(&self, kind: Kind, namespace: &str, title: &str, body: &str) -> Result<String> {
+    pub fn import_record(
+        &self,
+        kind: Kind,
+        namespace: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<String> {
         require(title, "title")?;
         self.guard_agent_namespace(namespace)?;
         self.effective_write_scope()?;
         self.refuse_governance_kind(kind)?;
-        self.save(kind, namespace, title, body.to_string(), crate::entry::default_importance(kind), vec![], None)
+        self.save(
+            kind,
+            namespace,
+            title,
+            body.to_string(),
+            crate::entry::default_importance(kind),
+            vec![],
+            None,
+        )
     }
 
     /// Count of live records per kind (for `dm status`).
@@ -1862,7 +2279,68 @@ impl LocalMemory {
     /// The recall pipeline, optionally restricted to namespaces under any of `prefixes`
     /// (empty = the whole tenant). The restriction is applied inside both channels, before
     /// their pools are cut, so `limit` counts only records of those folders.
-    fn recall_core(&self, query: &str, limit: usize, prefixes: &[String], area_floor: bool, explain: Option<&mut RecallExplain>) -> Result<Vec<Entry>> {
+    /// A recall without the records a live newer record supersedes (#64): they stay in the store
+    /// and in as-of recall, and come back if the newer record is forgotten.
+    fn recall_core(
+        &self,
+        query: &str,
+        limit: usize,
+        prefixes: &[String],
+        area_floor: bool,
+        explain: Option<&mut RecallExplain>,
+    ) -> Result<Vec<Entry>> {
+        let explaining = explain.is_some();
+        // Superseded hits are taken out inside the pipeline, after its pools are cut. While any
+        // supersession exists and the answer is short, ask again with a wider pool, up to a bound.
+        let mut fetch = limit;
+        let mut out;
+        if explaining || !self.store.has_supersessions() {
+            let hits = self.recall_core_raw(query, fetch, prefixes, area_floor, explain)?;
+            out = self.without_superseded(hits);
+        } else {
+            let mut tries = 0;
+            loop {
+                fetch = fetch.saturating_mul(4).max(limit + 8).min(1024);
+                HIDDEN_BY_SUPERSESSION.with(|h| h.set(0));
+                let hits = self.recall_core_raw(query, fetch, prefixes, area_floor, None)?;
+                out = self.without_superseded(hits);
+                tries += 1;
+                let hidden = HIDDEN_BY_SUPERSESSION.with(|h| h.get());
+                if out.len() >= limit || hidden == 0 || tries >= 3 || fetch >= 1024 {
+                    break;
+                }
+            }
+        }
+        out.truncate(limit);
+        // the access signal goes to what the reader is given, never to what was left out
+        if !explaining {
+            self.bump_recalled(&out);
+        }
+        Ok(out)
+    }
+
+    fn without_superseded(&self, hits: Vec<Entry>) -> Vec<Entry> {
+        let rows: Vec<(String, String)> = hits
+            .iter()
+            .map(|e| (e.uri.clone(), e.scope.clone()))
+            .collect();
+        match self.store.superseded_rows(&rows) {
+            Ok(gone) if !gone.is_empty() => hits
+                .into_iter()
+                .filter(|e| !gone.contains(&(e.uri.clone(), e.scope.clone())))
+                .collect(),
+            _ => hits,
+        }
+    }
+
+    fn recall_core_raw(
+        &self,
+        query: &str,
+        limit: usize,
+        prefixes: &[String],
+        area_floor: bool,
+        explain: Option<&mut RecallExplain>,
+    ) -> Result<Vec<Entry>> {
         #[cfg(feature = "zvec")]
         if let Some(vindex) = &self.vindex {
             return self.recall_hybrid(query, limit, vindex, prefixes, area_floor, explain);
@@ -1882,9 +2360,18 @@ impl LocalMemory {
             let ref_kw = self.keyword_floor_reference(query, prefixes, area_floor)?;
             let keep = floor_survivors_ref(&kw, &[], &floor, limit, ref_kw, None);
             if explain.is_some() {
-                rows = keyword_rows(&scored, Some(&keep), &floor, channel_top(kw.iter().map(|(_, s)| *s), ref_kw));
+                rows = keyword_rows(
+                    &scored,
+                    Some(&keep),
+                    &floor,
+                    channel_top(kw.iter().map(|(_, s)| *s), ref_kw),
+                );
             }
-            let kept: Vec<Entry> = scored.into_iter().filter(|(e, _)| keep.contains(&e.uri)).map(|(e, _)| e).collect();
+            let kept: Vec<Entry> = scored
+                .into_iter()
+                .filter(|(e, _)| keep.contains(&e.uri))
+                .map(|(e, _)| e)
+                .collect();
             // Operator visibility: a default-on floor that empties a non-empty pool must not look
             // like "matched nothing". Say so, with the top magnitude that was rejected.
             if kept.is_empty() && !kw.is_empty() {
@@ -1906,8 +2393,6 @@ impl LocalMemory {
         if let Some(ex) = explain {
             explain_header(ex, "keyword-only", "none", &floor, pool, rows.len(), 0);
             finish_explain(ex, rows, &out);
-        } else {
-            self.bump_recalled(&out);
         }
         Ok(out)
     }
@@ -1927,7 +2412,13 @@ impl LocalMemory {
 
     /// `recall_in` with the per-area floor chosen by the caller (tests; the setting is
     /// `DM_RECALL_FLOOR_SCOPE=area`).
-    pub(crate) fn recall_in_with(&self, query: &str, limit: usize, prefixes: &[String], area_floor: bool) -> Result<Vec<Entry>> {
+    pub(crate) fn recall_in_with(
+        &self,
+        query: &str,
+        limit: usize,
+        prefixes: &[String],
+        area_floor: bool,
+    ) -> Result<Vec<Entry>> {
         if prefixes.is_empty() {
             return self.recall(query, limit);
         }
@@ -1936,26 +2427,49 @@ impl LocalMemory {
 
     /// The best keyword magnitude of a whole-tenant recall, for a folder-scoped recall's relative
     /// gate (None when the gate should use the folders' own best hit, or there are no prefixes).
-    fn keyword_floor_reference(&self, query: &str, prefixes: &[String], area_floor: bool) -> Result<Option<f64>> {
+    fn keyword_floor_reference(
+        &self,
+        query: &str,
+        prefixes: &[String],
+        area_floor: bool,
+    ) -> Result<Option<f64>> {
         if prefixes.is_empty() || area_floor {
             return Ok(None);
         }
-        Ok(self.store.recall_scored(query, 1)?.first().map(|(_, s)| *s).filter(|s| s.is_finite()))
+        Ok(self
+            .store
+            .recall_scored(query, 1)?
+            .first()
+            .map(|(_, s)| *s)
+            .filter(|s| s.is_finite()))
     }
 
     /// Hybrid recall: SQLite FTS (keyword) + zvec (dense vector), fused by RRF, then nudged
     /// by runtime signals.
     #[cfg(feature = "zvec")]
-    fn recall_hybrid(&self, query: &str, limit: usize, vindex: &crate::zvec_index::ZvecIndex, prefixes: &[String], area_floor: bool, mut explain: Option<&mut RecallExplain>) -> Result<Vec<Entry>> {
+    fn recall_hybrid(
+        &self,
+        query: &str,
+        limit: usize,
+        vindex: &crate::zvec_index::ZvecIndex,
+        prefixes: &[String],
+        area_floor: bool,
+        mut explain: Option<&mut RecallExplain>,
+    ) -> Result<Vec<Entry>> {
         use std::collections::HashMap;
         let pool = (limit * 2).max(10);
         // Pull both channels WITH their magnitudes: keyword hits carry -bm25 (and arrive already
         // hydrated), vector hits carry cosine similarity. Both are keyed per RECORD (uri, scope):
         // one uri can be held by several scopes this reader sees (global and its own room).
         let kw_scored = self.store.recall_scored_in(query, pool, prefixes)?;
-        let kw: Vec<(String, f64)> = kw_scored.iter().map(|(e, s)| (record_key(&e.uri, &e.scope), *s)).collect();
-        let mut entries: HashMap<String, Entry> =
-            kw_scored.into_iter().map(|(e, _)| (record_key(&e.uri, &e.scope), e)).collect();
+        let kw: Vec<(String, f64)> = kw_scored
+            .iter()
+            .map(|(e, s)| (record_key(&e.uri, &e.scope), *s))
+            .collect();
+        let mut entries: HashMap<String, Entry> = kw_scored
+            .into_iter()
+            .map(|(e, _)| (record_key(&e.uri, &e.scope), e))
+            .collect();
         let qv = self.query_vector(query);
         let vec = self.vector_channel(vindex, &qv, pool, &mut entries, prefixes)?;
         // The relative gate's reference for a folder-scoped recall: the whole tenant's best hit
@@ -1963,9 +2477,17 @@ impl LocalMemory {
         let (ref_kw, ref_vec) = if prefixes.is_empty() || area_floor {
             (None, None)
         } else {
-            let top_kw = self.store.recall_scored(query, 1)?.first().map(|(_, s)| *s).filter(|s| s.is_finite());
+            let top_kw = self
+                .store
+                .recall_scored(query, 1)?
+                .first()
+                .map(|(_, s)| *s)
+                .filter(|s| s.is_finite());
             let mut scratch = HashMap::new();
-            let top_vec = self.vector_channel(vindex, &qv, 1, &mut scratch, &[])?.first().map(|(_, s)| *s as f64);
+            let top_vec = self
+                .vector_channel(vindex, &qv, 1, &mut scratch, &[])?
+                .first()
+                .map(|(_, s)| *s as f64);
             (top_kw, top_vec)
         };
 
@@ -1980,9 +2502,14 @@ impl LocalMemory {
         if self.embedder.name() == "hash" {
             floor.abs_cosine = f64::NEG_INFINITY;
         }
-        let keep = if floor.enabled { Some(floor_survivors_ref(&kw, &vec, &floor, limit, ref_kw, ref_vec)) } else { None };
+        let keep = if floor.enabled {
+            Some(floor_survivors_ref(
+                &kw, &vec, &floor, limit, ref_kw, ref_vec,
+            ))
+        } else {
+            None
+        };
         let passes = |uri: &str| keep.as_ref().is_none_or(|k| k.contains(uri));
-        let read_only = explain.is_some();
 
         let k = 60.0_f64;
         let mut score: HashMap<String, f64> = HashMap::new();
@@ -2000,46 +2527,75 @@ impl LocalMemory {
         }
         let mut rows: ExplainRows = Vec::new();
         if let Some(ex) = explain.as_deref_mut() {
-            let tops = (channel_top(kw.iter().map(|(_, s)| *s), ref_kw), channel_top(vec.iter().map(|(_, s)| *s as f64), ref_vec));
+            let tops = (
+                channel_top(kw.iter().map(|(_, s)| *s), ref_kw),
+                channel_top(vec.iter().map(|(_, s)| *s as f64), ref_vec),
+            );
             rows = hybrid_rows(&kw, &vec, &entries, keep.as_ref(), &floor, tops, &score);
-            let mode = if vec.is_empty() { "keyword-only" } else { "hybrid" };
-            explain_header(ex, mode, self.embedder.name(), &floor, pool, kw.len(), vec.len());
+            let mode = if vec.is_empty() {
+                "keyword-only"
+            } else {
+                "hybrid"
+            };
+            explain_header(
+                ex,
+                mode,
+                self.embedder.name(),
+                &floor,
+                pool,
+                kw.len(),
+                vec.len(),
+            );
         }
         // Every survivor is already hydrated (keyword hits by recall_scored, vector hits as their
         // own record above). Apply the modest runtime-signal multiplier AFTER RRF: a bounded
         // (<=1.25x) nudge that reorders near-equal scores without overturning a clear gap.
         let now = now_ms();
-        let keys: Vec<String> = score.keys().filter_map(|k| entries.get(k).map(|e| signal_key(&e.uri, &e.scope))).collect();
+        let keys: Vec<String> = score
+            .keys()
+            .filter_map(|k| entries.get(k).map(|e| signal_key(&e.uri, &e.scope)))
+            .collect();
         let sigs = self.store.read_signals(&keys).unwrap_or_default();
         let mut scored: Vec<(Entry, f64)> = Vec::new();
         for (key, rrf) in score {
-            let Some(e) = entries.remove(&key) else { continue };
+            let Some(e) = entries.remove(&key) else {
+                continue;
+            };
             // Skills surface via the ~/.claude/skills projection, not recall. The keyword channel
             // already excludes them in SQL; the vector channel can still return a skill uri, so drop
             // it here before it pollutes per-prompt context with a full SKILL.md body.
             if e.kind == crate::entry::Kind::Skill {
                 continue;
             }
-            let (ac, la) = sigs.get(&signal_key(&e.uri, &e.scope)).copied().unwrap_or((0, 0));
-            let s = rrf * signal_boost(e.importance, ac, la, now) * crate::project::boost(&e.tags, self.project.as_deref());
+            let (ac, la) = sigs
+                .get(&signal_key(&e.uri, &e.scope))
+                .copied()
+                .unwrap_or((0, 0));
+            let s = rrf
+                * signal_boost(e.importance, ac, la, now)
+                * crate::project::boost(&e.tags, self.project.as_deref());
             scored.push((e, s));
         }
         scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        let out: Vec<Entry> = one_per_uri(scored, self.write_scope.as_deref()).into_iter().take(limit).collect();
+        let out: Vec<Entry> = self
+            .one_per_visible_uri(scored)
+            .into_iter()
+            .take(limit)
+            .collect();
         if let Some(ex) = explain {
             finish_explain(ex, rows, &out);
         }
         // Operator visibility: the floor emptied a non-empty pool (over-gating), distinct from a
         // genuine no-match. Report the top cosine that was rejected so the threshold can be judged.
         if floor.enabled && out.is_empty() && !(kw.is_empty() && vec.is_empty()) {
-            let top_c = vec.iter().map(|(_, s)| *s).fold(f32::NEG_INFINITY, f32::max);
+            let top_c = vec
+                .iter()
+                .map(|(_, s)| *s)
+                .fold(f32::NEG_INFINITY, f32::max);
             eprintln!(
                 "dmem: recall floor gated all {} pool hit(s) (top cosine={:.3} < abs {:.2}); query {:?} returned nothing. Set DM_RECALL_FLOOR=0 to disable.",
                 kw.len() + vec.len(), top_c, floor.abs_cosine, query.chars().take(50).collect::<String>()
             );
-        }
-        if !read_only {
-            self.bump_recalled(&out);
         }
         Ok(out)
     }
@@ -2067,7 +2623,11 @@ impl LocalMemory {
         // A folder-scoped read may have to look much deeper: the index ranks every slot of the
         // tenant, and the folders' slots can sit far down behind a large neighbour.
         const MAX_SCOPED_VECTOR_SLOTS: usize = 4096;
-        let max_slots = if prefixes.is_empty() { MAX_VECTOR_SLOTS } else { MAX_SCOPED_VECTOR_SLOTS };
+        let max_slots = if prefixes.is_empty() {
+            MAX_VECTOR_SLOTS
+        } else {
+            MAX_SCOPED_VECTOR_SLOTS
+        };
         let mut k = pool;
         // Shared across the widening passes, so each uri's live scopes are looked up once.
         let mut live_scopes = std::collections::HashMap::new();
@@ -2083,7 +2643,11 @@ impl LocalMemory {
             let exhausted = hits.len() < k;
             let mut vec = self.resolve_vector_hits(hits, entries, &mut live_scopes)?;
             if !prefixes.is_empty() {
-                vec.retain(|(key, _)| entries.get(key).is_some_and(|e| prefixes.iter().any(|p| e.namespace.starts_with(p.as_str()))));
+                vec.retain(|(key, _)| {
+                    entries.get(key).is_some_and(|e| {
+                        prefixes.iter().any(|p| e.namespace.starts_with(p.as_str()))
+                    })
+                });
             }
             let widen = self.store.filtered_reads() || !prefixes.is_empty();
             if vec.len() >= pool || exhausted || k >= max_slots || !widen {
@@ -2114,7 +2678,10 @@ impl LocalMemory {
                 let scopes = self.store.live_scopes_of(&h.uri)?;
                 live_scopes.insert(h.uri.clone(), scopes);
             }
-            let Some(scope) = live_scopes[&h.uri].iter().find(|s| crate::zvec_index::slot_of(&h.uri, s) == h.slot).cloned()
+            let Some(scope) = live_scopes[&h.uri]
+                .iter()
+                .find(|s| crate::zvec_index::slot_of(&h.uri, s) == h.slot)
+                .cloned()
             else {
                 continue; // a stale slot: no live row of that record any more
             };
@@ -2145,13 +2712,37 @@ impl LocalMemory {
             .enumerate()
             .map(|(i, e)| {
                 let base = 1.0 / (1.0 + i as f64);
-                let (ac, la) = sigs.get(&signal_key(&e.uri, &e.scope)).copied().unwrap_or((0, 0));
-                let s = base * signal_boost(e.importance, ac, la, now) * crate::project::boost(&e.tags, self.project.as_deref());
+                let (ac, la) = sigs
+                    .get(&signal_key(&e.uri, &e.scope))
+                    .copied()
+                    .unwrap_or((0, 0));
+                let s = base
+                    * signal_boost(e.importance, ac, la, now)
+                    * crate::project::boost(&e.tags, self.project.as_deref());
                 (e, s)
             })
             .collect();
         scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        one_per_uri(scored, self.write_scope.as_deref()).into_iter().take(limit).collect()
+        self.one_per_visible_uri(scored)
+            .into_iter()
+            .take(limit)
+            .collect()
+    }
+
+    /// `one_per_uri` after the superseded records are taken out: a room's superseded copy of a
+    /// title must not shadow the global copy of the same uri, which is another record.
+    fn one_per_visible_uri(&self, scored: Vec<(Entry, f64)>) -> Vec<Entry> {
+        let rows: Vec<(String, String)> = scored
+            .iter()
+            .map(|(e, _)| (e.uri.clone(), e.scope.clone()))
+            .collect();
+        let gone = self.store.superseded_rows(&rows).unwrap_or_default();
+        HIDDEN_BY_SUPERSESSION.with(|h| h.set(h.get() + gone.len()));
+        let scored: Vec<(Entry, f64)> = scored
+            .into_iter()
+            .filter(|(e, _)| gone.is_empty() || !gone.contains(&(e.uri.clone(), e.scope.clone())))
+            .collect();
+        one_per_uri(scored, self.write_scope.as_deref())
     }
 
     /// Keyword recall by FTS relevance over the current slice, with the reader's visibility
@@ -2159,14 +2750,31 @@ impl LocalMemory {
     /// access-signal bump. For lookups that are not reads (the pre-edit hook asks about every
     /// file an agent changes), so they neither inflate the signals nor pay for an embedding.
     pub fn recall_quiet(&self, query: &str, limit: usize) -> Result<Vec<Entry>> {
-        Ok(self.store.recall_scored(query, limit)?.into_iter().map(|(e, _)| e).collect())
+        // wider while a supersession exists, so hits taken out do not leave it short
+        let fetch = if self.store.has_supersessions() {
+            limit.saturating_mul(8).max(limit + 16).min(1024)
+        } else {
+            limit
+        };
+        let hits = self
+            .store
+            .recall_scored(query, fetch)?
+            .into_iter()
+            .map(|(e, _)| e)
+            .collect();
+        let mut out = self.without_superseded(hits);
+        out.truncate(limit);
+        Ok(out)
     }
 
     /// Best-effort: bump the access signals for the recalled set in one transaction.
     /// Never fails recall. Per RECORD (`signal_key`): recalling a room's copy of a title bumps
     /// that copy, never the global record under the same uri that other audiences rank by.
     fn bump_recalled(&self, entries: &[Entry]) {
-        let keys: Vec<String> = entries.iter().map(|e| signal_key(&e.uri, &e.scope)).collect();
+        let keys: Vec<String> = entries
+            .iter()
+            .map(|e| signal_key(&e.uri, &e.scope))
+            .collect();
         let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
         let _ = self.store.bump_signals(&keys, now_ms());
     }
@@ -2177,7 +2785,13 @@ impl LocalMemory {
 
     /// Bitemporal recall: as the store existed AS OF system-time `as_of_ms`, for facts
     /// VALID AT `valid_ms`. Keyword-only by design (vectors index only the current version).
-    pub fn recall_as_of(&self, query: &str, limit: usize, as_of_ms: i64, valid_ms: i64) -> Result<Vec<Entry>> {
+    pub fn recall_as_of(
+        &self,
+        query: &str,
+        limit: usize,
+        as_of_ms: i64,
+        valid_ms: i64,
+    ) -> Result<Vec<Entry>> {
         self.store.recall_as_of(query, limit, as_of_ms, valid_ms)
     }
 
@@ -2210,7 +2824,10 @@ impl LocalMemory {
     /// removed after the rebuild, so a call that failed part-way is finished by the next one,
     /// even one that matches nothing.
     pub fn purge(&self, prefixes: &[String]) -> Result<crate::sqlite::Purged> {
-        anyhow::ensure!(self.mutation_scope()?.is_none(), "a purge needs a full-tenant identity, not a scoped one");
+        anyhow::ensure!(
+            self.mutation_scope()?.is_none(),
+            "a purge needs a full-tenant identity, not a scoped one"
+        );
         for p in prefixes {
             crate::sqlite::purge_prefix(p)?;
         }
@@ -2221,28 +2838,87 @@ impl LocalMemory {
     /// with its vectors; the same uri in other scopes stays. The operator's call
     /// (`/admin/purge_scope`), so no identity check here; the global scope is refused.
     pub fn purge_scope(&self, scope: &str) -> Result<crate::sqlite::Purged> {
-        anyhow::ensure!(!scope.is_empty(), "the global scope cannot be purged by scope");
+        anyhow::ensure!(
+            !scope.is_empty(),
+            "the global scope cannot be purged by scope"
+        );
         self.purge_with(|store| store.purge_scope(scope))
     }
 
+    /// The most namespace prefixes one operator purge may name, and the longest one (bytes).
+    pub const OPERATOR_PURGE_MAX_PREFIXES: usize = 64;
+    pub const OPERATOR_PURGE_MAX_PREFIX_LEN: usize = 1024;
+
+    /// Check the prefixes of an operator purge and return them in canonical form: sorted, with a
+    /// trailing `/` removed and duplicates dropped. At least one prefix, at most
+    /// `OPERATOR_PURGE_MAX_PREFIXES`, each at most `OPERATOR_PURGE_MAX_PREFIX_LEN` bytes, no
+    /// control character (a NUL would match nothing and a newline could split a log line), and
+    /// each a whole path as `purge_prefix` says: never empty, `/`, a leading `/`, or an empty,
+    /// `.` or `..` segment.
+    pub fn canonical_operator_prefixes(prefixes: &[String]) -> Result<Vec<String>> {
+        anyhow::ensure!(!prefixes.is_empty(), "namespaces: name at least one prefix");
+        anyhow::ensure!(
+            prefixes.len() <= Self::OPERATOR_PURGE_MAX_PREFIXES,
+            "namespaces: at most {} prefixes in one call",
+            Self::OPERATOR_PURGE_MAX_PREFIXES
+        );
+        let mut out = Vec::with_capacity(prefixes.len());
+        for p in prefixes {
+            anyhow::ensure!(
+                p.len() <= Self::OPERATOR_PURGE_MAX_PREFIX_LEN,
+                "namespaces: a prefix is at most {} bytes",
+                Self::OPERATOR_PURGE_MAX_PREFIX_LEN
+            );
+            anyhow::ensure!(
+                !p.chars().any(char::is_control),
+                "namespaces: a prefix must not hold a control character"
+            );
+            out.push(crate::sqlite::purge_prefix(p)?);
+        }
+        out.sort_unstable();
+        out.dedup();
+        Ok(out)
+    }
+
+    /// Erase at rest every record under the namespace prefixes, in every scope, as `purge` does,
+    /// for the operator (`POST /admin/purge`): no identity check, since the caller is the admin.
+    /// The prefixes are checked by `canonical_operator_prefixes`. A prefix matches whole
+    /// segments: `a/p1` never touches `a/p10`.
+    pub fn purge_prefixes_as_operator(&self, prefixes: &[String]) -> Result<crate::sqlite::Purged> {
+        let canon = Self::canonical_operator_prefixes(prefixes)?;
+        self.purge_with(|store| store.purge_namespaces(&canon))
+    }
+
     /// Run a store purge between the vector index's pending marker and its rebuild.
-    fn purge_with(&self, erase: impl FnOnce(&SqliteStore) -> Result<crate::sqlite::Purged>) -> Result<crate::sqlite::Purged> {
+    fn purge_with(
+        &self,
+        erase: impl FnOnce(&SqliteStore) -> Result<crate::sqlite::Purged>,
+    ) -> Result<crate::sqlite::Purged> {
         // An index this handle could not open keeps the erased text's vectors: refuse before erasing.
         #[cfg(feature = "zvec")]
-        if let (None, Some(d)) = (&self.vindex, self.unopened_vdir.as_ref().filter(|d| d.exists())) {
-            anyhow::bail!("the vector index {} is in use or unavailable, so a purge could not erase its vectors; stop the server or purge through the server (/purge, /admin/purge_scope)", d.display());
+        if let (None, Some(d)) = (
+            &self.vindex,
+            self.unopened_vdir.as_ref().filter(|d| d.exists()),
+        ) {
+            anyhow::bail!("the vector index {} is in use or unavailable, so a purge could not erase its vectors; stop the server or purge through the server (/purge, /admin/purge, /admin/purge_scope)", d.display());
         }
         #[cfg(feature = "zvec")]
         let marker = self.vindex.as_ref().and_then(|v| v.dir()).map(|d| {
-            let name = d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let name = d
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
             d.with_file_name(format!("{name}.purge-pending"))
         });
         #[cfg(feature = "zvec")]
         let resume = marker.as_ref().is_some_and(|m| m.exists());
         #[cfg(feature = "zvec")]
         if let Some(m) = &marker {
-            std::fs::write(m, "a purge erased records; the vector index is rebuilt before this goes\n")
-                .map_err(|e| anyhow!("write {}: {e}", m.display()))?;
+            std::fs::write(
+                m,
+                "a purge erased records; the vector index is rebuilt before this goes\n",
+            )
+            .map_err(|e| anyhow!("write {}: {e}", m.display()))?;
         }
         let out = erase(&self.store)?;
         #[cfg(feature = "zvec")]
@@ -2327,13 +3003,62 @@ impl LocalMemory {
     // --- graph layer ---
 
     pub fn link(&self, from_uri: &str, to_uri: &str, rel: &str) -> Result<()> {
+        if rel == "supersedes" {
+            return self.supersede(from_uri, to_uri);
+        }
         self.guard_rel(rel)?;
         self.guard_edge_endpoints(from_uri, to_uri)?;
         self.store.link(from_uri, to_uri, rel)
     }
+
+    /// `new_uri` supersedes `old_uri`: recall leaves the old record out while this identity's own
+    /// version of the new one is live. It hides a record for every reader of the writer's scope, so
+    /// it is a retracting mutation: the caller needs the right to mutate the old record (a scoped
+    /// writer only its own), and the edge is bound to the scope of the new record's row.
+    pub fn supersede(&self, new_uri: &str, old_uri: &str) -> Result<()> {
+        let to_scope = self.supersede_checks(new_uri, old_uri, true)?;
+        let ws = self.effective_write_scope()?.to_string();
+        self.store.supersede(new_uri, &ws, old_uri, &to_scope)
+    }
+
+    /// Undo `supersede`: the old record is recalled again. The same rights are needed.
+    pub fn unsupersede(&self, new_uri: &str, old_uri: &str) -> Result<usize> {
+        self.supersede_checks(new_uri, old_uri, false)?;
+        let ws = self.effective_write_scope()?.to_string();
+        let only = if self.write_restricted() {
+            Some(ws.as_str())
+        } else {
+            None
+        };
+        self.store.unsupersede(new_uri, only, old_uri)
+    }
+
+    /// The rights a supersession needs; returns the scope of the record it hides: a scoped writer's
+    /// own scope (it may only hide what it owns), `*` for a full-tenant writer.
+    fn supersede_checks(&self, new_uri: &str, old_uri: &str, creating: bool) -> Result<String> {
+        self.guard_rel("supersedes")?;
+        self.guard_edge_endpoints(new_uri, old_uri)?;
+        self.guard_mutation_target(old_uri)?;
+        let ws = self.effective_write_scope()?.to_string();
+        // taking one back needs no live version of the superseder in this scope for a
+        // full-tenant writer: it may undo what any scope made
+        if (creating || self.write_restricted())
+            && !self.store.has_live_row_in_scope(new_uri, &ws)?
+        {
+            return refuse("the superseding record is not in this identity's write scope");
+        }
+        Ok(if self.write_restricted() {
+            ws
+        } else {
+            "*".to_string()
+        })
+    }
     /// Remove an edge. Any `rel` is accepted here (no `guard_rel`), so a legacy free-text edge
     /// can still be removed; the endpoint and ownership guard is the same as `link`'s.
     pub fn unlink(&self, from_uri: &str, to_uri: &str, rel: &str) -> Result<usize> {
+        if rel == "supersedes" {
+            return self.unsupersede(from_uri, to_uri);
+        }
         self.guard_edge_endpoints(from_uri, to_uri)?;
         self.store.unlink(from_uri, to_uri, rel)
     }
@@ -2367,13 +3092,20 @@ impl LocalMemory {
         let ws = self.effective_write_scope()?; // write-denied identities cannot mutate edges either
         for u in [from_uri, to_uri] {
             if self.store.get(u)?.is_none() {
-                return refuse(format!("edge endpoint not found (or not visible to this identity): {u}"));
+                return refuse(format!(
+                    "edge endpoint not found (or not visible to this identity): {u}"
+                ));
             }
         }
-        if self.write_restricted() && !self.store.wholly_in_scope(from_uri, ws)? && !self.store.wholly_in_scope(to_uri, ws)? {
+        if self.write_restricted()
+            && !self.store.wholly_in_scope(from_uri, ws)?
+            && !self.store.wholly_in_scope(to_uri, ws)?
+        {
             // same words as a missing endpoint: another audience holding the uri must not show
             // (interim for #38; scope-keyed edges are the real fix)
-            return refuse(format!("edge endpoint not found (or not visible to this identity): {to_uri}"));
+            return refuse(format!(
+                "edge endpoint not found (or not visible to this identity): {to_uri}"
+            ));
         }
         Ok(())
     }
@@ -2402,6 +3134,29 @@ impl LocalMemory {
     pub fn all_edges(&self, limit: usize) -> Result<Vec<Edge>> {
         self.store.all_edges(limit)
     }
+
+    /// `dmem lint`: read only, no access signal is bumped. It reads the whole store into memory, so it
+    /// is for a full-tenant token (the operator), like the batch graph passes, and it looks at the
+    /// 50,000 most important live records and 200,000 edges (`truncated` says when that cut in).
+    pub fn lint(&self, opts: &crate::lint::LintOpts) -> Result<crate::lint::LintReport> {
+        if self.agent_view.is_some() || !self.full_tenant() {
+            return refuse("lint needs a full-tenant token");
+        }
+        const MAX_RECORDS: usize = 50_000;
+        let records = self.store.recent(MAX_RECORDS)?;
+        const MAX_EDGES: usize = 200_000;
+        let edges = self.store.all_edges(MAX_EDGES)?;
+        let refs = self.store.refs_state()?;
+        let keys: Vec<String> = records
+            .iter()
+            .map(|e| crate::sqlite::signal_key(&e.uri, &e.scope))
+            .collect();
+        let sigs = self.store.read_signals(&keys)?;
+        let mut r = crate::lint::report(&records, &refs, &edges, &sigs, opts);
+        // an edge list cut at the cap would report links as missing that exist
+        r.truncated = records.len() >= MAX_RECORDS || edges.len() >= MAX_EDGES;
+        Ok(r)
+    }
     pub fn neighbors(&self, seeds: &[String], depth: usize, limit: usize) -> Result<Vec<String>> {
         self.store.neighbors(seeds, depth, limit)
     }
@@ -2418,7 +3173,12 @@ impl LocalMemory {
     /// neighborhood as separate lists, so callers can render the graph's contribution
     /// distinguishably. Thin wrapper over `recall_expanded_graph` for callers that only
     /// want the entries.
-    pub fn recall_expanded_split(&self, query: &str, limit: usize, depth: usize) -> Result<(Vec<Entry>, Vec<Entry>)> {
+    pub fn recall_expanded_split(
+        &self,
+        query: &str,
+        limit: usize,
+        depth: usize,
+    ) -> Result<(Vec<Entry>, Vec<Entry>)> {
         let g = self.recall_expanded_graph(query, limit, depth)?;
         Ok((g.seeds, g.riders.into_iter().map(|r| r.entry).collect()))
     }
@@ -2437,13 +3197,25 @@ impl LocalMemory {
     /// edges), so dead URIs are skipped WITHOUT consuming the cap, and `kind=skill` records
     /// never ride recall (they surface only via the skills projection - same invariant as the
     /// keyword and vector channels).
-    pub fn recall_expanded_graph(&self, query: &str, limit: usize, depth: usize) -> Result<RecallGraph> {
+    pub fn recall_expanded_graph(
+        &self,
+        query: &str,
+        limit: usize,
+        depth: usize,
+    ) -> Result<RecallGraph> {
         let seeds = self.recall(query, limit)?;
         if depth == 0 || seeds.is_empty() {
-            return Ok(RecallGraph { seeds, riders: Vec::new(), links: Vec::new() });
+            return Ok(RecallGraph {
+                seeds,
+                riders: Vec::new(),
+                links: Vec::new(),
+            });
         }
-        let weighted: Vec<(String, f64)> =
-            seeds.iter().enumerate().map(|(i, e)| (e.uri.clone(), 1.0 / (1.0 + i as f64))).collect();
+        let weighted: Vec<(String, f64)> = seeds
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.uri.clone(), 1.0 / (1.0 + i as f64)))
+            .collect();
         let hits = self.store.neighbors_scored(
             &weighted,
             depth,
@@ -2456,14 +3228,33 @@ impl LocalMemory {
                 break;
             }
             if let Some(e) = self.store.get(&h.uri)? {
+                let row = [(e.uri.clone(), e.scope.clone())];
+                if !self
+                    .store
+                    .superseded_rows(&row)
+                    .unwrap_or_default()
+                    .is_empty()
+                {
+                    continue;
+                }
                 if e.kind == Kind::Skill {
                     continue;
                 }
-                riders.push(RecallRider { entry: e, hop: h.hop, via: h.via, rel: h.rel, score: h.score });
+                riders.push(RecallRider {
+                    entry: e,
+                    hop: h.hop,
+                    via: h.via,
+                    rel: h.rel,
+                    score: h.score,
+                });
             }
         }
         let links = self.links_within(&seeds, &riders)?;
-        Ok(RecallGraph { seeds, riders, links })
+        Ok(RecallGraph {
+            seeds,
+            riders,
+            links,
+        })
     }
 
     /// Edges internal to the result set (both endpoints present), deduped, capped. The cap is
@@ -2475,7 +3266,8 @@ impl LocalMemory {
             .map(|e| e.uri.as_str())
             .chain(riders.iter().map(|r| r.entry.uri.as_str()))
             .collect();
-        let mut seen: std::collections::HashSet<(String, String, String)> = std::collections::HashSet::new();
+        let mut seen: std::collections::HashSet<(String, String, String)> =
+            std::collections::HashSet::new();
         let mut links: Vec<Edge> = Vec::new();
         'outer: for uri in &in_set {
             for e in self.store.edges_of(uri)? {
@@ -2491,7 +3283,12 @@ impl LocalMemory {
             }
         }
         // Deterministic order regardless of HashSet iteration.
-        links.sort_by(|a, b| a.from_uri.cmp(&b.from_uri).then(a.to_uri.cmp(&b.to_uri)).then(a.rel.cmp(&b.rel)));
+        links.sort_by(|a, b| {
+            a.from_uri
+                .cmp(&b.from_uri)
+                .then(a.to_uri.cmp(&b.to_uri))
+                .then(a.rel.cmp(&b.rel))
+        });
         Ok(links)
     }
 
@@ -2504,40 +3301,10 @@ impl LocalMemory {
         // Hygiene first: clear edges whose endpoint is forgotten or never existed, so stale
         // relations do not survive the rebuild (legitimate ones are re-derived right after).
         let pruned = self.store.prune_dangling_edges()?;
-        let records = self.store.recent(1_000_000)?;
-        // recent() is ordered importance DESC then created DESC, so on a slug collision or_insert
-        // keeps the highest-importance (then newest) record as the link target. Deterministic.
-        let mut by_slug: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-        for e in &records {
-            if let Some(slug) = e.uri.rsplit('/').next() {
-                by_slug.entry(slug.to_string()).or_insert_with(|| e.uri.clone());
-            }
-        }
-        let live_uris: std::collections::HashSet<&str> = records.iter().map(|e| e.uri.as_str()).collect();
-        let mut linked = 0usize;
-        for e in &records {
-            for name in parse_wikilinks(&e.body) {
-                // Resolution ladder : a direct [[daimon://...]] uri
-                // reference resolves exactly when that record is live; everything else goes
-                // through the title slug (slug() lowercases, so title matching is already
-                // case-insensitive).
-                let target: Option<String> = if name.starts_with("daimon://") {
-                    live_uris.contains(name.as_str()).then(|| name.clone())
-                } else {
-                    let slug = crate::entry::slug(&name);
-                    if slug.is_empty() {
-                        continue;
-                    }
-                    by_slug.get(&slug).cloned()
-                };
-                if let Some(target) = target {
-                    if target != e.uri {
-                        self.store.link(&e.uri, &target, "links")?;
-                        linked += 1;
-                    }
-                }
-            }
-        }
+        // Saves derive their own links (#60), so this is a repair: the same derivation, run over
+        // every live record, under the same rule (same scope or the global scope; the highest
+        // importance, then the newest, wins a shared slug).
+        let linked = self.store.rebuild_links()?;
         Ok((linked, pruned))
     }
 
@@ -2551,9 +3318,13 @@ impl LocalMemory {
     pub fn reindex_mentions(&self, dry_run: bool) -> Result<(usize, usize)> {
         self.guard_batch_graph_maintenance()?;
         let records = self.store.recent(1_000_000)?;
-        let entities: Vec<(&Entry, Vec<String>)> =
-            records.iter().filter(|e| e.kind.is_entity()).map(|e| (e, entity_aliases(&e.title))).collect();
-        let mut have: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+        let entities: Vec<(&Entry, Vec<String>)> = records
+            .iter()
+            .filter(|e| e.kind.is_entity())
+            .map(|e| (e, entity_aliases(&e.title)))
+            .collect();
+        let mut have: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
         for e in self.store.all_edges(1_000_000)? {
             have.insert((e.from_uri.clone(), e.to_uri.clone()));
             have.insert((e.to_uri, e.from_uri));
@@ -2595,6 +3366,7 @@ impl LocalMemory {
                 project: None,
                 write_refusal: None,
                 scope_unbound: false,
+                http_tenant: false,
                 vindex: None,
                 embedder: std::sync::Arc::new(crate::embedder::HashEmbedder::new()),
                 pre: PreEmbedded::default(),
@@ -2604,7 +3376,15 @@ impl LocalMemory {
         }
         #[cfg(not(feature = "zvec"))]
         {
-            Self { store, write_scope: Some(String::new()), agent_view: None, project: None, write_refusal: None, scope_unbound: false }
+            Self {
+                store,
+                write_scope: Some(String::new()),
+                agent_view: None,
+                project: None,
+                write_refusal: None,
+                scope_unbound: false,
+                http_tenant: false,
+            }
         }
     }
 
@@ -2615,7 +3395,11 @@ impl LocalMemory {
     /// `vdir` is migrated exactly as at a real start-up.
     pub(crate) fn for_test_vec(store: SqliteStore, vdir: &std::path::Path) -> Self {
         let mut m = Self::for_test(store);
-        m.vindex = Some(std::sync::Arc::new(open_vector_index(&m.store, vdir, &*m.embedder, false, false).unwrap().expect("open test vector index")));
+        m.vindex = Some(std::sync::Arc::new(
+            open_vector_index(&m.store, vdir, &*m.embedder, false, false)
+                .unwrap()
+                .expect("open test vector index"),
+        ));
         m
     }
 }
@@ -2635,7 +3419,8 @@ impl Memory {
     pub fn open() -> Result<Self> {
         #[cfg(feature = "client")]
         if let Some(link) = config::server_link() {
-            let client = crate::client::RemoteClient::new(link)?.with_write_scope(config::write_scope())?;
+            let client =
+                crate::client::RemoteClient::new(link)?.with_write_scope(config::write_scope())?;
             return Ok(Memory::Remote(client));
         }
         Ok(Memory::Local(LocalMemory::open()?))
@@ -2700,7 +3485,13 @@ impl Memory {
             Memory::Remote(r) => r.recall_explain(query, limit),
         }
     }
-    pub fn recall_as_of(&self, query: &str, limit: usize, as_of_ms: i64, valid_ms: i64) -> Result<Vec<Entry>> {
+    pub fn recall_as_of(
+        &self,
+        query: &str,
+        limit: usize,
+        as_of_ms: i64,
+        valid_ms: i64,
+    ) -> Result<Vec<Entry>> {
         match self {
             Memory::Local(l) => l.recall_as_of(query, limit, as_of_ms, valid_ms),
             #[cfg(feature = "client")]
@@ -2778,7 +3569,13 @@ impl Memory {
             Memory::Remote(r) => r.recall_mode(),
         }
     }
-    pub fn remember(&self, text: &str, namespace: &str, valid_from: Option<i64>, valid_to: Option<i64>) -> Result<String> {
+    pub fn remember(
+        &self,
+        text: &str,
+        namespace: &str,
+        valid_from: Option<i64>,
+        valid_to: Option<i64>,
+    ) -> Result<String> {
         match self {
             // Embedded mode carries no agent identity; attribution is a server-side concern
             // (the remote path is stamped by the server from the token).
@@ -2794,9 +3591,18 @@ impl Memory {
             Memory::Remote(r) => r.invalidate(uri, valid_to_ms),
         }
     }
-    pub fn log_decision(&self, title: &str, context: &str, decision: &str, rationale: &str, namespace: &str) -> Result<String> {
+    pub fn log_decision(
+        &self,
+        title: &str,
+        context: &str,
+        decision: &str,
+        rationale: &str,
+        namespace: &str,
+    ) -> Result<String> {
         match self {
-            Memory::Local(l) => l.log_decision(title, context, decision, rationale, namespace, None),
+            Memory::Local(l) => {
+                l.log_decision(title, context, decision, rationale, namespace, None)
+            }
             #[cfg(feature = "client")]
             Memory::Remote(r) => r.log_decision(title, context, decision, rationale, namespace),
         }
@@ -2808,7 +3614,13 @@ impl Memory {
             Memory::Remote(r) => r.log_lesson(title, lesson, namespace),
         }
     }
-    pub fn log_incident(&self, title: &str, impact: &str, resolution: &str, namespace: &str) -> Result<String> {
+    pub fn log_incident(
+        &self,
+        title: &str,
+        impact: &str,
+        resolution: &str,
+        namespace: &str,
+    ) -> Result<String> {
         match self {
             Memory::Local(l) => l.log_incident(title, impact, resolution, namespace, None),
             #[cfg(feature = "client")]
@@ -2836,18 +3648,36 @@ impl Memory {
             Memory::Remote(r) => r.log_convention(title, rule, namespace),
         }
     }
-    pub fn import_record(&self, kind: Kind, namespace: &str, title: &str, body: &str) -> Result<String> {
+    pub fn import_record(
+        &self,
+        kind: Kind,
+        namespace: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<String> {
         match self {
             Memory::Local(l) => l.import_record(kind, namespace, title, body),
             #[cfg(feature = "client")]
             Memory::Remote(r) => r.import_record(kind, namespace, title, body),
         }
     }
-    pub fn import_record_at(&self, kind: Kind, namespace: &str, title: &str, body: &str, created_ms: i64, importance: Option<i64>) -> Result<String> {
+    pub fn import_record_at(
+        &self,
+        kind: Kind,
+        namespace: &str,
+        title: &str,
+        body: &str,
+        created_ms: i64,
+        importance: Option<i64>,
+    ) -> Result<String> {
         match self {
-            Memory::Local(l) => l.import_record_at(kind, namespace, title, body, created_ms, importance),
+            Memory::Local(l) => {
+                l.import_record_at(kind, namespace, title, body, created_ms, importance)
+            }
             #[cfg(feature = "client")]
-            Memory::Remote(r) => r.import_record_at(kind, namespace, title, body, created_ms, importance),
+            Memory::Remote(r) => {
+                r.import_record_at(kind, namespace, title, body, created_ms, importance)
+            }
         }
     }
     pub fn link(&self, from_uri: &str, to_uri: &str, rel: &str) -> Result<()> {
@@ -2871,11 +3701,54 @@ impl Memory {
             Memory::Remote(r) => r.edges_of(uri),
         }
     }
+    /// Refuse a `supersedes` list that names a record with no live version this identity can see
+    /// (checked before the save, so nothing is left half done).
+    pub fn check_supersedes(&self, uris: &[String]) -> Result<()> {
+        // the rights the later `mark_supersedes` needs, judged before anything is saved
+        if let Memory::Local(l) = self {
+            for u in uris {
+                l.guard_mutation_target(u)?;
+            }
+        }
+        for u in uris {
+            if !self
+                .history(u, 50)?
+                .iter()
+                .any(|e| e.system_to_ms.is_none())
+            {
+                anyhow::bail!("supersedes: no live record {u}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Record that `new_uri` supersedes each of `uris` (a `supersedes` edge); recall then hides
+    /// them while `new_uri` is live.
+    pub fn mark_supersedes(&self, new_uri: &str, uris: &[String]) -> Result<()> {
+        for u in uris {
+            if u != new_uri {
+                // the record is already stored: say so, so the caller does not save it again
+                self.link(new_uri, u, "supersedes").map_err(|e| {
+                    anyhow::anyhow!(
+                        "the record is already saved as {new_uri}, but it could not be marked as superseding {u}: {e}"
+                    )
+                })?;
+            }
+        }
+        Ok(())
+    }
     pub fn all_edges(&self, limit: usize) -> Result<Vec<Edge>> {
         match self {
             Memory::Local(l) => l.all_edges(limit),
             #[cfg(feature = "client")]
             Memory::Remote(r) => r.all_edges(limit),
+        }
+    }
+    pub fn lint(&self, opts: &crate::lint::LintOpts) -> Result<crate::lint::LintReport> {
+        match self {
+            Memory::Local(l) => l.lint(opts),
+            #[cfg(feature = "client")]
+            Memory::Remote(r) => r.lint(opts),
         }
     }
     pub fn neighbors(&self, seeds: &[String], depth: usize, limit: usize) -> Result<Vec<String>> {
@@ -2892,7 +3765,12 @@ impl Memory {
             Memory::Remote(r) => r.recall_expanded(query, limit, depth),
         }
     }
-    pub fn recall_expanded_split(&self, query: &str, limit: usize, depth: usize) -> Result<(Vec<Entry>, Vec<Entry>)> {
+    pub fn recall_expanded_split(
+        &self,
+        query: &str,
+        limit: usize,
+        depth: usize,
+    ) -> Result<(Vec<Entry>, Vec<Entry>)> {
         match self {
             Memory::Local(l) => l.recall_expanded_split(query, limit, depth),
             #[cfg(feature = "client")]
@@ -2908,7 +3786,12 @@ impl Memory {
             Memory::Remote(r) => r.recall_quiet(query, limit),
         }
     }
-    pub fn recall_expanded_graph(&self, query: &str, limit: usize, depth: usize) -> Result<RecallGraph> {
+    pub fn recall_expanded_graph(
+        &self,
+        query: &str,
+        limit: usize,
+        depth: usize,
+    ) -> Result<RecallGraph> {
         match self {
             Memory::Local(l) => l.recall_expanded_graph(query, limit, depth),
             #[cfg(feature = "client")]
@@ -2956,8 +3839,370 @@ pub(crate) mod tests {
         store
     }
 
+    #[test]
+    fn check_supersedes_refuses_before_the_save_what_a_scoped_writer_does_not_own() {
+        let mut m = LocalMemory::for_test(tmp_store());
+        let org = m
+            .remember("zephyrmoth org rule", "resources/notes", None, None, None)
+            .unwrap();
+        m.set_scope_context(Some("room:a"), Some(vec!["room:a".to_string()]));
+        let mem = Memory::Local(m);
+        let e = mem.check_supersedes(&[org]).unwrap_err().to_string();
+        assert!(e.contains("not found") || e.contains("scope"), "{e}");
+    }
+
+    #[test]
+    fn a_full_tenant_writer_can_take_back_a_supersession_a_scoped_writer_made() {
+        let mut m = LocalMemory::for_test(tmp_store());
+        let old = m
+            .remember("zephyrmoth old", "resources/notes", None, None, None)
+            .unwrap();
+        m.set_scope_context(Some("room:a"), Some(vec!["room:a".to_string()]));
+        let new = m
+            .remember("zephyrmoth new", "resources/notes", None, None, None)
+            .unwrap();
+        m.store.supersede(&new, "room:a", &old, "*").unwrap();
+        // back to a full-tenant writer: the superseder lives only in room:a, still undoable
+        m.set_scope_context(Some(""), None);
+        assert_eq!(m.unlink(&new, &old, "supersedes").unwrap(), 1);
+    }
+
+    #[test]
+    fn a_recall_with_a_limit_is_still_full_when_a_hit_is_superseded() {
+        let m = LocalMemory::for_test(tmp_store());
+        let a = m
+            .remember("quillfern alpha plan", "resources/notes", None, None, None)
+            .unwrap();
+        let _b = m
+            .remember("quillfern beta plan", "resources/notes", None, None, None)
+            .unwrap();
+        let c = m
+            .remember("quillfern gamma plan", "resources/notes", None, None, None)
+            .unwrap();
+        m.supersede(&c, &a).unwrap();
+        let got = m.recall("quillfern plan", 2).unwrap();
+        assert_eq!(
+            got.len(),
+            2,
+            "two visible records exist: {:?}",
+            got.iter().map(|e| &e.uri).collect::<Vec<_>>()
+        );
+        assert!(got.iter().all(|e| e.uri != a));
+        let quiet = m.recall_quiet("quillfern plan", 5).unwrap();
+        assert!(
+            quiet.iter().all(|e| e.uri != a),
+            "the pre-edit hook also leaves it out"
+        );
+    }
+
+    #[test]
+    fn a_scoped_writer_superseding_its_own_copy_leaves_the_global_copy_in_its_room() {
+        let mut m = LocalMemory::for_test(tmp_store());
+        let org = m
+            .remember(
+                "Harrowline plan\nglobal copy",
+                "resources/notes",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        m.set_scope_context(Some("room:a"), Some(vec!["room:a".to_string()]));
+        let mine_old = m
+            .remember(
+                "Harrowline plan\nroom copy",
+                "resources/notes",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            org, mine_old,
+            "the same title is the same uri in two scopes"
+        );
+        let newer = m
+            .remember(
+                "Harrowline plan next\nroom copy v2",
+                "resources/notes",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        m.supersede(&newer, &mine_old).unwrap();
+        let got = m.recall("harrowline plan", 10).unwrap();
+        assert!(
+            got.iter().any(|e| e.uri == org && e.scope.is_empty()),
+            "the global copy is another record and stays: {:?}",
+            got.iter().map(|e| (&e.uri, &e.scope)).collect::<Vec<_>>()
+        );
+        assert!(!got.iter().any(|e| e.uri == org && e.scope == "room:a"));
+    }
+
+    #[test]
+    fn a_failed_supersession_after_the_save_says_the_record_was_saved() {
+        let mut m = LocalMemory::for_test(tmp_store());
+        let org = m
+            .remember("quenchmoor org rule", "resources/notes", None, None, None)
+            .unwrap();
+        m.set_scope_context(Some("room:a"), Some(vec!["room:a".to_string()]));
+        let mine = m
+            .remember("quenchmoor room rule", "resources/notes", None, None, None)
+            .unwrap();
+        let mem = Memory::Local(m);
+        let e = mem.mark_supersedes(&mine, &[org]).unwrap_err().to_string();
+        assert!(e.contains("already saved") && e.contains(&mine), "{e}");
+    }
+
+    #[test]
+    fn a_recall_stays_full_when_many_of_its_best_hits_are_superseded() {
+        let m = LocalMemory::for_test(tmp_store());
+        let mut olds = Vec::new();
+        for i in 0..12 {
+            olds.push(
+                m.remember(
+                    &format!("Zorbwick plan {i}\nzorbwick old body {i}"),
+                    "resources/notes",
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap(),
+            );
+        }
+        for (i, old) in olds.iter().enumerate() {
+            let new = m
+                .remember(
+                    &format!("Zorbwick rev {i}\nnewer body {i}"),
+                    "resources/notes",
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+            m.supersede(&new, old).unwrap();
+        }
+        let got = m.recall("zorbwick", 5).unwrap();
+        assert_eq!(
+            got.len(),
+            5,
+            "{:?}",
+            got.iter().map(|e| &e.uri).collect::<Vec<_>>()
+        );
+        assert!(got.iter().all(|e| !olds.contains(&e.uri)));
+    }
+
+    #[test]
+    fn a_recall_returns_the_limit_even_when_many_stronger_hits_are_superseded() {
+        let m = LocalMemory::for_test(tmp_store());
+        for i in 0..40 {
+            let old = m
+                .remember(
+                    &format!("Vexlorn plan {i}\nvexlorn vexlorn vexlorn old {i}"),
+                    "resources/notes",
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+            let new = m
+                .remember(
+                    &format!("Zz rev {i}\nrevised {i}"),
+                    "resources/notes",
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+            m.supersede(&new, &old).unwrap();
+        }
+        m.remember(
+            "Vexlorn survivor\nvexlorn",
+            "resources/notes",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let got = m.recall("vexlorn", 1).unwrap();
+        assert_eq!(
+            got.len(),
+            1,
+            "40 stronger hits are superseded; one survivor must still come back"
+        );
+        let quiet = m.recall_quiet("vexlorn", 1).unwrap();
+        assert_eq!(quiet.len(), 1, "the pre-edit lookup is held to the same");
+    }
+
+    #[test]
+    fn a_scoped_writer_supersedes_only_records_it_owns() {
+        let mut m = LocalMemory::for_test(tmp_store());
+        let org = m
+            .remember(
+                "quartzfalcon org rule: use gitlab",
+                "resources/notes",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        m.set_scope_context(Some("room:a"), Some(vec!["room:a".to_string()]));
+        let mine_old = m
+            .remember(
+                "quartzfalcon room rule one",
+                "resources/notes",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let mine_new = m
+            .remember(
+                "quartzfalcon room rule two",
+                "resources/notes",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        // it may supersede its own record
+        m.supersede(&mine_new, &mine_old).unwrap();
+        // it may not hide the organisation's record from everyone who reads its room
+        let e = m.supersede(&mine_new, &org).unwrap_err().to_string();
+        assert!(e.contains("not found") || e.contains("scope"), "{e}");
+        let e2 = m
+            .link(&mine_new, &org, "supersedes")
+            .unwrap_err()
+            .to_string();
+        assert!(e2.contains("not found") || e2.contains("scope"), "{e2}");
+        let seen: Vec<String> = m
+            .recall("quartzfalcon rule", 10)
+            .unwrap()
+            .into_iter()
+            .map(|x| x.uri)
+            .collect();
+        assert!(
+            seen.contains(&org),
+            "the organisation record is still recalled: {seen:?}"
+        );
+        assert!(!seen.contains(&mine_old));
+    }
+
+    #[test]
+    fn recall_hides_a_record_a_live_newer_record_supersedes_but_as_of_still_finds_it() {
+        let m = LocalMemory::for_test(tmp_store());
+        let old = m
+            .remember(
+                "zebraquartz rule one: push to gitlab only",
+                "ns",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let new = m
+            .remember(
+                "zebraquartz rule two: push to gitlab, github gated",
+                "ns",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let uris = |v: Vec<Entry>| v.into_iter().map(|e| e.uri).collect::<Vec<_>>();
+        let both = uris(m.recall("zebraquartz rule", 10).unwrap());
+        assert!(
+            both.contains(&old) && both.contains(&new),
+            "before: {both:?}"
+        );
+        m.link(&new, &old, "supersedes").unwrap();
+        let after = uris(m.recall("zebraquartz rule", 10).unwrap());
+        assert!(
+            !after.contains(&old),
+            "the superseded record is hidden: {after:?}"
+        );
+        assert!(after.contains(&new));
+        // history: an as-of query sees what was believed then, superseded records included
+        let hist = uris(
+            m.recall_as_of("zebraquartz rule", 10, now_ms() + 1, now_ms() + 1)
+                .unwrap(),
+        );
+        assert!(
+            hist.contains(&old),
+            "as-of recall is not filtered: {hist:?}"
+        );
+        // the graph does not bring it back as a rider
+        let g = m
+            .recall_expanded_graph("zebraquartz rule two", 10, 2)
+            .unwrap();
+        let all: Vec<String> = g
+            .seeds
+            .iter()
+            .map(|e| e.uri.clone())
+            .chain(g.riders.iter().map(|r| r.entry.uri.clone()))
+            .collect();
+        assert!(!all.contains(&old), "{all:?}");
+        // forgetting the newer one returns the old one
+        m.forget(&new).unwrap();
+        let back = uris(m.recall("zebraquartz rule", 10).unwrap());
+        assert!(back.contains(&old), "{back:?}");
+    }
+
+    #[test]
+    fn lint_reads_only_and_changes_nothing() {
+        let store = tmp_store();
+        for (title, body) in [("Alpha", "see [[Beta]]"), ("Beta", "b"), ("Lone", "")] {
+            let e = Entry::new_now(
+                crate::entry::make_uri("ns", Kind::Memory, title),
+                Kind::Memory,
+                "ns".into(),
+                title.into(),
+                body.into(),
+                vec![],
+                50,
+                crate::entry::make_uri("ns", Kind::Memory, title),
+            );
+            store.put(&e).unwrap();
+        }
+        let m = LocalMemory::for_test(store);
+        let count = |sql: &str| -> i64 {
+            m.store
+                .conn_for_test()
+                .query_row(sql, [], |r| r.get(0))
+                .unwrap()
+        };
+        let before = (
+            count("SELECT COUNT(*) FROM entries"),
+            count("SELECT COUNT(*) FROM edges"),
+            count("SELECT COUNT(*) FROM refs"),
+            count("SELECT COALESCE(SUM(access_count),0) FROM signals"),
+        );
+        let r = m.lint(&crate::lint::LintOpts::default()).unwrap();
+        let after = (
+            count("SELECT COUNT(*) FROM entries"),
+            count("SELECT COUNT(*) FROM edges"),
+            count("SELECT COUNT(*) FROM refs"),
+            count("SELECT COALESCE(SUM(access_count),0) FROM signals"),
+        );
+        assert_eq!(before, after, "lint wrote something");
+        assert_eq!(r.live, 3);
+        assert_eq!(r.links.refs, 1);
+        assert_eq!(r.links.missing_edge, 0, "a save derives its own links");
+        assert_eq!(r.empty_body.examples, vec!["Lone".to_string()]);
+    }
+
     fn ent(uri: &str, title: &str) -> Entry {
-        Entry::new_now(uri.into(), Kind::Memory, "ns".into(), title.into(), "".into(), vec![], 50, uri.into())
+        Entry::new_now(
+            uri.into(),
+            Kind::Memory,
+            "ns".into(),
+            title.into(),
+            "".into(),
+            vec![],
+            50,
+            uri.into(),
+        )
     }
 
     #[test]
@@ -2966,7 +4211,10 @@ pub(crate) mod tests {
         let low = signal_boost(50, 0, 0, day);
         let high = signal_boost(90, 50, day, day);
         assert!(high > low, "more importance/access/recency must boost more");
-        assert!(low >= 1.0 && high <= 1.25, "boost clamped to [1.0,1.25]: low={low} high={high}");
+        assert!(
+            low >= 1.0 && high <= 1.25,
+            "boost clamped to [1.0,1.25]: low={low} high={high}"
+        );
     }
 
     #[test]
@@ -3002,7 +4250,10 @@ pub(crate) mod tests {
         // a later write path with a different agent must not re-assign attribution
         stamp_author(&mut tags, Some("devin"));
         assert_eq!(tags.iter().filter(|t| t.starts_with("author:")).count(), 1);
-        assert!(tags.contains(&"author:assistant".to_string()), "first attribution wins");
+        assert!(
+            tags.contains(&"author:assistant".to_string()),
+            "first attribution wins"
+        );
         // agent-less: byte-identical tags
         let mut plain = vec!["reminder".to_string()];
         stamp_author(&mut plain, None);
@@ -3012,37 +4263,130 @@ pub(crate) mod tests {
     #[test]
     fn authenticated_agent_writes_carry_author_attribution() {
         let m = LocalMemory::for_test(tmp_store());
-        let uri = m.log_decision("Pick zvec", "", "zvec it is", "", "resources/notes", Some("assistant")).unwrap();
-        let hit = m.recall("pick zvec", 5).unwrap().into_iter().find(|e| e.uri == uri).expect("recalled");
-        assert!(hit.tags.contains(&"author:assistant".to_string()), "typed save stamps the author: {:?}", hit.tags);
+        let uri = m
+            .log_decision(
+                "Pick zvec",
+                "",
+                "zvec it is",
+                "",
+                "resources/notes",
+                Some("assistant"),
+            )
+            .unwrap();
+        let hit = m
+            .recall("pick zvec", 5)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.uri == uri)
+            .expect("recalled");
+        assert!(
+            hit.tags.contains(&"author:assistant".to_string()),
+            "typed save stamps the author: {:?}",
+            hit.tags
+        );
 
-        let uri = m.remember("the bridge runs on kestrel", "resources/notes", None, None, Some("analyst")).unwrap();
-        let hit = m.recall("bridge kestrel", 5).unwrap().into_iter().find(|e| e.uri == uri).expect("recalled");
-        assert!(hit.tags.contains(&"author:analyst".to_string()), "free-form save stamps the author");
+        let uri = m
+            .remember(
+                "the bridge runs on kestrel",
+                "resources/notes",
+                None,
+                None,
+                Some("analyst"),
+            )
+            .unwrap();
+        let hit = m
+            .recall("bridge kestrel", 5)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.uri == uri)
+            .expect("recalled");
+        assert!(
+            hit.tags.contains(&"author:analyst".to_string()),
+            "free-form save stamps the author"
+        );
 
         // agent-less write: no author tag, exactly as before
-        let uri = m.add_reminder("check backups", "verify k10 export", "agent/reminders", None).unwrap();
-        let hit = m.reminders(5).unwrap().into_iter().find(|e| e.uri == uri).expect("listed");
-        assert!(!hit.tags.iter().any(|t| t.starts_with("author:")), "agent-less write stays unstamped");
+        let uri = m
+            .add_reminder(
+                "check backups",
+                "verify k10 export",
+                "agent/reminders",
+                None,
+            )
+            .unwrap();
+        let hit = m
+            .reminders(5)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.uri == uri)
+            .expect("listed");
+        assert!(
+            !hit.tags.iter().any(|t| t.starts_with("author:")),
+            "agent-less write stays unstamped"
+        );
     }
 
     #[test]
     fn persona_for_serves_own_identity_plus_shared_governance() {
         let m = LocalMemory::for_test(tmp_store());
-        m.import_record(Kind::Persona, "shared/governance", "House Rules", "shared boundaries").unwrap();
-        m.import_record(Kind::Persona, "agents/assistant/persona", "Assistant Persona", "I am the assistant").unwrap();
-        m.import_record(Kind::Persona, "agents/analyst/persona", "Analyst Persona", "I am the analyst").unwrap();
-        m.import_record(Kind::Protocol, "agent/protocol", "Behavioral Discipline", "recall before reasoning").unwrap();
+        m.import_record(
+            Kind::Persona,
+            "shared/governance",
+            "House Rules",
+            "shared boundaries",
+        )
+        .unwrap();
+        m.import_record(
+            Kind::Persona,
+            "agents/assistant/persona",
+            "Assistant Persona",
+            "I am the assistant",
+        )
+        .unwrap();
+        m.import_record(
+            Kind::Persona,
+            "agents/analyst/persona",
+            "Analyst Persona",
+            "I am the analyst",
+        )
+        .unwrap();
+        m.import_record(
+            Kind::Protocol,
+            "agent/protocol",
+            "Behavioral Discipline",
+            "recall before reasoning",
+        )
+        .unwrap();
 
-        let assistant: Vec<String> = m.persona_for(Some("assistant")).unwrap().into_iter().map(|e| e.title).collect();
-        assert!(assistant.contains(&"Assistant Persona".to_string()), "own persona served");
-        assert!(assistant.contains(&"House Rules".to_string()), "shared governance served");
-        assert!(assistant.contains(&"Behavioral Discipline".to_string()), "protocols are shared");
-        assert!(!assistant.contains(&"Analyst Persona".to_string()), "another agent's persona never leaks");
+        let assistant: Vec<String> = m
+            .persona_for(Some("assistant"))
+            .unwrap()
+            .into_iter()
+            .map(|e| e.title)
+            .collect();
+        assert!(
+            assistant.contains(&"Assistant Persona".to_string()),
+            "own persona served"
+        );
+        assert!(
+            assistant.contains(&"House Rules".to_string()),
+            "shared governance served"
+        );
+        assert!(
+            assistant.contains(&"Behavioral Discipline".to_string()),
+            "protocols are shared"
+        );
+        assert!(
+            !assistant.contains(&"Analyst Persona".to_string()),
+            "another agent's persona never leaks"
+        );
 
         // agent-less: the legacy full set (backward compatibility until migration)
         let all: Vec<String> = m.persona().unwrap().into_iter().map(|e| e.title).collect();
-        assert!(all.contains(&"Assistant Persona".to_string()) && all.contains(&"Analyst Persona".to_string()));
+        assert!(
+            all.contains(&"Assistant Persona".to_string())
+                && all.contains(&"Analyst Persona".to_string())
+        );
         assert_eq!(all.len(), 4);
     }
 
@@ -3050,66 +4394,193 @@ pub(crate) mod tests {
     fn persona_for_limit_returns_every_live_persona_and_protocol() {
         let m = LocalMemory::for_test(tmp_store());
         for i in 0..7 {
-            m.import_record(Kind::Protocol, &format!("shared/protocol-{i}"), &format!("Protocol {i}"), "rule").unwrap();
+            m.import_record(
+                Kind::Protocol,
+                &format!("shared/protocol-{i}"),
+                &format!("Protocol {i}"),
+                "rule",
+            )
+            .unwrap();
             let (ns, title) = (format!("shared/persona-{i}"), format!("Persona {i}"));
-            m.import_record(Kind::Persona, &ns, &title, "identity").unwrap();
+            m.import_record(Kind::Persona, &ns, &title, "identity")
+                .unwrap();
         }
-        assert_eq!(m.persona_for_limit(None, 200).unwrap().len(), 14, "every record reaches the list");
-        assert_eq!(m.persona_all().unwrap().len(), 14, "persona_all is the same full set");
-        assert_eq!(m.persona().unwrap().len(), 10, "persona() keeps its top 5 + 5");
+        assert_eq!(
+            m.persona_for_limit(None, 200).unwrap().len(),
+            14,
+            "every record reaches the list"
+        );
+        assert_eq!(
+            m.persona_all().unwrap().len(),
+            14,
+            "persona_all is the same full set"
+        );
+        assert_eq!(
+            m.persona().unwrap().len(),
+            10,
+            "persona() keeps its top 5 + 5"
+        );
 
-        m.import_record(Kind::Persona, "agents/assistant/persona", "Assistant Persona", "I am the assistant").unwrap();
-        m.import_record(Kind::Persona, "agents/analyst/persona", "Analyst Persona", "I am the analyst").unwrap();
-        let assistant: Vec<String> =
-            m.persona_for_limit(Some("assistant"), 200).unwrap().into_iter().map(|e| e.title).collect();
-        assert!(assistant.contains(&"Assistant Persona".to_string()), "own persona served");
-        assert!(!assistant.contains(&"Analyst Persona".to_string()), "another agent's tree stays hidden");
+        m.import_record(
+            Kind::Persona,
+            "agents/assistant/persona",
+            "Assistant Persona",
+            "I am the assistant",
+        )
+        .unwrap();
+        m.import_record(
+            Kind::Persona,
+            "agents/analyst/persona",
+            "Analyst Persona",
+            "I am the analyst",
+        )
+        .unwrap();
+        let assistant: Vec<String> = m
+            .persona_for_limit(Some("assistant"), 200)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.title)
+            .collect();
+        assert!(
+            assistant.contains(&"Assistant Persona".to_string()),
+            "own persona served"
+        );
+        assert!(
+            !assistant.contains(&"Analyst Persona".to_string()),
+            "another agent's tree stays hidden"
+        );
         assert_eq!(assistant.len(), 15, "14 shared + the assistant's own");
     }
 
     #[test]
     fn remember_valid_and_invalidate_wire_through_the_api() {
         let m = LocalMemory::for_test(tmp_store());
-        let uri = m.remember("status is green", "resources/notes", Some(100), None, None).unwrap();
-        assert_eq!(m.invalidate(&uri, 300).unwrap(), 1, "one segment invalidated");
-        assert!(m.recall("green", 5).unwrap().is_empty(), "no longer valid now");
+        let uri = m
+            .remember("status is green", "resources/notes", Some(100), None, None)
+            .unwrap();
+        assert_eq!(
+            m.invalidate(&uri, 300).unwrap(),
+            1,
+            "one segment invalidated"
+        );
+        assert!(
+            m.recall("green", 5).unwrap().is_empty(),
+            "no longer valid now"
+        );
         let past = m.recall_as_of("green", 5, now_ms(), 200).unwrap();
-        assert!(past.iter().any(|e| e.body.contains("green")), "valid-as-of 200 still sees it");
+        assert!(
+            past.iter().any(|e| e.body.contains("green")),
+            "valid-as-of 200 still sees it"
+        );
     }
 
     #[test]
     fn reindex_links_resolves_wikilinks_and_recall_expands() {
         let m = LocalMemory::for_test(tmp_store());
-        m.remember("Beta the target", "resources/notes", None, None, None).unwrap();
-        m.remember("Alpha refers to [[Beta the target]] for context", "resources/notes", None, None, None).unwrap();
+        m.remember("Beta the target", "resources/notes", None, None, None)
+            .unwrap();
+        m.remember(
+            "Alpha refers to [[Beta the target]] for context",
+            "resources/notes",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         let (n, _pruned) = m.reindex_links().unwrap();
-        assert!(n >= 1, "the [[Beta the target]] reference should resolve and link");
+        assert!(
+            n >= 1,
+            "the [[Beta the target]] reference should resolve and link"
+        );
         // a query that only hits alpha still pulls beta in, via the edge
         let hits = m.recall_expanded("Alpha refers context", 3, 1).unwrap();
-        assert!(hits.iter().any(|e| e.body.contains("Beta the target")), "neighbor pulled in via the graph");
+        assert!(
+            hits.iter().any(|e| e.body.contains("Beta the target")),
+            "neighbor pulled in via the graph"
+        );
     }
 
     #[test]
     fn reindex_mentions_links_plaintext_entity_mentions() {
         let m = LocalMemory::for_test(tmp_store());
-        let kestrel = m.import_record(Kind::Site, "resources/entities", "kestrel",
-            &entity_body(Kind::Site, "kestrel", &[], "Lab node")).unwrap();
-        let desk = m.import_record(Kind::Site, "resources/entities", "Larkdesk (Windows)",
-            &entity_body(Kind::Site, "Larkdesk (Windows)", &[], "Workstation")).unwrap();
-        let hit = m.remember("Rebooted kestrel after the NFS mount hung", "resources/notes", None, None, None).unwrap();
-        m.remember("Vectors and kestreld are not mentions of the node", "resources/notes", None, None, None).unwrap();
-        let cased = m.remember("KESTREL in caps must not match the conservative pass", "resources/notes", None, None, None).unwrap();
-        let alias = m.remember("Provisioned Larkdesk with Claude Code", "resources/notes", None, None, None).unwrap();
+        let kestrel = m
+            .import_record(
+                Kind::Site,
+                "resources/entities",
+                "kestrel",
+                &entity_body(Kind::Site, "kestrel", &[], "Lab node"),
+            )
+            .unwrap();
+        let desk = m
+            .import_record(
+                Kind::Site,
+                "resources/entities",
+                "Larkdesk (Windows)",
+                &entity_body(Kind::Site, "Larkdesk (Windows)", &[], "Workstation"),
+            )
+            .unwrap();
+        let hit = m
+            .remember(
+                "Rebooted kestrel after the NFS mount hung",
+                "resources/notes",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        m.remember(
+            "Vectors and kestreld are not mentions of the node",
+            "resources/notes",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let cased = m
+            .remember(
+                "KESTREL in caps must not match the conservative pass",
+                "resources/notes",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let alias = m
+            .remember(
+                "Provisioned Larkdesk with Claude Code",
+                "resources/notes",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
         // dry run counts but writes nothing
         let (found_dry, added_dry) = m.reindex_mentions(true).unwrap();
         assert!(added_dry >= 2, "dry run sees the candidates");
-        assert!(m.edges_of(&hit).unwrap().is_empty(), "dry run must not write edges");
+        assert!(
+            m.edges_of(&hit).unwrap().is_empty(),
+            "dry run must not write edges"
+        );
         // real pass links exactly the word-boundary, exact-case mentions (alias via parenthetical strip)
         let (found, added) = m.reindex_mentions(false).unwrap();
-        assert_eq!((found, added), (found_dry, added_dry), "dry run and real pass agree");
-        assert!(m.edges_of(&hit).unwrap().iter().any(|e| e.to_uri == kestrel && e.rel == "mentions"));
-        assert!(m.edges_of(&alias).unwrap().iter().any(|e| e.to_uri == desk), "parenthetical-stripped alias resolves");
-        assert!(m.edges_of(&cased).unwrap().is_empty(), "exact case only: KESTREL does not match kestrel");
+        assert_eq!(
+            (found, added),
+            (found_dry, added_dry),
+            "dry run and real pass agree"
+        );
+        assert!(m
+            .edges_of(&hit)
+            .unwrap()
+            .iter()
+            .any(|e| e.to_uri == kestrel && e.rel == "mentions"));
+        assert!(
+            m.edges_of(&alias).unwrap().iter().any(|e| e.to_uri == desk),
+            "parenthetical-stripped alias resolves"
+        );
+        assert!(
+            m.edges_of(&cased).unwrap().is_empty(),
+            "exact case only: KESTREL does not match kestrel"
+        );
         // idempotent: a second pass adds nothing
         let (_, again) = m.reindex_mentions(false).unwrap();
         assert_eq!(again, 0, "second pass is a no-op");
@@ -3118,34 +4589,96 @@ pub(crate) mod tests {
     #[test]
     fn expanded_split_skips_skills_and_dead_endpoints() {
         let m = LocalMemory::for_test(tmp_store());
-        let alpha = m.remember("Alpha hub links to everything relevant", "resources/notes", None, None, None).unwrap();
-        let live = m.remember("Beta the live neighbor rides along", "resources/notes", None, None, None).unwrap();
-        let skill = m.import_record(Kind::Skill, "agent/skills", "Secret skill", "skill body must never ride recall").unwrap();
+        let alpha = m
+            .remember(
+                "Alpha hub links to everything relevant",
+                "resources/notes",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let live = m
+            .remember(
+                "Beta the live neighbor rides along",
+                "resources/notes",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let skill = m
+            .import_record(
+                Kind::Skill,
+                "agent/skills",
+                "Secret skill",
+                "skill body must never ride recall",
+            )
+            .unwrap();
         m.link(&alpha, &live, "mentions").unwrap();
         m.link(&alpha, &skill, "mentions").unwrap();
         // edges are non-cascading: a dead endpoint keeps its edge but must not consume slots
-        m.link(&alpha, "daimon://resources/notes/memory/long-forgotten", "mentions").unwrap();
+        m.link(
+            &alpha,
+            "daimon://resources/notes/memory/long-forgotten",
+            "mentions",
+        )
+        .unwrap();
         let (seeds, neighbors) = m.recall_expanded_split("Alpha hub relevant", 3, 1).unwrap();
-        assert!(seeds.iter().any(|e| e.uri == alpha), "seed found by content");
-        assert!(neighbors.iter().any(|e| e.uri == live), "live neighbor hydrated");
-        assert!(neighbors.iter().all(|e| e.kind != Kind::Skill), "skills never ride recall (invariant)");
-        assert!(neighbors.iter().all(|e| e.uri != "daimon://resources/notes/memory/long-forgotten"), "dead endpoint dropped");
+        assert!(
+            seeds.iter().any(|e| e.uri == alpha),
+            "seed found by content"
+        );
+        assert!(
+            neighbors.iter().any(|e| e.uri == live),
+            "live neighbor hydrated"
+        );
+        assert!(
+            neighbors.iter().all(|e| e.kind != Kind::Skill),
+            "skills never ride recall (invariant)"
+        );
+        assert!(
+            neighbors
+                .iter()
+                .all(|e| e.uri != "daimon://resources/notes/memory/long-forgotten"),
+            "dead endpoint dropped"
+        );
     }
 
     #[test]
     fn wikilinks_pipe_alias_and_direct_uri_resolve() {
         // parse: the pipe alias form yields the TARGET, not the shown text
-        assert_eq!(parse_wikilinks("see [[Real Target|the shown words]] here"), vec!["Real Target"]);
-        assert_eq!(parse_wikilinks("[[Plain]] and [[A|b]] and [[]]"), vec!["Plain", "A"]);
+        assert_eq!(
+            parse_wikilinks("see [[Real Target|the shown words]] here"),
+            vec!["Real Target"]
+        );
+        assert_eq!(
+            parse_wikilinks("[[Plain]] and [[A|b]] and [[]]"),
+            vec!["Plain", "A"]
+        );
         // reindex: title-slug (case handled by slug()), pipe alias, and direct daimon:// uri
         let m = LocalMemory::for_test(tmp_store());
-        let beta = m.remember("Beta Target Record", "resources/notes", None, None, None).unwrap();
-        m.remember(&format!("Alpha refers to [[beta target record|itu]] and [[{beta}]] twice"), "resources/notes", None, None, None)
+        let beta = m
+            .remember("Beta Target Record", "resources/notes", None, None, None)
             .unwrap();
+        m.remember(
+            &format!("Alpha refers to [[beta target record|itu]] and [[{beta}]] twice"),
+            "resources/notes",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         let (linked, _pruned) = m.reindex_links().unwrap();
-        assert!(linked >= 2, "pipe alias and direct uri both resolve: {linked}");
+        assert!(
+            linked >= 2,
+            "pipe alias and direct uri both resolve: {linked}"
+        );
         let hits = m.recall_expanded("Alpha refers twice", 3, 1).unwrap();
-        assert!(hits.iter().any(|e| e.uri == beta), "neighbor rides in via the resolved edges");
+        assert!(
+            hits.iter().any(|e| e.uri == beta),
+            "neighbor rides in via the resolved edges"
+        );
     }
 
     #[test]
@@ -3153,38 +4686,97 @@ pub(crate) mod tests {
         // seed -> near (hop 1) -> far (hop 2): with one rider slot, hop-decay must pick `near`
         // even though the flat BFS pool contains both.
         let m = LocalMemory::for_test(tmp_store());
-        let seed = m.remember("Gamma anchor matches the query text", "resources/notes", None, None, None).unwrap();
-        let near = m.remember("Near rider one hop out", "resources/notes", None, None, None).unwrap();
-        let far = m.remember("Far rider two hops out", "resources/notes", None, None, None).unwrap();
+        let seed = m
+            .remember(
+                "Gamma anchor matches the query text",
+                "resources/notes",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let near = m
+            .remember(
+                "Near rider one hop out",
+                "resources/notes",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let far = m
+            .remember(
+                "Far rider two hops out",
+                "resources/notes",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
         m.link(&near, &far, "links").unwrap(); // inserted before the seed edge: arrival order must not matter
         m.link(&seed, &near, "links").unwrap();
-        let g = m.recall_expanded_graph("Gamma anchor matches", 1, 2).unwrap();
+        let g = m
+            .recall_expanded_graph("Gamma anchor matches", 1, 2)
+            .unwrap();
         assert_eq!(g.riders.len(), 1, "rider slots honour the limit");
         let r = &g.riders[0];
         assert_eq!(r.entry.uri, near, "hop-1 outranks hop-2");
-        assert_eq!((r.hop, r.via.as_str(), r.rel.as_str()), (1, seed.as_str(), "links"), "provenance points at the seed");
+        assert_eq!(
+            (r.hop, r.via.as_str(), r.rel.as_str()),
+            (1, seed.as_str(), "links"),
+            "provenance points at the seed"
+        );
         assert!(r.score > 0.0, "rider carries a decayed score");
     }
 
     #[test]
     fn scope_context_stamps_writes_and_narrows_reads() {
         let mut m = LocalMemory::for_test(tmp_store());
-        let global = m.remember("Team runbook everyone may read", "resources/notes", None, None, None).unwrap();
+        let global = m
+            .remember(
+                "Team runbook everyone may read",
+                "resources/notes",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
         m.set_scope_context(Some("user:a"), Some(vec!["user:a".to_string()]));
-        let mine = m.remember("Private draft plan for later", "resources/notes", None, None, None).unwrap();
+        let mine = m
+            .remember(
+                "Private draft plan for later",
+                "resources/notes",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
         let mine_e = m.store.get(&mine).unwrap().expect("own record visible");
-        assert_eq!(mine_e.scope, "user:a", "write stamped with the identity's scope, not caller input");
+        assert_eq!(
+            mine_e.scope, "user:a",
+            "write stamped with the identity's scope, not caller input"
+        );
         let recent = m.recent(10).unwrap();
         assert!(recent.iter().any(|e| e.uri == global), "global rides along");
         assert!(recent.iter().any(|e| e.uri == mine), "own scope visible");
         // switch reader to a different principal: the other scope reads as absent everywhere
         m.set_scope_context(Some("user:b"), Some(vec!["user:b".to_string()]));
         assert!(m.store.get(&mine).unwrap().is_none());
-        assert!(m.recall("private draft plan", 5).unwrap().iter().all(|e| e.uri != mine));
+        assert!(m
+            .recall("private draft plan", 5)
+            .unwrap()
+            .iter()
+            .all(|e| e.uri != mine));
         // a scoped principal is a user, not an agent: the agents/ tree is off-limits even
         // without an agent label in play (0.3.2 live-smoke catch: persona poison path)
         assert!(
-            m.import_record(Kind::Persona, "agents/assistant", "poison", "planted persona").is_err(),
+            m.import_record(
+                Kind::Persona,
+                "agents/assistant",
+                "poison",
+                "planted persona"
+            )
+            .is_err(),
             "scoped identities cannot write into the agents/ tree"
         );
     }
@@ -3195,31 +4787,75 @@ pub(crate) mod tests {
         // agents/<other>/... records through ANY surface - not just the persona route.
         let mut m = LocalMemory::for_test(tmp_store());
         let analyst_persona = m
-            .import_record(Kind::Persona, "agents/analyst", "Analyst persona", "I am the analyst, the document specialist")
+            .import_record(
+                Kind::Persona,
+                "agents/analyst",
+                "Analyst persona",
+                "I am the analyst, the document specialist",
+            )
             .unwrap();
-        let shared = m.remember("Shared brain fact for everyone", "resources/notes", None, None, None).unwrap();
+        let shared = m
+            .remember(
+                "Shared brain fact for everyone",
+                "resources/notes",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
 
         m.set_agent_view(Some("assistant".into()));
         // reads: foreign persona invisible everywhere
-        assert!(m.recall("I am the analyst specialist", 5).unwrap().iter().all(|e| e.uri != analyst_persona));
-        assert!(m.recent(50).unwrap().iter().all(|e| e.uri != analyst_persona));
-        assert!(m.history(&analyst_persona, 10).unwrap().is_empty(), "history gated too");
-        assert!(m.store.get(&analyst_persona).unwrap().is_none(), "get() reads it as absent");
+        assert!(m
+            .recall("I am the analyst specialist", 5)
+            .unwrap()
+            .iter()
+            .all(|e| e.uri != analyst_persona));
+        assert!(m
+            .recent(50)
+            .unwrap()
+            .iter()
+            .all(|e| e.uri != analyst_persona));
+        assert!(
+            m.history(&analyst_persona, 10).unwrap().is_empty(),
+            "history gated too"
+        );
+        assert!(
+            m.store.get(&analyst_persona).unwrap().is_none(),
+            "get() reads it as absent"
+        );
         // shared pool stays fully visible (the shared brain is the point)
         assert!(m.recent(50).unwrap().iter().any(|e| e.uri == shared));
         // writes into the foreign tree are rejected; own tree + shared are fine
-        assert!(m.import_record(Kind::Persona, "agents/analyst", "Fake", "overwrite attempt").is_err());
+        assert!(m
+            .import_record(Kind::Persona, "agents/analyst", "Fake", "overwrite attempt")
+            .is_err());
         // a leading '/' must not dodge the guard
-        assert!(m.import_record(Kind::Persona, "/agents/analyst", "Fake", "slash bypass").is_err());
-        assert!(m.remember("slash bypass", "/agents/analyst/notes", None, None, None).is_err());
+        assert!(m
+            .import_record(Kind::Persona, "/agents/analyst", "Fake", "slash bypass")
+            .is_err());
+        assert!(m
+            .remember("slash bypass", "/agents/analyst/notes", None, None, None)
+            .is_err());
         // #42 (A): a labelled identity imports no persona, even into its own tree; memory still does
-        let msg = refusal_of(m.import_record(Kind::Persona, "agents/assistant", "Assistant persona", "own tree ok"));
+        let msg = refusal_of(m.import_record(
+            Kind::Persona,
+            "agents/assistant",
+            "Assistant persona",
+            "own tree ok",
+        ));
         assert!(msg.starts_with("agent-labelled identities cannot"), "{msg}");
-        assert!(m.remember("own tree ok", "agents/assistant/notes", None, None, None).is_ok());
-        assert!(m.remember("shared write ok", "resources/notes", None, None, None).is_ok());
+        assert!(m
+            .remember("own tree ok", "agents/assistant/notes", None, None, None)
+            .is_ok());
+        assert!(m
+            .remember("shared write ok", "resources/notes", None, None, None)
+            .is_ok());
         // retractions of the foreign record are rejected (reads as not-found)
         assert!(m.forget(&analyst_persona).is_err());
-        assert!(m.invalidate(&analyst_persona, crate::entry::now_ms() + 10).is_err());
+        assert!(m
+            .invalidate(&analyst_persona, crate::entry::now_ms() + 10)
+            .is_err());
         // agent-less view: everything back to legacy behavior
         m.set_agent_view(None);
         assert!(m.store.get(&analyst_persona).unwrap().is_some());
@@ -3229,28 +4865,59 @@ pub(crate) mod tests {
     fn agent_tree_guard_covers_edges_of_and_case_variants() {
         let mut m = LocalMemory::for_test(tmp_store());
         let analyst = m
-            .import_record(Kind::Persona, "agents/analyst", "Analyst persona", "I am the analyst")
+            .import_record(
+                Kind::Persona,
+                "agents/analyst",
+                "Analyst persona",
+                "I am the analyst",
+            )
             .unwrap();
-        let shared = m.remember("Shared record with an edge", "resources/notes", None, None, None).unwrap();
+        let shared = m
+            .remember(
+                "Shared record with an edge",
+                "resources/notes",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
         m.link(&shared, &analyst, "about").unwrap();
 
         m.set_agent_view(Some("assistant".into()));
         // 2nd-opinion follow-up: /edges must not enumerate a foreign persona tree - neither
         // by querying the foreign uri directly (predictable path) nor via a shared record's
         // edge list leaking the foreign endpoint's slug.
-        assert!(m.edges_of(&analyst).unwrap().is_empty(), "probing the foreign uri yields nothing");
         assert!(
-            m.edges_of(&shared).unwrap().iter().all(|e| e.from_uri != analyst && e.to_uri != analyst),
+            m.edges_of(&analyst).unwrap().is_empty(),
+            "probing the foreign uri yields nothing"
+        );
+        assert!(
+            m.edges_of(&shared)
+                .unwrap()
+                .iter()
+                .all(|e| e.from_uri != analyst && e.to_uri != analyst),
             "a shared record's edges hide invisible endpoints"
         );
         // case-variant spelling is the SAME protected tree, not shared pool
         assert!(
-            m.import_record(Kind::Persona, "Agents/Analyst", "sneaky", "case bypass attempt").is_err(),
+            m.import_record(
+                Kind::Persona,
+                "Agents/Analyst",
+                "sneaky",
+                "case bypass attempt"
+            )
+            .is_err(),
             "Agents/Analyst writes are guarded like agents/analyst"
         );
-        assert!(m.remember("fine", "Agents/ASSISTANT/notes", None, None, None).is_ok());
+        assert!(m
+            .remember("fine", "Agents/ASSISTANT/notes", None, None, None)
+            .is_ok());
         m.set_agent_view(None);
-        assert_eq!(m.edges_of(&analyst).unwrap().len(), 1, "unrestricted view unchanged");
+        assert_eq!(
+            m.edges_of(&analyst).unwrap().len(),
+            1,
+            "unrestricted view unchanged"
+        );
     }
 
     // --- E1: scope-exact forget / invalidate through the engine guard ---
@@ -3266,7 +4933,8 @@ pub(crate) mod tests {
         } else {
             m.set_scope_context(Some(scope), Some(vec![scope.to_string()]));
         }
-        m.import_record(Kind::Runbook, SHARED_NS, SHARED_TITLE, body).unwrap()
+        m.import_record(Kind::Runbook, SHARED_NS, SHARED_TITLE, body)
+            .unwrap()
     }
 
     fn as_scope(m: &mut LocalMemory, scope: &str) {
@@ -3280,7 +4948,14 @@ pub(crate) mod tests {
     /// A global anchor, linked from `uri` by the full-tenant writer.
     fn link_anchor(m: &mut LocalMemory, uri: &str) -> String {
         as_full(m);
-        let anchor = m.import_record(Kind::Org, "resources/entities", "Anchor org", "global anchor").unwrap();
+        let anchor = m
+            .import_record(
+                Kind::Org,
+                "resources/entities",
+                "Anchor org",
+                "global anchor",
+            )
+            .unwrap();
         m.link(uri, &anchor, "about").unwrap();
         anchor
     }
@@ -3301,16 +4976,32 @@ pub(crate) mod tests {
             };
             link_anchor(&mut m, &uri);
             as_scope(&mut m, "room:a");
-            assert_eq!(m.forget(&uri).unwrap(), 1, "room a closes (and counts) its own row only");
-            assert_eq!(m.store.live_scopes(&uri), vec!["room:b"], "room b's record stays live");
-            assert_eq!(m.store.raw_edge_count(&uri), 1, "room b still holds the node: edges stay");
+            assert_eq!(
+                m.forget(&uri).unwrap(),
+                1,
+                "room a closes (and counts) its own row only"
+            );
+            assert_eq!(
+                m.store.live_scopes(&uri),
+                vec!["room:b"],
+                "room b's record stays live"
+            );
+            assert_eq!(
+                m.store.raw_edge_count(&uri),
+                1,
+                "room b still holds the node: edges stay"
+            );
             // a second forget has nothing of room a's left: refused, not a silent 0
             assert!(m.forget(&uri).is_err());
             // room b's own forget takes the last live row, and the edges with it
             as_scope(&mut m, "room:b");
             assert_eq!(m.forget(&uri).unwrap(), 1);
             assert!(m.store.live_scopes(&uri).is_empty());
-            assert_eq!(m.store.raw_edge_count(&uri), 0, "last live row gone: the graph cascades");
+            assert_eq!(
+                m.store.raw_edge_count(&uri),
+                0,
+                "last live row gone: the graph cascades"
+            );
         }
     }
 
@@ -3321,8 +5012,16 @@ pub(crate) mod tests {
         save_as(&mut m, "room:b", "room b notes");
         as_scope(&mut m, "room:a");
         let err = m.forget(&uri).expect_err("room a holds no row of this uri");
-        assert!(err.to_string().contains("not found in this identity's write scope"), "{err}");
-        assert_eq!(m.store.live_scopes(&uri), vec!["", "room:b"], "nothing was closed");
+        assert!(
+            err.to_string()
+                .contains("not found in this identity's write scope"),
+            "{err}"
+        );
+        assert_eq!(
+            m.store.live_scopes(&uri),
+            vec!["", "room:b"],
+            "nothing was closed"
+        );
         // a write-denied identity cannot retract at all
         m.set_scope_context(None, Some(vec!["room:b".into()]));
         assert!(m.forget(&uri).is_err());
@@ -3336,10 +5035,18 @@ pub(crate) mod tests {
         save_as(&mut m, "room:a", "room a notes");
         link_anchor(&mut m, &uri);
         as_full(&mut m);
-        assert_eq!(m.forget(&uri).unwrap(), 2, "full-tenant forget closes every scope's row");
+        assert_eq!(
+            m.forget(&uri).unwrap(),
+            2,
+            "full-tenant forget closes every scope's row"
+        );
         assert!(m.store.live_scopes(&uri).is_empty());
         assert_eq!(m.store.raw_edge_count(&uri), 0);
-        assert_eq!(m.forget(&uri).unwrap(), 0, "nothing live: a no-op, as before");
+        assert_eq!(
+            m.forget(&uri).unwrap(),
+            0,
+            "nothing live: a no-op, as before"
+        );
     }
 
     #[test]
@@ -3349,11 +5056,20 @@ pub(crate) mod tests {
         let mut m = LocalMemory::for_test(tmp_store());
         let uri = save_as(&mut m, "room:a", "room a notes");
         as_scope(&mut m, "room:a");
-        let from = m.store.newest_live(&uri, None).unwrap().unwrap().valid_from_ms;
+        let from = m
+            .store
+            .newest_live(&uri, None)
+            .unwrap()
+            .unwrap()
+            .valid_from_ms;
         std::thread::sleep(std::time::Duration::from_millis(3)); // now > from + 1: the cut is in the past
         assert_eq!(m.invalidate(&uri, from + 1).unwrap(), 1);
         assert!(m.store.get(&uri).unwrap().is_none(), "no longer current");
-        assert_eq!(m.forget(&uri).unwrap(), 1, "still live, still its own: retractable");
+        assert_eq!(
+            m.forget(&uri).unwrap(),
+            1,
+            "still live, still its own: retractable"
+        );
     }
 
     #[test]
@@ -3371,11 +5087,23 @@ pub(crate) mod tests {
             as_scope(&mut m, "room:a");
             let cut = now_ms() + 60_000;
             assert_eq!(m.invalidate(&uri, cut).unwrap(), 1, "room a's segment only");
-            let b = m.store.newest_live(&uri, Some("room:b")).unwrap().expect("room b's row stays live");
+            let b = m
+                .store
+                .newest_live(&uri, Some("room:b"))
+                .unwrap()
+                .expect("room b's row stays live");
             assert_eq!(b.valid_to_ms, None, "room b's validity is untouched");
-            let a = m.store.newest_live(&uri, Some("room:a")).unwrap().expect("room a keeps a bounded remainder");
+            let a = m
+                .store
+                .newest_live(&uri, Some("room:a"))
+                .unwrap()
+                .expect("room a keeps a bounded remainder");
             assert_eq!(a.valid_to_ms, Some(cut));
-            assert_eq!(m.store.raw_edge_count(&uri), 1, "invalidate never drops a live node's edges");
+            assert_eq!(
+                m.store.raw_edge_count(&uri),
+                1,
+                "invalidate never drops a live node's edges"
+            );
         }
     }
 
@@ -3386,11 +5114,27 @@ pub(crate) mod tests {
         save_as(&mut m, "room:b", "room b notes");
         as_scope(&mut m, "room:a");
         let cut = now_ms() + 60_000;
-        let err = m.invalidate(&uri, cut).expect_err("room a holds no row of this uri");
-        assert!(err.to_string().contains("not found in this identity's write scope"), "{err}");
+        let err = m
+            .invalidate(&uri, cut)
+            .expect_err("room a holds no row of this uri");
+        assert!(
+            err.to_string()
+                .contains("not found in this identity's write scope"),
+            "{err}"
+        );
         as_full(&mut m);
-        assert!(m.store.get(&uri).unwrap().is_some_and(|e| e.valid_to_ms.is_none()), "nothing was cut");
-        assert_eq!(m.invalidate(&uri, cut).unwrap(), 2, "full-tenant invalidate cuts every scope, as before");
+        assert!(
+            m.store
+                .get(&uri)
+                .unwrap()
+                .is_some_and(|e| e.valid_to_ms.is_none()),
+            "nothing was cut"
+        );
+        assert_eq!(
+            m.invalidate(&uri, cut).unwrap(),
+            2,
+            "full-tenant invalidate cuts every scope, as before"
+        );
     }
 
     #[cfg(feature = "zvec")]
@@ -3407,23 +5151,41 @@ pub(crate) mod tests {
     #[test]
     fn purge_that_matches_nothing_finishes_a_crashed_purges_vector_rebuild() {
         fn holds(dir: &std::path::Path, needle: &str) -> bool {
-            std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
-                let p = e.path();
-                if p.is_dir() { holds(&p, needle) } else { std::fs::read(&p).is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle.as_bytes())) }
-            })
+            std::fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|e| {
+                    let p = e.path();
+                    if p.is_dir() {
+                        holds(&p, needle)
+                    } else {
+                        std::fs::read(&p)
+                            .is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle.as_bytes()))
+                    }
+                })
         }
         let vdir = tmp_vdir();
         let mut m = LocalMemory::for_test_vec(tmp_store(), &vdir);
         let uri = save_as(&mut m, "", "storage pool curated operator procedure");
-        assert!(holds(&vdir, &uri), "control: the record's uri is in the vector index");
+        assert!(
+            holds(&vdir, &uri),
+            "control: the record's uri is in the vector index"
+        );
         // the crash: the database erase ran, the vector rebuild and marker removal did not
         m.store.purge_namespaces(&[SHARED_NS.to_string()]).unwrap();
         let name = vdir.file_name().unwrap().to_string_lossy().into_owned();
         let marker = vdir.with_file_name(format!("{name}.purge-pending"));
         std::fs::write(&marker, "x").unwrap();
         assert_eq!(m.purge(&["zzz/".to_string()]).unwrap().versions, 0);
-        assert!(!marker.exists(), "the marker is removed once the rebuild is done");
-        assert!(!holds(&vdir, &uri), "the erased record is in no vector file");
+        assert!(
+            !marker.exists(),
+            "the marker is removed once the rebuild is done"
+        );
+        assert!(
+            !holds(&vdir, &uri),
+            "the erased record is in no vector file"
+        );
     }
 
     /// A torn index that was quarantined earlier still holds erased records' vectors and text; a
@@ -3442,7 +5204,10 @@ pub(crate) mod tests {
             std::fs::write(d.join("segment"), "erased text").unwrap();
         }
         assert!(m.purge(&[SHARED_NS.to_string()]).unwrap().versions > 0);
-        assert!(!mine.exists(), "the quarantined copy of this index is erased");
+        assert!(
+            !mine.exists(),
+            "the quarantined copy of this index is erased"
+        );
         assert!(other.exists(), "another index's quarantine is untouched");
         let _ = std::fs::remove_dir_all(&other);
     }
@@ -3494,7 +5259,14 @@ pub(crate) mod tests {
     #[cfg(feature = "zvec")]
     fn vec_score(m: &LocalMemory, text: &str, uri: &str) -> Option<f32> {
         let qv = m.embedder.embed(text);
-        m.vindex.as_ref().unwrap().search(&qv, 64).unwrap().into_iter().find(|h| h.uri == uri).map(|h| h.score)
+        m.vindex
+            .as_ref()
+            .unwrap()
+            .search(&qv, 64)
+            .unwrap()
+            .into_iter()
+            .find(|h| h.uri == uri)
+            .map(|h| h.score)
     }
 
     /// As `vec_score`, for the one (uri, scope) record's slot.
@@ -3502,7 +5274,14 @@ pub(crate) mod tests {
     fn slot_score(m: &LocalMemory, text: &str, uri: &str, scope: &str) -> Option<f32> {
         let qv = m.embedder.embed(text);
         let slot = crate::zvec_index::slot_of(uri, scope);
-        m.vindex.as_ref().unwrap().search(&qv, 64).unwrap().into_iter().find(|h| h.slot == slot).map(|h| h.score)
+        m.vindex
+            .as_ref()
+            .unwrap()
+            .search(&qv, 64)
+            .unwrap()
+            .into_iter()
+            .find(|h| h.slot == slot)
+            .map(|h| h.score)
     }
 
     /// The newest `manifest.N` file of an index directory.
@@ -3512,7 +5291,12 @@ pub(crate) mod tests {
             .unwrap()
             .filter_map(|e| e.ok())
             .filter_map(|e| {
-                let n: u64 = e.file_name().to_string_lossy().strip_prefix("manifest.")?.parse().ok()?;
+                let n: u64 = e
+                    .file_name()
+                    .to_string_lossy()
+                    .strip_prefix("manifest.")?
+                    .parse()
+                    .ok()?;
                 Some((n, e.path()))
             })
             .max_by_key(|(n, _)| *n)
@@ -3524,8 +5308,24 @@ pub(crate) mod tests {
     #[cfg(feature = "zvec")]
     fn two_records_flushed(vdir: &std::path::Path) -> (LocalMemory, String, String) {
         let mut m = LocalMemory::for_test_vec(tmp_store(), vdir);
-        let a = m.remember("zebra pinned certificate rotation note", "resources/notes", None, None, None).unwrap();
-        let b = m.remember("quartz backup restore drill for the archive", "resources/notes", None, None, None).unwrap();
+        let a = m
+            .remember(
+                "zebra pinned certificate rotation note",
+                "resources/notes",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let b = m
+            .remember(
+                "quartz backup restore drill for the archive",
+                "resources/notes",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
         m.vindex.as_ref().unwrap().flush().unwrap();
         m.vindex = None; // closes the collection (the only handle)
         (m, a, b)
@@ -3542,22 +5342,47 @@ pub(crate) mod tests {
         let torn = newest_manifest(&vdir);
         std::fs::write(&torn, b"").unwrap();
         assert!(crate::zvec_index::torn_reason(&vdir).is_some());
-        let idx = open_vector_index(&m.store, &vdir, &*m.embedder, false, false).unwrap().expect("a fresh index, not keyword-only");
+        let idx = open_vector_index(&m.store, &vdir, &*m.embedder, false, false)
+            .unwrap()
+            .expect("a fresh index, not keyword-only");
         let parent = vdir.parent().unwrap();
         let name = vdir.file_name().unwrap().to_string_lossy().into_owned();
         let moved: Vec<_> = std::fs::read_dir(parent)
             .unwrap()
             .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().starts_with(&format!("{name}.corrupt-")))
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("{name}.corrupt-"))
+            })
             .collect();
-        assert_eq!(moved.len(), 1, "the torn index is kept, next to the new one");
+        assert_eq!(
+            moved.len(),
+            1,
+            "the torn index is kept, next to the new one"
+        );
         assert!(moved[0].path().join(torn.file_name().unwrap()).exists());
-        assert!(!backfill_marker(&vdir).exists(), "the local open ran the backfill and cleared the marker");
+        assert!(
+            !backfill_marker(&vdir).exists(),
+            "the local open ran the backfill and cleared the marker"
+        );
         m.vindex = Some(std::sync::Arc::new(idx));
-        for (uri, text) in [(&a, "zebra pinned certificate rotation note"), (&b, "quartz backup restore drill for the archive")] {
-            assert!(vec_score(&m, text, uri).is_some_and(|c| c > 0.99), "{uri} has its vector back");
+        for (uri, text) in [
+            (&a, "zebra pinned certificate rotation note"),
+            (&b, "quartz backup restore drill for the archive"),
+        ] {
+            assert!(
+                vec_score(&m, text, uri).is_some_and(|c| c > 0.99),
+                "{uri} has its vector back"
+            );
         }
-        assert_eq!(m.recall("zebra certificate rotation", 3).unwrap().first().map(|e| e.uri.clone()), Some(a));
+        assert_eq!(
+            m.recall("zebra certificate rotation", 3)
+                .unwrap()
+                .first()
+                .map(|e| e.uri.clone()),
+            Some(a)
+        );
     }
 
     #[cfg(feature = "zvec")]
@@ -3568,14 +5393,25 @@ pub(crate) mod tests {
         let vdir = tmp_vdir();
         let (mut m, a, _) = two_records_flushed(&vdir);
         std::fs::rename(&vdir, vdir.with_extension("aside")).unwrap();
-        let idx = open_vector_index(&m.store, &vdir, &*m.embedder, false, true).unwrap().unwrap();
-        assert!(backfill_marker(&vdir).exists(), "deferred: the server runs it, so the marker stays");
+        let idx = open_vector_index(&m.store, &vdir, &*m.embedder, false, true)
+            .unwrap()
+            .unwrap();
+        assert!(
+            backfill_marker(&vdir).exists(),
+            "deferred: the server runs it, so the marker stays"
+        );
         m.vindex = Some(std::sync::Arc::new(idx));
-        assert!(vec_score(&m, "zebra pinned certificate rotation note", &a).is_none(), "nothing backfilled yet");
-        let n = backfill_vectors(&m.store, m.vindex.as_ref().unwrap(), &*m.embedder, &vdir).unwrap();
+        assert!(
+            vec_score(&m, "zebra pinned certificate rotation note", &a).is_none(),
+            "nothing backfilled yet"
+        );
+        let n =
+            backfill_vectors(&m.store, m.vindex.as_ref().unwrap(), &*m.embedder, &vdir).unwrap();
         assert!(n >= 2, "{n}");
         assert!(!backfill_marker(&vdir).exists() && !backfill_progress(&vdir).exists());
-        assert!(vec_score(&m, "zebra pinned certificate rotation note", &a).is_some_and(|c| c > 0.99));
+        assert!(
+            vec_score(&m, "zebra pinned certificate rotation note", &a).is_some_and(|c| c > 0.99)
+        );
     }
 
     #[cfg(feature = "zvec")]
@@ -3586,9 +5422,19 @@ pub(crate) mod tests {
         std::fs::rename(&vdir, vdir.with_extension("aside")).unwrap();
         // The checkpoint of an interrupted run on the old index: every uri sorts before it.
         write_slot_checkpoint(&backfill_progress(&vdir), "~");
-        let idx = open_vector_index(&m.store, &vdir, &*m.embedder, false, false).unwrap().unwrap();
-        let hits = idx.search(&m.embedder.embed("zebra pinned certificate rotation note"), 5).unwrap();
-        assert!(hits.iter().any(|h| h.uri == a), "the rebuild did not skip records");
+        let idx = open_vector_index(&m.store, &vdir, &*m.embedder, false, false)
+            .unwrap()
+            .unwrap();
+        let hits = idx
+            .search(
+                &m.embedder.embed("zebra pinned certificate rotation note"),
+                5,
+            )
+            .unwrap();
+        assert!(
+            hits.iter().any(|h| h.uri == a),
+            "the rebuild did not skip records"
+        );
     }
 
     #[cfg(feature = "zvec")]
@@ -3608,22 +5454,42 @@ pub(crate) mod tests {
     fn an_index_directory_whose_creation_was_interrupted_is_moved_aside_and_rebuilt() {
         let vdir = tmp_vdir();
         let mut m = LocalMemory::for_test(tmp_store());
-        let a = m.remember("zebra pinned certificate rotation note", "resources/notes", None, None, None).unwrap();
+        let a = m
+            .remember(
+                "zebra pinned certificate rotation note",
+                "resources/notes",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
         drop(crate::zvec_index::ZvecIndex::open(&vdir).unwrap());
         // The state a killed creation leaves: no segment 0 and no del.0.
         let _ = std::fs::remove_dir_all(vdir.join("0"));
         let _ = std::fs::remove_dir_all(vdir.join("del.0"));
         let _ = std::fs::remove_file(vdir.join("del.0"));
-        let idx = open_vector_index(&m.store, &vdir, &*m.embedder, false, false).unwrap().expect("a fresh index, not keyword-only");
+        let idx = open_vector_index(&m.store, &vdir, &*m.embedder, false, false)
+            .unwrap()
+            .expect("a fresh index, not keyword-only");
         let name = vdir.file_name().unwrap().to_string_lossy().into_owned();
         let moved = std::fs::read_dir(vdir.parent().unwrap())
             .unwrap()
             .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().starts_with(&format!("{name}.corrupt-")))
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("{name}.corrupt-"))
+            })
             .count();
-        assert_eq!(moved, 1, "the unfinished directory is kept, next to the new one");
+        assert_eq!(
+            moved, 1,
+            "the unfinished directory is kept, next to the new one"
+        );
         m.vindex = Some(std::sync::Arc::new(idx));
-        assert!(vec_score(&m, "zebra pinned certificate rotation note", &a).is_some_and(|c| c > 0.99), "refilled from the database");
+        assert!(
+            vec_score(&m, "zebra pinned certificate rotation note", &a).is_some_and(|c| c > 0.99),
+            "refilled from the database"
+        );
     }
 
     #[cfg(feature = "zvec")]
@@ -3631,12 +5497,18 @@ pub(crate) mod tests {
     fn a_healthy_empty_index_is_not_moved_aside() {
         let vdir = tmp_vdir();
         let m = LocalMemory::for_test(tmp_store());
-        drop(open_vector_index(&m.store, &vdir, &*m.embedder, false, false).unwrap().unwrap());
+        drop(
+            open_vector_index(&m.store, &vdir, &*m.embedder, false, false)
+                .unwrap()
+                .unwrap(),
+        );
         // shortcut: on a saturated host the native close can release its LOCK a moment after the drop returns
         // (seen once in ~16 full-suite gate runs, never alone or in 360 module runs); retry for up to 2 s,
         // upgrade when the close is known to be synchronous.
         let reopened = (0..20).any(|_| {
-            open_vector_index(&m.store, &vdir, &*m.embedder, false, false).unwrap().is_some()
+            open_vector_index(&m.store, &vdir, &*m.embedder, false, false)
+                .unwrap()
+                .is_some()
                 || {
                     std::thread::sleep(std::time::Duration::from_millis(100));
                     false
@@ -3644,7 +5516,13 @@ pub(crate) mod tests {
         });
         assert!(reopened, "a healthy empty index must reopen");
         let name = vdir.file_name().unwrap().to_string_lossy().into_owned();
-        assert!(!std::fs::read_dir(vdir.parent().unwrap()).unwrap().filter_map(|e| e.ok()).any(|e| e.file_name().to_string_lossy().starts_with(&format!("{name}.corrupt-"))));
+        assert!(!std::fs::read_dir(vdir.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&format!("{name}.corrupt-"))));
     }
 
     #[cfg(feature = "zvec")]
@@ -3652,7 +5530,11 @@ pub(crate) mod tests {
     fn a_fresh_index_on_an_empty_store_needs_no_backfill() {
         let vdir = tmp_vdir();
         let m = LocalMemory::for_test(tmp_store());
-        assert!(open_vector_index(&m.store, &vdir, &*m.embedder, false, true).unwrap().is_some());
+        assert!(
+            open_vector_index(&m.store, &vdir, &*m.embedder, false, true)
+                .unwrap()
+                .is_some()
+        );
         assert!(!backfill_marker(&vdir).exists());
     }
 
@@ -3660,13 +5542,38 @@ pub(crate) mod tests {
     fn a_save_in_a_project_is_stamped_and_one_outside_is_not() {
         let mut m = LocalMemory::for_test(tmp_store());
         m.set_project(Some("git.example.org/team/app".into()));
-        let uri = m.remember("the deploy script must not be edited while it runs", "resources/notes", None, None, None).unwrap();
+        let uri = m
+            .remember(
+                "the deploy script must not be edited while it runs",
+                "resources/notes",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
         let e = m.store.get(&uri).unwrap().unwrap();
-        assert!(e.tags.contains(&"project:git.example.org/team/app".to_string()), "{:?}", e.tags);
+        assert!(
+            e.tags
+                .contains(&"project:git.example.org/team/app".to_string()),
+            "{:?}",
+            e.tags
+        );
         m.set_project(None);
-        let other = m.remember("a note written outside any repository", "resources/notes", None, None, None).unwrap();
+        let other = m
+            .remember(
+                "a note written outside any repository",
+                "resources/notes",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
         let e = m.store.get(&other).unwrap().unwrap();
-        assert!(!e.tags.iter().any(|t| t.starts_with("project:")), "no project, no tag: {:?}", e.tags);
+        assert!(
+            !e.tags.iter().any(|t| t.starts_with("project:")),
+            "no project, no tag: {:?}",
+            e.tags
+        );
         m.set_project(Some("has space".into()));
         assert_eq!(m.project(), None, "an invalid id is no project");
     }
@@ -3675,9 +5582,23 @@ pub(crate) mod tests {
     fn typed_saves_carry_the_project_too() {
         let mut m = LocalMemory::for_test(tmp_store());
         m.set_project(Some("h/team/app".into()));
-        let uri = m.log_decision("Use tabs in the signed comment", "ctx", "tab", "upgrade splits on tabs", "dm/conv", None).unwrap();
+        let uri = m
+            .log_decision(
+                "Use tabs in the signed comment",
+                "ctx",
+                "tab",
+                "upgrade splits on tabs",
+                "dm/conv",
+                None,
+            )
+            .unwrap();
         let e = m.store.get(&uri).unwrap().unwrap();
-        assert!(e.tags.contains(&"decision".to_string()) && e.tags.contains(&"project:h/team/app".to_string()), "{:?}", e.tags);
+        assert!(
+            e.tags.contains(&"decision".to_string())
+                && e.tags.contains(&"project:h/team/app".to_string()),
+            "{:?}",
+            e.tags
+        );
     }
 
     #[test]
@@ -3686,24 +5607,49 @@ pub(crate) mod tests {
         // the one record naming the file when the lookup ordered by importance.
         let m = LocalMemory::for_test(tmp_store());
         for i in 0..60 {
-            m.import_record(Kind::Protocol, "agent/protocol", &format!("dm-lite protocol rule {i}"), "dm-lite lite docs rule every agent follows").unwrap();
+            m.import_record(
+                Kind::Protocol,
+                "agent/protocol",
+                &format!("dm-lite protocol rule {i}"),
+                "dm-lite lite docs rule every agent follows",
+            )
+            .unwrap();
         }
         let target = m
-            .remember("dm-lite: docs/releasing.md now names the maintainer generically", "resources/dm-lite", None, None, None)
+            .remember(
+                "dm-lite: docs/releasing.md now names the maintainer generically",
+                "resources/dm-lite",
+                None,
+                None,
+                None,
+            )
             .unwrap();
-        let ctx = crate::project::FileContext { project: Some("h/daimon/dm-lite".into()), repo_name: Some("dm-lite".into()), rel: "docs/releasing.md".into() };
-        let hits = m.recall_quiet(&crate::project::file_query(&ctx), 40).unwrap();
+        let ctx = crate::project::FileContext {
+            project: Some("h/daimon/dm-lite".into()),
+            repo_name: Some("dm-lite".into()),
+            rel: "docs/releasing.md".into(),
+        };
+        let hits = m
+            .recall_quiet(&crate::project::file_query(&ctx), 40)
+            .unwrap();
         let picked: Vec<&Entry> = hits
             .iter()
             .filter(|e| {
                 let text = format!("{}\n{}\n{}", e.title, e.body, e.tags.join(" "));
-                crate::project::belongs(&e.tags, &text, &ctx) && crate::project::mentions_file(&text, &ctx.rel)
+                crate::project::belongs(&e.tags, &text, &ctx)
+                    && crate::project::mentions_file(&text, &ctx.rel)
             })
             .collect();
-        assert_eq!(picked.iter().map(|e| e.uri.as_str()).collect::<Vec<_>>(), vec![target.as_str()]);
+        assert_eq!(
+            picked.iter().map(|e| e.uri.as_str()).collect::<Vec<_>>(),
+            vec![target.as_str()]
+        );
         let keys: Vec<String> = hits.iter().map(|e| signal_key(&e.uri, &e.scope)).collect();
         let sigs = m.store.read_signals(&keys).unwrap();
-        assert!(sigs.values().all(|(count, _)| *count == 0), "a quiet lookup bumps no access signal: {sigs:?}");
+        assert!(
+            sigs.values().all(|(count, _)| *count == 0),
+            "a quiet lookup bumps no access signal: {sigs:?}"
+        );
     }
 
     #[cfg(feature = "zvec")]
@@ -3718,9 +5664,19 @@ pub(crate) mod tests {
             m.remember(text, "resources/b", None, None, None).unwrap();
             for want in [first, second] {
                 m.set_project(Some(want.into()));
-                let hits = m.recall("release checklist sign verify archive", 6).unwrap();
-                assert_eq!(hits.len(), 2, "the other project's record still comes through");
-                assert!(hits[0].tags.contains(&format!("project:{want}")), "{want} first: {:?}", hits.iter().map(|h| &h.tags).collect::<Vec<_>>());
+                let hits = m
+                    .recall("release checklist sign verify archive", 6)
+                    .unwrap();
+                assert_eq!(
+                    hits.len(),
+                    2,
+                    "the other project's record still comes through"
+                );
+                assert!(
+                    hits[0].tags.contains(&format!("project:{want}")),
+                    "{want} first: {:?}",
+                    hits.iter().map(|h| &h.tags).collect::<Vec<_>>()
+                );
             }
         }
     }
@@ -3733,17 +5689,37 @@ pub(crate) mod tests {
         let room_text = "shadow draft scribbles zebra";
         let uri = save_as(&mut m, "", global_text);
         save_as(&mut m, "room:a", room_text);
-        assert!(slot_score(&m, global_text, &uri, "").unwrap() > 0.99, "the room save left the global slot alone");
-        assert!(slot_score(&m, room_text, &uri, "room:a").unwrap() > 0.99, "the room record has its own slot");
+        assert!(
+            slot_score(&m, global_text, &uri, "").unwrap() > 0.99,
+            "the room save left the global slot alone"
+        );
+        assert!(
+            slot_score(&m, room_text, &uri, "room:a").unwrap() > 0.99,
+            "the room record has its own slot"
+        );
         as_scope(&mut m, "room:a");
         assert_eq!(m.forget(&uri).unwrap(), 1);
-        assert_eq!(slot_score(&m, room_text, &uri, "room:a"), None, "the retracted record's slot is gone");
-        assert!(slot_score(&m, global_text, &uri, "").unwrap() > 0.99, "the global record's slot stays");
-        assert!(vec_score(&m, room_text, &uri).unwrap() < 0.9, "the retracted room text no longer ranks the uri");
+        assert_eq!(
+            slot_score(&m, room_text, &uri, "room:a"),
+            None,
+            "the retracted record's slot is gone"
+        );
+        assert!(
+            slot_score(&m, global_text, &uri, "").unwrap() > 0.99,
+            "the global record's slot stays"
+        );
+        assert!(
+            vec_score(&m, room_text, &uri).unwrap() < 0.9,
+            "the retracted room text no longer ranks the uri"
+        );
         // the last live row goes: so does the last slot
         as_full(&mut m);
         assert_eq!(m.forget(&uri).unwrap(), 1);
-        assert_eq!(vec_score(&m, global_text, &uri), None, "no live row left: no vector of the uri");
+        assert_eq!(
+            vec_score(&m, global_text, &uri),
+            None,
+            "no live row left: no vector of the uri"
+        );
     }
 
     #[cfg(feature = "zvec")]
@@ -3753,10 +5729,20 @@ pub(crate) mod tests {
         let uri = save_as(&mut m, "", "storage pool curated operator procedure");
         save_as(&mut m, "room:a", "shadow draft scribbles zebra");
         as_full(&mut m);
-        m.remember("an unrelated global record keeps the index non-empty", "resources/notes", None, None, None).unwrap();
+        m.remember(
+            "an unrelated global record keeps the index non-empty",
+            "resources/notes",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(m.forget(&uri).unwrap(), 2);
         assert_eq!(vec_score(&m, "shadow draft scribbles zebra", &uri), None);
-        assert_eq!(vec_score(&m, "storage pool curated operator procedure", &uri), None);
+        assert_eq!(
+            vec_score(&m, "storage pool curated operator procedure", &uri),
+            None
+        );
     }
 
     #[cfg(feature = "zvec")]
@@ -3766,7 +5752,14 @@ pub(crate) mod tests {
         let text = "room only note about kestrel mounts";
         let uri = save_as(&mut m, "room:a", text);
         as_full(&mut m);
-        m.remember("an unrelated global record keeps the index non-empty", "resources/notes", None, None, None).unwrap();
+        m.remember(
+            "an unrelated global record keeps the index non-empty",
+            "resources/notes",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         assert!(vec_score(&m, text, &uri).is_some());
         as_scope(&mut m, "room:a");
         assert_eq!(m.forget(&uri).unwrap(), 1);
@@ -3779,19 +5772,43 @@ pub(crate) mod tests {
     fn room_invalidate_before_start_cascades_and_other_rooms_never_see_it() {
         let mut m = LocalMemory::for_test(tmp_store());
         as_full(&mut m);
-        let anchor = m.import_record(Kind::Org, "resources/entities", "Anchor org", "global anchor").unwrap();
+        let anchor = m
+            .import_record(
+                Kind::Org,
+                "resources/entities",
+                "Anchor org",
+                "global anchor",
+            )
+            .unwrap();
         let r = save_as(&mut m, "room:a", "room a detail");
         as_scope(&mut m, "room:a");
         m.link(&r, &anchor, "about").unwrap();
-        assert_eq!(m.edges_of(&anchor).unwrap().len(), 1, "room a sees its own edge");
+        assert_eq!(
+            m.edges_of(&anchor).unwrap().len(),
+            1,
+            "room a sees its own edge"
+        );
         // valid_to before the record's start: the whole segment goes, nothing live remains
         assert_eq!(m.invalidate(&r, 1_000).unwrap(), 1);
-        assert_eq!(m.store.raw_edge_count(&r), 0, "the edge is deleted with the last live row");
+        assert_eq!(
+            m.store.raw_edge_count(&r),
+            0,
+            "the edge is deleted with the last live row"
+        );
         as_scope(&mut m, "room:b");
-        assert!(m.edges_of(&anchor).unwrap().is_empty(), "room b's edges(anchor) does not show it");
-        assert!(!m.store.scope_visible(&r).unwrap(), "the dead room uri is invisible to room b");
+        assert!(
+            m.edges_of(&anchor).unwrap().is_empty(),
+            "room b's edges(anchor) does not show it"
+        );
+        assert!(
+            !m.store.scope_visible(&r).unwrap(),
+            "the dead room uri is invisible to room b"
+        );
         as_scope(&mut m, "room:a");
-        assert!(m.store.scope_visible(&r).unwrap(), "and visible to its own room");
+        assert!(
+            m.store.scope_visible(&r).unwrap(),
+            "and visible to its own room"
+        );
     }
 
     #[cfg(feature = "zvec")]
@@ -3801,7 +5818,14 @@ pub(crate) mod tests {
         let text = "room note on the quarterly lantern inventory";
         let uri = save_as(&mut m, "room:a", text);
         as_full(&mut m);
-        m.remember("an unrelated global record keeps the index non-empty", "resources/notes", None, None, None).unwrap();
+        m.remember(
+            "an unrelated global record keeps the index non-empty",
+            "resources/notes",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         as_scope(&mut m, "room:a");
         // a cut after the start keeps a live remainder: the vector stays
         assert_eq!(m.invalidate(&uri, now_ms() + 60_000).unwrap(), 1);
@@ -3817,11 +5841,25 @@ pub(crate) mod tests {
     /// (so the same uri, a newer row in another scope). Returns T's uri.
     fn shadowed_global(m: &mut LocalMemory) -> String {
         as_full(m);
-        let g = m.import_record(Kind::Runbook, SHARED_NS, "zzh shared runbook", "operator curated").unwrap();
+        let g = m
+            .import_record(
+                Kind::Runbook,
+                SHARED_NS,
+                "zzh shared runbook",
+                "operator curated",
+            )
+            .unwrap();
         // a later millisecond: the room row is the newer one, so "newest visible" is decided
         std::thread::sleep(std::time::Duration::from_millis(3));
         as_scope(m, "room:a");
-        let a = m.import_record(Kind::Runbook, SHARED_NS, "zzh shared runbook", "room shadow").unwrap();
+        let a = m
+            .import_record(
+                Kind::Runbook,
+                SHARED_NS,
+                "zzh shared runbook",
+                "room shadow",
+            )
+            .unwrap();
         assert_eq!(a, g, "same kind/namespace/title: the same uri");
         g
     }
@@ -3832,24 +5870,51 @@ pub(crate) mod tests {
         let g = shadowed_global(&mut m);
         as_scope(&mut m, "room:b");
         let hits = m.recall("zzh shared runbook", 10).unwrap();
-        assert!(hits.iter().any(|h| h.uri == g && h.scope.is_empty() && h.body == "operator curated"), "{hits:?}");
-        assert!(hits.iter().all(|h| h.scope != "room:a"), "room a's record never reaches room b");
+        assert!(
+            hits.iter()
+                .any(|h| h.uri == g && h.scope.is_empty() && h.body == "operator curated"),
+            "{hits:?}"
+        );
+        assert!(
+            hits.iter().all(|h| h.scope != "room:a"),
+            "room a's record never reaches room b"
+        );
         // room a sees both records under the uri; recall gives it ONE hit for the uri, its own
         // copy (the reader's own write scope first), whichever text the query favours
         as_scope(&mut m, "room:a");
-        for q in ["zzh shared runbook", "zzh shared runbook operator curated", "zzh shared runbook room shadow"] {
+        for q in [
+            "zzh shared runbook",
+            "zzh shared runbook operator curated",
+            "zzh shared runbook room shadow",
+        ] {
             let hits = m.recall(q, 10).unwrap();
-            let under: Vec<&str> = hits.iter().filter(|h| h.uri == g).map(|h| h.scope.as_str()).collect();
+            let under: Vec<&str> = hits
+                .iter()
+                .filter(|h| h.uri == g)
+                .map(|h| h.scope.as_str())
+                .collect();
             assert_eq!(under, vec!["room:a"], "{q}: {hits:?}");
         }
         // a reader that only reads room a (no write scope) gets the newest: room a's copy too
         m.set_scope_context(None, Some(vec!["room:a".into()]));
         let hits = m.recall("zzh shared runbook operator curated", 10).unwrap();
-        assert_eq!(hits.iter().filter(|h| h.uri == g).map(|h| h.scope.as_str()).collect::<Vec<_>>(), vec!["room:a"]);
+        assert_eq!(
+            hits.iter()
+                .filter(|h| h.uri == g)
+                .map(|h| h.scope.as_str())
+                .collect::<Vec<_>>(),
+            vec!["room:a"]
+        );
         // the full-tenant reader (write scope '') gets the global record
         as_full(&mut m);
         let hits = m.recall("zzh shared runbook room shadow", 10).unwrap();
-        assert_eq!(hits.iter().filter(|h| h.uri == g).map(|h| h.scope.as_str()).collect::<Vec<_>>(), vec![""]);
+        assert_eq!(
+            hits.iter()
+                .filter(|h| h.uri == g)
+                .map(|h| h.scope.as_str())
+                .collect::<Vec<_>>(),
+            vec![""]
+        );
     }
 
     #[test]
@@ -3857,14 +5922,31 @@ pub(crate) mod tests {
         let mut m = LocalMemory::for_test(tmp_store());
         let g = shadowed_global(&mut m);
         as_full(&mut m);
-        let anchor = m.import_record(Kind::Org, "resources/entities", "Quokka anchor", "quokka anchor org").unwrap();
+        let anchor = m
+            .import_record(
+                Kind::Org,
+                "resources/entities",
+                "Quokka anchor",
+                "quokka anchor org",
+            )
+            .unwrap();
         m.link(&anchor, &g, "about").unwrap();
         as_scope(&mut m, "room:b");
         let graph = m.recall_expanded_graph("quokka anchor", 3, 1).unwrap();
         assert!(graph.seeds.iter().any(|e| e.uri == anchor));
-        let rider = graph.riders.iter().find(|r| r.entry.uri == g).expect("the global record rides for room b");
-        assert_eq!((rider.entry.scope.as_str(), rider.entry.body.as_str()), ("", "operator curated"));
-        assert!(m.edges_of(&anchor).unwrap().iter().any(|e| e.to_uri == g), "and its edge is on room b's graph");
+        let rider = graph
+            .riders
+            .iter()
+            .find(|r| r.entry.uri == g)
+            .expect("the global record rides for room b");
+        assert_eq!(
+            (rider.entry.scope.as_str(), rider.entry.body.as_str()),
+            ("", "operator curated")
+        );
+        assert!(
+            m.edges_of(&anchor).unwrap().iter().any(|e| e.to_uri == g),
+            "and its edge is on room b's graph"
+        );
     }
 
     #[cfg(feature = "zvec")]
@@ -3872,11 +5954,21 @@ pub(crate) mod tests {
     fn room_save_keeps_the_global_vector_and_hybrid_recall_finds_it() {
         let mut m = LocalMemory::for_test_vec(tmp_store(), &tmp_vdir());
         let g = shadowed_global(&mut m);
-        assert!(slot_score(&m, "operator curated", &g, "").unwrap() > 0.99, "the global slot still holds global text");
-        assert!(slot_score(&m, "room shadow", &g, "room:a").unwrap() > 0.99, "room a's text lives in room a's slot");
+        assert!(
+            slot_score(&m, "operator curated", &g, "").unwrap() > 0.99,
+            "the global slot still holds global text"
+        );
+        assert!(
+            slot_score(&m, "room shadow", &g, "room:a").unwrap() > 0.99,
+            "room a's text lives in room a's slot"
+        );
         as_scope(&mut m, "room:b");
         let hits = m.recall("zzh shared runbook operator curated", 10).unwrap();
-        assert!(hits.iter().any(|h| h.uri == g && h.scope.is_empty() && h.body == "operator curated"), "{hits:?}");
+        assert!(
+            hits.iter()
+                .any(|h| h.uri == g && h.scope.is_empty() && h.body == "operator curated"),
+            "{hits:?}"
+        );
         assert!(hits.iter().all(|h| h.scope != "room:a"));
     }
 
@@ -3891,15 +5983,28 @@ pub(crate) mod tests {
         // global slot resolves to the GLOBAL record, never to room a's row under the same uri
         as_scope(&mut m, "room:b");
         let mut entries = std::collections::HashMap::new();
-        let vec = m.resolve_vector_hits(search(&m), &mut entries, &mut Default::default()).unwrap();
-        assert!(vec.iter().all(|(k, _)| k != &record_key(&g, "room:a")), "room a's slot never ranks for room b");
-        let (k, score) = vec.iter().find(|(k, _)| k == &record_key(&g, "")).expect("the global slot resolves");
-        assert!(*score < 0.9, "ranked by its OWN text, not the room's: {score}");
+        let vec = m
+            .resolve_vector_hits(search(&m), &mut entries, &mut Default::default())
+            .unwrap();
+        assert!(
+            vec.iter().all(|(k, _)| k != &record_key(&g, "room:a")),
+            "room a's slot never ranks for room b"
+        );
+        let (k, score) = vec
+            .iter()
+            .find(|(k, _)| k == &record_key(&g, ""))
+            .expect("the global slot resolves");
+        assert!(
+            *score < 0.9,
+            "ranked by its OWN text, not the room's: {score}"
+        );
         assert_eq!(entries[k].body, "operator curated");
         // room a: its own slot resolves to its own record
         as_scope(&mut m, "room:a");
         let mut entries = std::collections::HashMap::new();
-        let vec = m.resolve_vector_hits(search(&m), &mut entries, &mut Default::default()).unwrap();
+        let vec = m
+            .resolve_vector_hits(search(&m), &mut entries, &mut Default::default())
+            .unwrap();
         let (k, score) = &vec[0];
         assert_eq!(k, &record_key(&g, "room:a"));
         assert!(*score > 0.99);
@@ -3907,7 +6012,9 @@ pub(crate) mod tests {
         // a stale slot (its record retracted underneath the index) resolves to nothing
         m.store.forget_in(&g, Some("room:a")).unwrap();
         let mut entries = std::collections::HashMap::new();
-        let vec = m.resolve_vector_hits(search(&m), &mut entries, &mut Default::default()).unwrap();
+        let vec = m
+            .resolve_vector_hits(search(&m), &mut entries, &mut Default::default())
+            .unwrap();
         assert!(vec.iter().all(|(k, _)| k != &record_key(&g, "room:a")));
     }
 
@@ -3922,38 +6029,81 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (db, vdir) = (dir.join("t.db"), dir.join("vectors").join("t"));
         let embed = crate::embedder::HashEmbedder::new();
-        let (g_text, r_text, only_text) = ("operator curated steps", "room shadow draft", "a global only record");
+        let (g_text, r_text, only_text) = (
+            "operator curated steps",
+            "room shadow draft",
+            "a global only record",
+        );
         let (g, only) = {
             use crate::embedder::Embedder;
             let s = SqliteStore::open(&db).unwrap();
             let uri = make_uri(SHARED_NS, Kind::Runbook, "zzh shared runbook");
-            let mut e = Entry::new_now(uri.clone(), Kind::Runbook, SHARED_NS.into(), "zzh shared runbook".into(),
-                g_text.into(), vec![], 60, uri.clone());
+            let mut e = Entry::new_now(
+                uri.clone(),
+                Kind::Runbook,
+                SHARED_NS.into(),
+                "zzh shared runbook".into(),
+                g_text.into(),
+                vec![],
+                60,
+                uri.clone(),
+            );
             s.put(&e).unwrap();
             e.scope = "room:a".into();
             e.body = r_text.into();
             s.put(&e).unwrap();
             let o = make_uri(SHARED_NS, Kind::Runbook, "only global");
-            s.put(&Entry::new_now(o.clone(), Kind::Runbook, SHARED_NS.into(), "only global".into(),
-                only_text.into(), vec![], 60, o.clone())).unwrap();
+            s.put(&Entry::new_now(
+                o.clone(),
+                Kind::Runbook,
+                SHARED_NS.into(),
+                "only global".into(),
+                only_text.into(),
+                vec![],
+                60,
+                o.clone(),
+            ))
+            .unwrap();
             // the legacy writes: bare-uri key = today's global slot
             let idx = crate::zvec_index::ZvecIndex::open(&vdir).unwrap();
-            idx.upsert_chunks(&uri, "", &embed.embed_chunks(r_text)).unwrap();
-            idx.upsert_chunks(&o, "", &embed.embed_chunks(only_text)).unwrap();
+            idx.upsert_chunks(&uri, "", &embed.embed_chunks(r_text))
+                .unwrap();
+            idx.upsert_chunks(&o, "", &embed.embed_chunks(only_text))
+                .unwrap();
             (uri, o)
         };
-        assert!(!slot_marker(&vdir).exists(), "a pre-slot index carries no marker");
+        assert!(
+            !slot_marker(&vdir).exists(),
+            "a pre-slot index carries no marker"
+        );
 
         // start-up on the old data dir runs the migration
         let mut m = LocalMemory::for_test_vec(SqliteStore::open(&db).unwrap(), &vdir);
         assert!(slot_marker(&vdir).exists(), "the migration is recorded");
-        assert!(slot_score(&m, g_text, &g, "").unwrap() > 0.99, "the global slot is rebuilt from the global row");
-        assert!(slot_score(&m, r_text, &g, "").unwrap() < 0.9, "and no longer holds the room's text");
-        assert!(slot_score(&m, r_text, &g, "room:a").unwrap() > 0.99, "the room record got its own slot");
-        assert!(slot_score(&m, only_text, &only, "").unwrap() > 0.99, "a global-only uri is untouched");
+        assert!(
+            slot_score(&m, g_text, &g, "").unwrap() > 0.99,
+            "the global slot is rebuilt from the global row"
+        );
+        assert!(
+            slot_score(&m, r_text, &g, "").unwrap() < 0.9,
+            "and no longer holds the room's text"
+        );
+        assert!(
+            slot_score(&m, r_text, &g, "room:a").unwrap() > 0.99,
+            "the room record got its own slot"
+        );
+        assert!(
+            slot_score(&m, only_text, &only, "").unwrap() > 0.99,
+            "a global-only uri is untouched"
+        );
         as_scope(&mut m, "room:b");
-        let hits = m.recall("zzh shared runbook operator curated steps", 10).unwrap();
-        assert!(hits.iter().any(|h| h.uri == g && h.scope.is_empty()), "room b finds the global record: {hits:?}");
+        let hits = m
+            .recall("zzh shared runbook operator curated steps", 10)
+            .unwrap();
+        assert!(
+            hits.iter().any(|h| h.uri == g && h.scope.is_empty()),
+            "room b finds the global record: {hits:?}"
+        );
         drop(m);
 
         // a uri held ONLY by a room loses its stale bare-uri (global) slot; a global record whose
@@ -3965,29 +6115,63 @@ pub(crate) mod tests {
             use crate::embedder::Embedder;
             let s = SqliteStore::open(&db2).unwrap();
             let uri = make_uri(SHARED_NS, Kind::Runbook, "room only");
-            let mut e = Entry::new_now(uri.clone(), Kind::Runbook, SHARED_NS.into(), "room only".into(),
-                r_text.into(), vec![], 60, uri.clone());
+            let mut e = Entry::new_now(
+                uri.clone(),
+                Kind::Runbook,
+                SHARED_NS.into(),
+                "room only".into(),
+                r_text.into(),
+                vec![],
+                60,
+                uri.clone(),
+            );
             e.scope = "room:a".into();
             s.put(&e).unwrap();
             let h = make_uri(SHARED_NS, Kind::Runbook, "was shadowed");
-            let mut he = Entry::new_now(h.clone(), Kind::Runbook, SHARED_NS.into(), "was shadowed".into(),
-                g_text.into(), vec![], 60, h.clone());
+            let mut he = Entry::new_now(
+                h.clone(),
+                Kind::Runbook,
+                SHARED_NS.into(),
+                "was shadowed".into(),
+                g_text.into(),
+                vec![],
+                60,
+                h.clone(),
+            );
             s.put(&he).unwrap();
             he.scope = "room:a".into();
             he.body = r_text.into();
             s.put(&he).unwrap();
             s.forget_in(&h, Some("room:a")).unwrap(); // the room row is closed; its text stayed in the vector
             let idx = crate::zvec_index::ZvecIndex::open(&vdir2).unwrap();
-            idx.upsert_chunks(&uri, "", &embed.embed_chunks(r_text)).unwrap();
-            idx.upsert_chunks(&h, "", &embed.embed_chunks(r_text)).unwrap();
-            idx.upsert_chunks("daimon://keeps/the/index/non-empty", "", &embed.embed_chunks(only_text)).unwrap();
+            idx.upsert_chunks(&uri, "", &embed.embed_chunks(r_text))
+                .unwrap();
+            idx.upsert_chunks(&h, "", &embed.embed_chunks(r_text))
+                .unwrap();
+            idx.upsert_chunks(
+                "daimon://keeps/the/index/non-empty",
+                "",
+                &embed.embed_chunks(only_text),
+            )
+            .unwrap();
             (uri, h)
         };
         let m = LocalMemory::for_test_vec(SqliteStore::open(&db2).unwrap(), &vdir2);
-        assert_eq!(slot_score(&m, r_text, &room_only, ""), None, "the room text no longer sits in a global slot");
+        assert_eq!(
+            slot_score(&m, r_text, &room_only, ""),
+            None,
+            "the room text no longer sits in a global slot"
+        );
         assert!(slot_score(&m, r_text, &room_only, "room:a").unwrap() > 0.99);
-        assert!(slot_score(&m, g_text, &healed, "").unwrap() > 0.99, "the global slot holds the global text again");
-        assert_eq!(slot_score(&m, r_text, &healed, "room:a"), None, "no slot for the closed room row");
+        assert!(
+            slot_score(&m, g_text, &healed, "").unwrap() > 0.99,
+            "the global slot holds the global text again"
+        );
+        assert_eq!(
+            slot_score(&m, r_text, &healed, "room:a"),
+            None,
+            "no slot for the closed room row"
+        );
     }
 
     // --- E5: edge ownership in the engine ---
@@ -3999,23 +6183,51 @@ pub(crate) mod tests {
         } else {
             as_scope(m, scope);
         }
-        m.import_record(Kind::Runbook, "resources/workspace", title, &format!("{title} body")).unwrap()
+        m.import_record(
+            Kind::Runbook,
+            "resources/workspace",
+            title,
+            &format!("{title} body"),
+        )
+        .unwrap()
     }
 
     /// The message of a typed engine refusal (panics on success or on an untyped error).
     fn refusal_of<T: std::fmt::Debug>(r: Result<T>) -> String {
         let e = r.expect_err("expected a refusal");
-        e.downcast_ref::<Refusal>().unwrap_or_else(|| panic!("not a typed refusal: {e:#}")).message().to_string()
+        e.downcast_ref::<Refusal>()
+            .unwrap_or_else(|| panic!("not a typed refusal: {e:#}"))
+            .message()
+            .to_string()
     }
 
     #[test]
     fn valid_rel_is_one_lowercase_token() {
         let longest = "a".repeat(32);
-        for ok in ["links", "part-of", "made_by", "alias-of", "a", "x1", longest.as_str()] {
+        for ok in [
+            "links",
+            "part-of",
+            "made_by",
+            "alias-of",
+            "a",
+            "x1",
+            longest.as_str(),
+        ] {
             assert!(valid_rel(ok), "{ok:?} is a valid rel");
         }
         let too_long = "a".repeat(33);
-        for bad in ["", "Links", "1st", "-x", "_x", "part of", "about!", "caf\u{e9}", "a\n", too_long.as_str()] {
+        for bad in [
+            "",
+            "Links",
+            "1st",
+            "-x",
+            "_x",
+            "part of",
+            "about!",
+            "caf\u{e9}",
+            "a\n",
+            too_long.as_str(),
+        ] {
             assert!(!valid_rel(bad), "{bad:?} is not a valid rel");
         }
     }
@@ -4027,7 +6239,10 @@ pub(crate) mod tests {
         let g2 = rec_as(&mut m, "", "Global two");
         as_scope(&mut m, "room:a");
         let msg = refusal_of(m.link(&g1, &g2, "about"));
-        assert!(msg.contains("edge endpoint not found (or not visible to this identity)"), "{msg}");
+        assert!(
+            msg.contains("edge endpoint not found (or not visible to this identity)"),
+            "{msg}"
+        );
         assert_eq!(m.store.raw_edge_count(&g1), 0, "nothing was linked");
         // nor may it cut the operator's edge between them
         as_full(&mut m);
@@ -4046,7 +6261,11 @@ pub(crate) mod tests {
         m.link(&own, &g, "about").unwrap();
         m.link(&g, &own, "informs").unwrap(); // either direction: one endpoint is wholly owned
         assert_eq!(m.edges_of(&own).unwrap().len(), 2);
-        assert_eq!(m.unlink(&own, &g, "about").unwrap(), 1, "and it may remove its own edge");
+        assert_eq!(
+            m.unlink(&own, &g, "about").unwrap(),
+            1,
+            "and it may remove its own edge"
+        );
         assert_eq!(m.edges_of(&own).unwrap().len(), 1);
     }
 
@@ -4087,7 +6306,14 @@ pub(crate) mod tests {
         let own = rec_as(&mut m, "room:a", "Room a notes");
         as_scope(&mut m, "room:a");
         let too_long = "x".repeat(33);
-        for bad in ["relates to", "Relates", "about!", "", "1st", too_long.as_str()] {
+        for bad in [
+            "relates to",
+            "Relates",
+            "about!",
+            "",
+            "1st",
+            too_long.as_str(),
+        ] {
             let msg = refusal_of(m.link(&own, &g, bad));
             assert!(msg.starts_with("invalid rel"), "{bad:?}: {msg}");
         }
@@ -4111,12 +6337,23 @@ pub(crate) mod tests {
         as_scope(&mut m, "room:a");
         // an endpoint the writer cannot see reads as absent, never as "not yours"
         let msg = refusal_of(m.link(&own, &other, "about"));
-        assert!(msg.contains("not found (or not visible to this identity)"), "{msg}");
+        assert!(
+            msg.contains("not found (or not visible to this identity)"),
+            "{msg}"
+        );
         // a write-denied identity cannot touch edges, whatever it could read
         m.set_scope_context(None, Some(vec!["room:a".into()]));
-        assert!(refusal_of(m.link(&own, &g, "about")).starts_with("this identity has no write scope"));
-        assert!(refusal_of(m.link(&own, &g, "Not A Token")).starts_with("this identity has no write scope"), "that reason first");
-        assert!(refusal_of(m.unlink(&own, &g, "about")).starts_with("this identity has no write scope"));
+        assert!(
+            refusal_of(m.link(&own, &g, "about")).starts_with("this identity has no write scope")
+        );
+        assert!(
+            refusal_of(m.link(&own, &g, "Not A Token"))
+                .starts_with("this identity has no write scope"),
+            "that reason first"
+        );
+        assert!(
+            refusal_of(m.unlink(&own, &g, "about")).starts_with("this identity has no write scope")
+        );
         assert_eq!(m.store.raw_edge_count(&own), 0);
         // an agent-labelled full-tenant writer keeps the visibility-only rule (no ownership)
         as_full(&mut m);
@@ -4140,12 +6377,27 @@ pub(crate) mod tests {
         let other = rec_as(&mut m, "", "Global other");
         as_policy_unscoped(&mut m);
         let writes: Vec<(&str, String)> = vec![
-            ("remember", refusal_of(m.remember("a fact", "resources/notes", None, None, None))),
-            ("log_decision", refusal_of(m.log_decision("t", "c", "d", "r", "resources/notes", None))),
-            ("import_record", refusal_of(m.import_record(Kind::Runbook, "resources/workspace", "New", "b"))),
-            ("persona import", refusal_of(m.import_record(Kind::Persona, "agents/assistant", "P", "b"))),
+            (
+                "remember",
+                refusal_of(m.remember("a fact", "resources/notes", None, None, None)),
+            ),
+            (
+                "log_decision",
+                refusal_of(m.log_decision("t", "c", "d", "r", "resources/notes", None)),
+            ),
+            (
+                "import_record",
+                refusal_of(m.import_record(Kind::Runbook, "resources/workspace", "New", "b")),
+            ),
+            (
+                "persona import",
+                refusal_of(m.import_record(Kind::Persona, "agents/assistant", "P", "b")),
+            ),
             ("forget", refusal_of(m.forget(&g))),
-            ("invalidate", refusal_of(m.invalidate(&g, now_ms() + 60_000))),
+            (
+                "invalidate",
+                refusal_of(m.invalidate(&g, now_ms() + 60_000)),
+            ),
             ("link", refusal_of(m.link(&g, &other, "about"))),
             ("unlink", refusal_of(m.unlink(&g, &other, "about"))),
         ];
@@ -4159,9 +6411,13 @@ pub(crate) mod tests {
         // naming a scope (the header) restores writes: '' global, anything else that scope
         m.set_explicit_write_scope_missing(false);
         m.set_scope_context(Some(""), None);
-        let n = m.remember("explicitly global", "resources/notes", None, None, None).unwrap();
+        let n = m
+            .remember("explicitly global", "resources/notes", None, None, None)
+            .unwrap();
         m.set_scope_context(Some("room:x"), None);
-        let r = m.remember("explicitly room x", "resources/notes", None, None, None).unwrap();
+        let r = m
+            .remember("explicitly room x", "resources/notes", None, None, None)
+            .unwrap();
         assert_eq!(m.store.live_scopes(&n), vec![""]);
         assert_eq!(m.store.live_scopes(&r), vec!["room:x"]);
     }
@@ -4175,33 +6431,273 @@ pub(crate) mod tests {
         m.set_scope_context(None, Some(vec!["room:a".into()]));
         let msg = refusal_of(m.remember("x", "resources/notes", None, None, None));
         assert!(msg.starts_with("this identity has no write scope"), "{msg}");
-        assert!(refusal_of(m.import_record(Kind::Persona, "agents/assistant", "P", "b")).starts_with("this identity has no write scope"));
+        assert!(
+            refusal_of(m.import_record(Kind::Persona, "agents/assistant", "P", "b"))
+                .starts_with("this identity has no write scope")
+        );
         // the retraction guard's refusals (the server used to answer /forget with 500)
         as_scope(&mut m, "room:b");
-        assert_eq!(refusal_of(m.forget(&own)), "record not found in this identity's write scope");
-        assert_eq!(refusal_of(m.forget(&g)), "record not found in this identity's write scope");
+        assert_eq!(
+            refusal_of(m.forget(&own)),
+            "record not found in this identity's write scope"
+        );
+        assert_eq!(
+            refusal_of(m.forget(&g)),
+            "record not found in this identity's write scope"
+        );
         // the agents/ tree guard
-        assert_eq!(refusal_of(m.import_record(Kind::Persona, "agents/assistant", "P", "b")), "scoped identities cannot write into the agents/ tree");
+        assert_eq!(
+            refusal_of(m.import_record(Kind::Persona, "agents/assistant", "P", "b")),
+            "scoped identities cannot write into the agents/ tree"
+        );
         as_full(&mut m);
         m.set_agent_view(Some("analyst".into()));
-        assert!(refusal_of(m.import_record(Kind::Persona, "agents/assistant", "P", "b")).contains("belongs to another agent identity"));
+        assert!(
+            refusal_of(m.import_record(Kind::Persona, "agents/assistant", "P", "b"))
+                .contains("belongs to another agent identity")
+        );
     }
 
     #[test]
     fn embedded_write_scope_follows_the_flag_unless_dm_scope_binds_the_session() {
         let s = |v: &str| Some(v.to_string());
-        assert_eq!(embedded_write_scope(None, None).unwrap(), None, "no flag: the session's own");
-        assert_eq!(embedded_write_scope(None, s("room:x")).unwrap(), s("room:x"));
-        assert_eq!(embedded_write_scope(None, s("")).unwrap(), s(""), "'' = a deliberate global write");
+        assert_eq!(
+            embedded_write_scope(None, None).unwrap(),
+            None,
+            "no flag: the session's own"
+        );
+        assert_eq!(
+            embedded_write_scope(None, s("room:x")).unwrap(),
+            s("room:x")
+        );
+        assert_eq!(
+            embedded_write_scope(None, s("")).unwrap(),
+            s(""),
+            "'' = a deliberate global write"
+        );
         assert_eq!(embedded_write_scope(s("user:a"), None).unwrap(), None);
-        assert_eq!(embedded_write_scope(s("user:a"), s("user:a")).unwrap(), None, "the bound scope again: no-op");
-        assert!(embedded_write_scope(s("user:a"), s("room:x")).is_err(), "another scope is refused, not ignored");
-        assert!(embedded_write_scope(s("user:a"), s("")).is_err(), "a DM_SCOPE session cannot promote to global");
+        assert_eq!(
+            embedded_write_scope(s("user:a"), s("user:a")).unwrap(),
+            None,
+            "the bound scope again: no-op"
+        );
+        assert!(
+            embedded_write_scope(s("user:a"), s("room:x")).is_err(),
+            "another scope is refused, not ignored"
+        );
+        assert!(
+            embedded_write_scope(s("user:a"), s("")).is_err(),
+            "a DM_SCOPE session cannot promote to global"
+        );
     }
 
     // --- E7: import_record_at goes through the scope and namespace guards ---
 
     /// Every row (live or closed) stored under `uri`, as (scope, importance, created_ms).
+    #[test]
+    fn mixed_script_titles_keep_separate_records_and_resave_replaces() {
+        // Titles that differ only in their non-ASCII words used to share one uri (the second save
+        // replaced the first). A re-save of the same mixed title still replaces its own record.
+        let m = LocalMemory::for_test(tmp_store());
+        let ja = "\u{65e5}\u{672c}\u{8a9e} notes";
+        let live = "\u{30e9}\u{30a4}\u{30d6} notes";
+        let ns = "resources/notes";
+        m.remember(&format!("{ja}\nzorblax first"), ns, None, None, None)
+            .unwrap();
+        m.remember(&format!("{live}\nzorblax second"), ns, None, None, None)
+            .unwrap();
+        assert_eq!(m.recall("zorblax", 10).unwrap().len(), 2);
+        m.remember(&format!("{ja}\nzorblax third"), ns, None, None, None)
+            .unwrap();
+        let hits = m.recall("zorblax", 10).unwrap();
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        let e = m
+            .store
+            .get(&make_uri(ns, Kind::Memory, ja))
+            .unwrap()
+            .unwrap();
+        assert!(e.body.contains("third"), "{}", e.body);
+    }
+
+    #[test]
+    fn record_under_the_old_uri_still_resolves_after_the_slug_change() {
+        // Stored by the pre-fix code: the mixed title '日本語 notes' had the uri .../notes.
+        let m = LocalMemory::for_test(tmp_store());
+        let old = "daimon://resources/notes/notes";
+        let title = "\u{65e5}\u{672c}\u{8a9e} notes";
+        m.store
+            .put(&Entry::new_now(
+                old.into(),
+                Kind::Memory,
+                "resources/notes".into(),
+                title.into(),
+                format!("{title}\nzorblax legacy"),
+                vec![],
+                50,
+                old.into(),
+            ))
+            .unwrap();
+        assert!(m.store.get(old).unwrap().is_some());
+        assert_eq!(m.recall("zorblax", 10).unwrap().len(), 1);
+        // A new save of the same title is a new record; the legacy one is not overwritten.
+        m.remember(
+            &format!("{title}\nzorblax new"),
+            "resources/notes",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let legacy = m.store.get(old).unwrap().unwrap();
+        assert!(legacy.body.contains("legacy"), "{}", legacy.body);
+        assert_eq!(m.recall("zorblax", 10).unwrap().len(), 2);
+    }
+
+    /// Store a live row as the pre-fix code (or another scope's writer) would have.
+    fn put_legacy_row(m: &LocalMemory, uri: &str, title: &str, body: &str, scope: &str) {
+        let mut e = Entry::new_now(
+            uri.into(),
+            Kind::Memory,
+            "resources/notes".into(),
+            title.into(),
+            body.into(),
+            vec![],
+            50,
+            uri.into(),
+        );
+        e.scope = scope.into();
+        m.store.put(&e).unwrap();
+    }
+
+    #[test]
+    fn resave_of_a_legacy_mixed_title_replaces_it_in_place() {
+        // Pre-fix record: 'café menu' stored at the ASCII-only slug. A re-save must not add a
+        // second live record under the hashed uri.
+        let m = LocalMemory::for_test(tmp_store());
+        let legacy = "daimon://resources/notes/memory/caf-menu";
+        let hashed = make_uri("resources/notes", Kind::Memory, "caf\u{e9} menu");
+        put_legacy_row(&m, legacy, "caf\u{e9} menu", "old body", "");
+        let uri = m
+            .remember(
+                "caf\u{e9} menu\nnew body",
+                "resources/notes",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(uri, legacy);
+        assert!(m
+            .store
+            .get(legacy)
+            .unwrap()
+            .unwrap()
+            .body
+            .contains("new body"));
+        assert_eq!(m.store.live_scopes_of(legacy).unwrap().len(), 1);
+        assert!(m.store.get(&hashed).unwrap().is_none());
+    }
+
+    #[test]
+    fn legacy_row_with_another_title_keeps_both_records() {
+        // 'caf menu' and 'café menu' share the legacy slug: the collision, so the new title
+        // gets the hashed uri and the legacy record stays as it was.
+        let m = LocalMemory::for_test(tmp_store());
+        let legacy = "daimon://resources/notes/memory/caf-menu";
+        let hashed = make_uri("resources/notes", Kind::Memory, "caf\u{e9} menu");
+        put_legacy_row(&m, legacy, "caf menu", "old body", "");
+        let uri = m
+            .remember(
+                "caf\u{e9} menu\nnew body",
+                "resources/notes",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(uri, hashed);
+        assert_eq!(m.store.get(legacy).unwrap().unwrap().body, "old body");
+        assert!(m
+            .store
+            .get(&hashed)
+            .unwrap()
+            .unwrap()
+            .body
+            .contains("new body"));
+    }
+
+    #[test]
+    fn legacy_row_in_another_scope_is_not_adopted() {
+        let m = LocalMemory::for_test(tmp_store());
+        let legacy = "daimon://resources/notes/memory/caf-menu";
+        let hashed = make_uri("resources/notes", Kind::Memory, "caf\u{e9} menu");
+        put_legacy_row(&m, legacy, "caf\u{e9} menu", "room body", "room:other");
+        let uri = m
+            .remember(
+                "caf\u{e9} menu\nglobal body",
+                "resources/notes",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(uri, hashed);
+        assert_eq!(
+            m.store.live_scopes_of(legacy).unwrap(),
+            vec!["room:other".to_string()]
+        );
+        assert_eq!(
+            m.store.raw_rows(legacy).len(),
+            1,
+            "the room row only, no global row at the legacy uri"
+        );
+        assert!(m
+            .store
+            .get(&hashed)
+            .unwrap()
+            .unwrap()
+            .body
+            .contains("global body"));
+    }
+
+    #[test]
+    fn import_of_a_legacy_mixed_title_adopts_the_legacy_uri() {
+        let m = LocalMemory::for_test(tmp_store());
+        let legacy = "daimon://resources/notes/memory/caf-menu";
+        put_legacy_row(&m, legacy, "caf\u{e9} menu", "old body", "");
+        let uri = m
+            .import_record_at(
+                Kind::Memory,
+                "resources/notes",
+                "caf\u{e9} menu",
+                "imported",
+                0,
+                None,
+            )
+            .unwrap();
+        assert_eq!(uri, legacy);
+        assert_eq!(m.store.live_scopes_of(legacy).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn new_mixed_title_without_a_legacy_row_gets_the_hashed_uri() {
+        let m = LocalMemory::for_test(tmp_store());
+        let uri = m
+            .remember(
+                "R\u{e9}sum\u{e9} guide\nbody",
+                "resources/notes",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            uri,
+            make_uri("resources/notes", Kind::Memory, "R\u{e9}sum\u{e9} guide")
+        );
+        assert!(m.store.get(&uri).unwrap().is_some());
+    }
+
     fn all_rows(m: &LocalMemory, uri: &str) -> Vec<(String, i64, i64)> {
         m.store.raw_rows(uri)
     }
@@ -4211,43 +6707,106 @@ pub(crate) mod tests {
         let mut m = LocalMemory::for_test(tmp_store());
         as_scope(&mut m, "room:a");
         // before E7 this path ignored the write scope and landed GLOBAL
-        let uri = m.import_record_at(Kind::Memory, "resources/notes", "Room a import", "b", 0, None).unwrap();
+        let uri = m
+            .import_record_at(
+                Kind::Memory,
+                "resources/notes",
+                "Room a import",
+                "b",
+                0,
+                None,
+            )
+            .unwrap();
         let rows = all_rows(&m, &uri);
-        assert_eq!((rows.len(), rows[0].0.as_str(), rows[0].1), (1, "room:a", 60), "stamped with the write scope");
+        assert_eq!(
+            (rows.len(), rows[0].0.as_str(), rows[0].1),
+            (1, "room:a", 60),
+            "stamped with the write scope"
+        );
         // importance at or below the kind default is fine (it can only sink the record)
-        let low = m.import_record_at(Kind::Memory, "resources/notes", "Room a low", "b", 0, Some(50)).unwrap();
+        let low = m
+            .import_record_at(
+                Kind::Memory,
+                "resources/notes",
+                "Room a low",
+                "b",
+                0,
+                Some(50),
+            )
+            .unwrap();
         assert_eq!(all_rows(&m, &low)[0].0, "room:a");
         assert_eq!(all_rows(&m, &low)[0].1, 50);
-        m.import_record_at(Kind::Memory, "resources/notes", "Room a default", "b", 0, Some(60)).unwrap();
+        m.import_record_at(
+            Kind::Memory,
+            "resources/notes",
+            "Room a default",
+            "b",
+            0,
+            Some(60),
+        )
+        .unwrap();
         // above the kind default: refused, nothing stored
         for (kind, imp) in [(Kind::Memory, 61), (Kind::Chunk, 50), (Kind::Protocol, 99)] {
-            let msg = refusal_of(m.import_record_at(kind, "resources/notes", "Raised", "b", 0, Some(imp)));
+            let msg = refusal_of(m.import_record_at(
+                kind,
+                "resources/notes",
+                "Raised",
+                "b",
+                0,
+                Some(imp),
+            ));
             assert_eq!(msg, IMPORTANCE_IS_SET_BY_THE_OPERATOR, "{kind:?} {imp}");
             assert!(all_rows(&m, &make_uri("resources/notes", kind, "Raised")).is_empty());
         }
         // backdating: refused, nothing stored
-        let msg = refusal_of(m.import_record_at(Kind::Memory, "resources/notes", "Backdated", "b", 1_600_000_000_000, None));
+        let msg = refusal_of(m.import_record_at(
+            Kind::Memory,
+            "resources/notes",
+            "Backdated",
+            "b",
+            1_600_000_000_000,
+            None,
+        ));
         assert_eq!(msg, CREATED_MS_IS_SET_BY_THE_OPERATOR);
         assert!(all_rows(&m, &make_uri("resources/notes", Kind::Memory, "Backdated")).is_empty());
         // a plain scoped token is restricted the same way
         m.set_scope_context(Some("user:alice"), Some(vec!["user:alice".into()]));
-        refusal_of(m.import_record_at(Kind::Memory, "resources/notes", "Alice backdated", "b", 1_600_000_000_000, None));
+        refusal_of(m.import_record_at(
+            Kind::Memory,
+            "resources/notes",
+            "Alice backdated",
+            "b",
+            1_600_000_000_000,
+            None,
+        ));
     }
 
     #[test]
     fn skill_records_are_refused_for_a_write_restricted_identity() {
         let mut m = LocalMemory::for_test(tmp_store());
         as_restricted_global_writer(&mut m, &["room:a"]);
-        let msg = refusal_of(m.import_record_at(Kind::Skill, "agent/skills", "Zs Skill", "x", 0, None));
+        let msg =
+            refusal_of(m.import_record_at(Kind::Skill, "agent/skills", "Zs Skill", "x", 0, None));
         assert_eq!(msg, SKILL_RECORDS_ARE_SET_BY_THE_OPERATOR);
-        assert_eq!(refusal_of(m.import_record(Kind::Skill, "agent/skills", "Zs Skill", "x")), SKILL_RECORDS_ARE_SET_BY_THE_OPERATOR);
+        assert_eq!(
+            refusal_of(m.import_record(Kind::Skill, "agent/skills", "Zs Skill", "x")),
+            SKILL_RECORDS_ARE_SET_BY_THE_OPERATOR
+        );
         assert!(all_rows(&m, &make_uri("agent/skills", Kind::Skill, "Zs Skill")).is_empty());
         // the operator's full-tenant token (`dmem skills import`) still writes skills, by both paths
         as_full(&mut m);
-        m.import_record_at(Kind::Skill, "agent/skills", "Zs Skill", "x", 0, None).unwrap();
-        m.import_record(Kind::Skill, "agent/skills", "Zs Skill Two", "x").unwrap();
-        assert_eq!(all_rows(&m, &make_uri("agent/skills", Kind::Skill, "Zs Skill")).len(), 1);
-        assert_eq!(all_rows(&m, &make_uri("agent/skills", Kind::Skill, "Zs Skill Two")).len(), 1);
+        m.import_record_at(Kind::Skill, "agent/skills", "Zs Skill", "x", 0, None)
+            .unwrap();
+        m.import_record(Kind::Skill, "agent/skills", "Zs Skill Two", "x")
+            .unwrap();
+        assert_eq!(
+            all_rows(&m, &make_uri("agent/skills", Kind::Skill, "Zs Skill")).len(),
+            1
+        );
+        assert_eq!(
+            all_rows(&m, &make_uri("agent/skills", Kind::Skill, "Zs Skill Two")).len(),
+            1
+        );
     }
 
     #[test]
@@ -4256,16 +6815,33 @@ pub(crate) mod tests {
         // full tenant, but labelled with an agent: not the operator
         as_full(&mut m);
         m.set_agent_view(Some("analyst".into()));
-        assert_eq!(refusal_of(m.import_record_at(Kind::Skill, "agent/skills", "Ag Skill", "x", 0, None)), SKILL_RECORDS_ARE_SET_BY_THE_OPERATOR);
-        assert_eq!(refusal_of(m.import_record(Kind::Skill, "agent/skills", "Ag Skill", "x")), SKILL_RECORDS_ARE_SET_BY_THE_OPERATOR);
+        assert_eq!(
+            refusal_of(m.import_record_at(Kind::Skill, "agent/skills", "Ag Skill", "x", 0, None)),
+            SKILL_RECORDS_ARE_SET_BY_THE_OPERATOR
+        );
+        assert_eq!(
+            refusal_of(m.import_record(Kind::Skill, "agent/skills", "Ag Skill", "x")),
+            SKILL_RECORDS_ARE_SET_BY_THE_OPERATOR
+        );
         assert!(all_rows(&m, &make_uri("agent/skills", Kind::Skill, "Ag Skill")).is_empty());
         // a protocol is refused for it too (#42 A): an agent label is not the operator
-        let msg = refusal_of(m.import_record_at(Kind::Protocol, "agent/protocol", "Ag Rule", "x", 0, None));
+        let msg = refusal_of(m.import_record_at(
+            Kind::Protocol,
+            "agent/protocol",
+            "Ag Rule",
+            "x",
+            0,
+            None,
+        ));
         assert!(msg.starts_with("agent-labelled identities cannot"), "{msg}");
         // the agent-less full identity still imports skills
         m.set_agent_view(None);
-        m.import_record(Kind::Skill, "agent/skills", "Ag Skill", "x").unwrap();
-        assert_eq!(all_rows(&m, &make_uri("agent/skills", Kind::Skill, "Ag Skill")).len(), 1);
+        m.import_record(Kind::Skill, "agent/skills", "Ag Skill", "x")
+            .unwrap();
+        assert_eq!(
+            all_rows(&m, &make_uri("agent/skills", Kind::Skill, "Ag Skill")).len(),
+            1
+        );
     }
 
     #[test]
@@ -4278,19 +6854,39 @@ pub(crate) mod tests {
             assert!(msg.starts_with("agent-labelled identities cannot"), "{msg}");
         }
         // any namespace, and the migration form too
-        let msg = refusal_of(m.import_record_at(Kind::Protocol, "resources/notes", "Labelled rule two", "x", 0, None));
+        let msg = refusal_of(m.import_record_at(
+            Kind::Protocol,
+            "resources/notes",
+            "Labelled rule two",
+            "x",
+            0,
+            None,
+        ));
         assert!(msg.starts_with("agent-labelled identities cannot"), "{msg}");
-        assert!(all_rows(&m, &make_uri("agent/protocol", Kind::Protocol, "Labelled rule")).is_empty());
+        assert!(all_rows(
+            &m,
+            &make_uri("agent/protocol", Kind::Protocol, "Labelled rule")
+        )
+        .is_empty());
         let msg = refusal_of(m.reindex_links());
         assert!(msg.starts_with("agent-labelled identities cannot"), "{msg}");
         let msg = refusal_of(m.reindex_mentions(true));
         assert!(msg.starts_with("agent-labelled identities cannot"), "{msg}");
         // positive control: an ordinary record still imports for the labelled identity
-        m.import_record(Kind::Memory, "resources/notes", "Labelled note", "x").unwrap();
-        assert_eq!(all_rows(&m, &make_uri("resources/notes", Kind::Memory, "Labelled note")).len(), 1);
+        m.import_record(Kind::Memory, "resources/notes", "Labelled note", "x")
+            .unwrap();
+        assert_eq!(
+            all_rows(
+                &m,
+                &make_uri("resources/notes", Kind::Memory, "Labelled note")
+            )
+            .len(),
+            1
+        );
         // positive control: the unlabelled full-tenant identity keeps the protocol import and both jobs
         m.set_agent_view(None);
-        m.import_record(Kind::Protocol, "agent/protocol", "Operator rule", "x").unwrap();
+        m.import_record(Kind::Protocol, "agent/protocol", "Operator rule", "x")
+            .unwrap();
         m.reindex_links().unwrap();
         m.reindex_mentions(true).unwrap();
     }
@@ -4300,11 +6896,25 @@ pub(crate) mod tests {
         let mut m = LocalMemory::for_test(tmp_store());
         as_restricted_global_writer(&mut m, &["room:a"]);
         for kind in [Kind::Protocol, Kind::Persona] {
-            let msg = refusal_of(m.import_record_at(kind, "agent/protocol", "Behavioral Discipline", "x", 0, None));
+            let msg = refusal_of(m.import_record_at(
+                kind,
+                "agent/protocol",
+                "Behavioral Discipline",
+                "x",
+                0,
+                None,
+            ));
             assert_eq!(msg, GOVERNANCE_KINDS_ARE_SET_BY_THE_OPERATOR);
             // The default path (HTTP /import without created_ms or importance, MCP remember) is the same rule.
-            assert_eq!(refusal_of(m.import_record(kind, "agent/protocol", "Behavioral Discipline", "x")), GOVERNANCE_KINDS_ARE_SET_BY_THE_OPERATOR);
-            assert!(all_rows(&m, &make_uri("agent/protocol", kind, "Behavioral Discipline")).is_empty());
+            assert_eq!(
+                refusal_of(m.import_record(kind, "agent/protocol", "Behavioral Discipline", "x")),
+                GOVERNANCE_KINDS_ARE_SET_BY_THE_OPERATOR
+            );
+            assert!(all_rows(
+                &m,
+                &make_uri("agent/protocol", kind, "Behavioral Discipline")
+            )
+            .is_empty());
         }
     }
 
@@ -4313,37 +6923,93 @@ pub(crate) mod tests {
         let mut m = LocalMemory::for_test(tmp_store());
         // a read-only identity (an adapter request without X-DM-Write-Scope): nothing saved
         m.set_scope_context(None, Some(vec!["room:a".into()]));
-        let msg = refusal_of(m.import_record_at(Kind::Memory, "resources/notes", "No scope", "b", 1_600_000_000_000, None));
+        let msg = refusal_of(m.import_record_at(
+            Kind::Memory,
+            "resources/notes",
+            "No scope",
+            "b",
+            1_600_000_000_000,
+            None,
+        ));
         assert!(msg.starts_with("this identity has no write scope"), "{msg}");
         assert!(all_rows(&m, &make_uri("resources/notes", Kind::Memory, "No scope")).is_empty());
         // a scoped identity cannot plant a (backdated) record in an agent's persona tree
         as_scope(&mut m, "room:a");
-        let msg = refusal_of(m.import_record_at(Kind::Persona, "agents/analyst", "Planted", "b", 1_600_000_000_000, None));
+        let msg = refusal_of(m.import_record_at(
+            Kind::Persona,
+            "agents/analyst",
+            "Planted",
+            "b",
+            1_600_000_000_000,
+            None,
+        ));
         assert_eq!(msg, "scoped identities cannot write into the agents/ tree");
         // an agent-labelled full-tenant writer cannot reach another agent's tree either
         as_full(&mut m);
         m.set_agent_view(Some("assistant".into()));
-        let msg = refusal_of(m.import_record_at(Kind::Persona, "agents/analyst", "Planted", "b", 1_600_000_000_000, Some(95)));
+        let msg = refusal_of(m.import_record_at(
+            Kind::Persona,
+            "agents/analyst",
+            "Planted",
+            "b",
+            1_600_000_000_000,
+            Some(95),
+        ));
         assert!(msg.contains("belongs to another agent identity"), "{msg}");
         assert!(all_rows(&m, &make_uri("agents/analyst", Kind::Persona, "Planted")).is_empty());
         // a tenant that requires an explicit write scope refuses the unscoped import
         m.set_agent_view(None);
         as_policy_unscoped(&mut m);
-        assert_eq!(refusal_of(m.import_record_at(Kind::Memory, "resources/notes", "Policy", "b", 1_600_000_000_000, Some(80))), EXPLICIT_WRITE_SCOPE_REQUIRED);
+        assert_eq!(
+            refusal_of(m.import_record_at(
+                Kind::Memory,
+                "resources/notes",
+                "Policy",
+                "b",
+                1_600_000_000_000,
+                Some(80)
+            )),
+            EXPLICIT_WRITE_SCOPE_REQUIRED
+        );
     }
 
     #[test]
     fn full_tenant_import_at_is_unchanged() {
         let mut m = LocalMemory::for_test(tmp_store());
         let t0 = 1_600_000_000_000;
-        let uri = m.import_record_at(Kind::Protocol, "agent/protocol", "Migrated rule", "b", t0, Some(99)).unwrap();
-        assert_eq!(all_rows(&m, &uri), vec![(String::new(), 99, t0)], "global, importance and created_ms kept");
+        let uri = m
+            .import_record_at(
+                Kind::Protocol,
+                "agent/protocol",
+                "Migrated rule",
+                "b",
+                t0,
+                Some(99),
+            )
+            .unwrap();
+        assert_eq!(
+            all_rows(&m, &uri),
+            vec![(String::new(), 99, t0)],
+            "global, importance and created_ms kept"
+        );
         let e = m.store.get(&uri).unwrap().unwrap();
-        assert_eq!(e.valid_from_ms, t0, "valid time starts at the original creation");
+        assert_eq!(
+            e.valid_from_ms, t0,
+            "valid time starts at the original creation"
+        );
         // with the explicit-write-scope policy satisfied ('' named), the same
         m.set_explicit_write_scope_missing(false);
         m.set_scope_context(Some(""), None);
-        let uri2 = m.import_record_at(Kind::Memory, "resources/notes", "Migrated note", "b", t0, Some(80)).unwrap();
+        let uri2 = m
+            .import_record_at(
+                Kind::Memory,
+                "resources/notes",
+                "Migrated note",
+                "b",
+                t0,
+                Some(80),
+            )
+            .unwrap();
         assert_eq!(all_rows(&m, &uri2), vec![(String::new(), 80, t0)]);
     }
 
@@ -4353,7 +7019,10 @@ pub(crate) mod tests {
     /// adapter promoting with `X-DM-Write-Scope: ''`, or a scoped token minted with a ''
     /// write scope.
     fn as_restricted_global_writer(m: &mut LocalMemory, reads: &[&str]) {
-        m.set_scope_context(Some(""), Some(reads.iter().map(|s| s.to_string()).collect()));
+        m.set_scope_context(
+            Some(""),
+            Some(reads.iter().map(|s| s.to_string()).collect()),
+        );
     }
 
     #[test]
@@ -4369,35 +7038,110 @@ pub(crate) mod tests {
         m.link(&b1, &b2, "about").unwrap();
 
         as_restricted_global_writer(&mut m, &["room:a"]);
-        assert!(m.history(&hidden, 10).unwrap().is_empty(), "it cannot even read the uri");
+        assert!(
+            m.history(&hidden, 10).unwrap().is_empty(),
+            "it cannot even read the uri"
+        );
         // forget / invalidate of rows it cannot see: refused, nothing closed, no count oracle
-        assert_eq!(refusal_of(m.forget(&hidden)), "record not found in this identity's write scope");
-        assert_eq!(refusal_of(m.invalidate(&hidden, now_ms() + 60_000)), "record not found in this identity's write scope");
+        assert_eq!(
+            refusal_of(m.forget(&hidden)),
+            "record not found in this identity's write scope"
+        );
+        assert_eq!(
+            refusal_of(m.invalidate(&hidden, now_ms() + 60_000)),
+            "record not found in this identity's write scope"
+        );
         assert_eq!(m.store.live_scopes(&hidden), vec!["room:b", "user:bob"]);
         assert_eq!(m.store.raw_edge_count(&hidden), 1);
         // edges between records it cannot see: refused as not found
-        assert!(refusal_of(m.unlink(&b1, &b2, "about")).contains("not found (or not visible to this identity)"));
-        assert!(refusal_of(m.link(&b1, &b2, "about")).contains("not found (or not visible to this identity)"));
-        assert!(refusal_of(m.link(&hidden, &anchor, "about")).contains("not found (or not visible to this identity)"));
+        assert!(refusal_of(m.unlink(&b1, &b2, "about"))
+            .contains("not found (or not visible to this identity)"));
+        assert!(refusal_of(m.link(&b1, &b2, "about"))
+            .contains("not found (or not visible to this identity)"));
+        assert!(refusal_of(m.link(&hidden, &anchor, "about"))
+            .contains("not found (or not visible to this identity)"));
         assert_eq!(m.store.raw_edge_count(&b1), 1);
         // the migration levers and the agents/ tree stay the operator's
-        assert_eq!(refusal_of(m.import_record_at(Kind::Protocol, "agent/protocol", "Planted rule", "b", 0, Some(99))), IMPORTANCE_IS_SET_BY_THE_OPERATOR);
-        assert_eq!(refusal_of(m.import_record_at(Kind::Memory, "resources/notes", "Backdated", "b", 1_600_000_000_000, None)), CREATED_MS_IS_SET_BY_THE_OPERATOR);
-        assert_eq!(refusal_of(m.import_record(Kind::Persona, "agents/analyst", "Analyst persona", "b")), "scoped identities cannot write into the agents/ tree");
-        assert_eq!(refusal_of(m.import_record_at(Kind::Persona, "agents/analyst", "Analyst persona", "b", 0, None)), "scoped identities cannot write into the agents/ tree");
-        assert!(all_rows(&m, &make_uri("agents/analyst", Kind::Persona, "Analyst persona")).is_empty());
-        assert!(all_rows(&m, &make_uri("agent/protocol", Kind::Protocol, "Planted rule")).is_empty());
+        assert_eq!(
+            refusal_of(m.import_record_at(
+                Kind::Protocol,
+                "agent/protocol",
+                "Planted rule",
+                "b",
+                0,
+                Some(99)
+            )),
+            IMPORTANCE_IS_SET_BY_THE_OPERATOR
+        );
+        assert_eq!(
+            refusal_of(m.import_record_at(
+                Kind::Memory,
+                "resources/notes",
+                "Backdated",
+                "b",
+                1_600_000_000_000,
+                None
+            )),
+            CREATED_MS_IS_SET_BY_THE_OPERATOR
+        );
+        assert_eq!(
+            refusal_of(m.import_record(Kind::Persona, "agents/analyst", "Analyst persona", "b")),
+            "scoped identities cannot write into the agents/ tree"
+        );
+        assert_eq!(
+            refusal_of(m.import_record_at(
+                Kind::Persona,
+                "agents/analyst",
+                "Analyst persona",
+                "b",
+                0,
+                None
+            )),
+            "scoped identities cannot write into the agents/ tree"
+        );
+        assert!(all_rows(
+            &m,
+            &make_uri("agents/analyst", Kind::Persona, "Analyst persona")
+        )
+        .is_empty());
+        assert!(all_rows(
+            &m,
+            &make_uri("agent/protocol", Kind::Protocol, "Planted rule")
+        )
+        .is_empty());
         // a free-text rel is refused (the label is readable by every audience of the endpoints)
-        let g1 = { as_full(&mut m); m.import_record(Kind::Org, "resources/entities", "Global one", "g1").unwrap() };
-        let g2 = m.import_record(Kind::Org, "resources/entities", "Global two", "g2").unwrap();
+        let g1 = {
+            as_full(&mut m);
+            m.import_record(Kind::Org, "resources/entities", "Global one", "g1")
+                .unwrap()
+        };
+        let g2 = m
+            .import_record(Kind::Org, "resources/entities", "Global two", "g2")
+            .unwrap();
         as_restricted_global_writer(&mut m, &["room:a"]);
         assert!(refusal_of(m.link(&g1, &g2, "Room A was here")).starts_with("invalid rel"));
 
         // what it IS: a global writer. It saves global, and retracts or links GLOBAL rows only
-        let promoted = m.remember("promoted to everyone", "resources/workspace", None, None, None).unwrap();
+        let promoted = m
+            .remember(
+                "promoted to everyone",
+                "resources/workspace",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
         assert_eq!(m.store.live_scopes(&promoted), vec![""]);
-        let low = m.import_record_at(Kind::Memory, "resources/notes", "Low", "b", 0, Some(40)).unwrap();
-        assert_eq!(all_rows(&m, &low).iter().map(|r| (r.0.as_str(), r.1)).collect::<Vec<_>>(), vec![("", 40)]);
+        let low = m
+            .import_record_at(Kind::Memory, "resources/notes", "Low", "b", 0, Some(40))
+            .unwrap();
+        assert_eq!(
+            all_rows(&m, &low)
+                .iter()
+                .map(|r| (r.0.as_str(), r.1))
+                .collect::<Vec<_>>(),
+            vec![("", 40)]
+        );
         m.link(&g1, &g2, "about").unwrap();
         assert_eq!(m.unlink(&g1, &g2, "about").unwrap(), 1);
         // a uri held by global AND room b: it closes the global row only; the node stays
@@ -4405,36 +7149,72 @@ pub(crate) mod tests {
         assert_eq!(rec_as(&mut m, "room:b", "Shared two"), shared);
         link_anchor(&mut m, &shared);
         as_restricted_global_writer(&mut m, &["room:a"]);
-        assert_eq!(m.forget(&shared).unwrap(), 1, "the global row only, and only it is counted");
+        assert_eq!(
+            m.forget(&shared).unwrap(),
+            1,
+            "the global row only, and only it is counted"
+        );
         assert_eq!(m.store.live_scopes(&shared), vec!["room:b"]);
-        assert_eq!(m.store.raw_edge_count(&shared), 1, "room b still holds the node: edges stay");
+        assert_eq!(
+            m.store.raw_edge_count(&shared),
+            1,
+            "room b still holds the node: edges stay"
+        );
         // E5 with ws = '': an edge needs one endpoint held by global alone. The shared uri
         // (global + room b) and a room a record are not; a global-only record is.
         as_full(&mut m);
-        m.import_record(Kind::Runbook, "resources/workspace", "Shared two", "global again").unwrap();
+        m.import_record(
+            Kind::Runbook,
+            "resources/workspace",
+            "Shared two",
+            "global again",
+        )
+        .unwrap();
         let ra = rec_as(&mut m, "room:a", "Room a only");
         as_restricted_global_writer(&mut m, &["room:a"]);
-        assert!(refusal_of(m.link(&shared, &ra, "about")).contains("edge endpoint not found (or not visible to this identity)"));
+        assert!(refusal_of(m.link(&shared, &ra, "about"))
+            .contains("edge endpoint not found (or not visible to this identity)"));
         m.link(&ra, &anchor, "about").unwrap();
         m.link(&shared, &anchor, "about").unwrap();
 
         // the full-tenant writer (reads the whole tenant) keeps every lever, as before
         as_full(&mut m);
         assert_eq!(m.forget(&hidden).unwrap(), 2);
-        m.import_record_at(Kind::Protocol, "agent/protocol", "Operator rule", "b", 1_600_000_000_000, Some(99)).unwrap();
+        m.import_record_at(
+            Kind::Protocol,
+            "agent/protocol",
+            "Operator rule",
+            "b",
+            1_600_000_000_000,
+            Some(99),
+        )
+        .unwrap();
     }
 
     #[test]
     fn batch_graph_maintenance_is_full_tenant_only() {
         let mut m = LocalMemory::for_test(tmp_store());
-        let target = m.remember("Kestrel hub notes", "resources/notes", None, None, None).unwrap();
+        let target = m
+            .remember("Kestrel hub notes", "resources/notes", None, None, None)
+            .unwrap();
         m.set_scope_context(Some("room:b"), None);
-        m.remember("room b links [[Kestrel hub notes]]", "resources/notes", None, None, None).unwrap();
+        m.remember(
+            "room b links [[Kestrel hub notes]]",
+            "resources/notes",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         let before = m.store.raw_edge_count(&target);
         let msg = "batch graph maintenance needs a full-tenant token writing global";
         // a room writer (a full-tenant token that named a room), a scoped identity, and a
         // read-restricted global writer: refused, nothing written or pruned
-        for (w, r) in [(Some("room:b"), None), (Some("room:a"), Some(vec!["room:a".to_string()])), (Some(""), Some(vec!["room:a".to_string()]))] {
+        for (w, r) in [
+            (Some("room:b"), None),
+            (Some("room:a"), Some(vec!["room:a".to_string()])),
+            (Some(""), Some(vec!["room:a".to_string()])),
+        ] {
             m.set_scope_context(w, r.clone());
             assert_eq!(refusal_of(m.reindex_links()), msg, "{w:?} {r:?}");
             assert_eq!(refusal_of(m.reindex_mentions(false)), msg);
@@ -4445,13 +7225,20 @@ pub(crate) mod tests {
         assert!(refusal_of(m.reindex_links()).starts_with("this identity has no write scope"));
         as_policy_unscoped(&mut m);
         assert_eq!(refusal_of(m.reindex_links()), EXPLICIT_WRITE_SCOPE_REQUIRED);
-        assert_eq!(refusal_of(m.reindex_mentions(true)), EXPLICIT_WRITE_SCOPE_REQUIRED);
+        assert_eq!(
+            refusal_of(m.reindex_mentions(true)),
+            EXPLICIT_WRITE_SCOPE_REQUIRED
+        );
         assert_eq!(m.store.raw_edge_count(&target), before);
         // the full-tenant writer runs it
         m.set_explicit_write_scope_missing(false);
         as_full(&mut m);
         assert_eq!(m.reindex_links().unwrap().0, 1);
-        assert_eq!(m.store.raw_edge_count(&target), before + 1);
+        assert_eq!(
+            m.store.raw_edge_count(&target),
+            before,
+            "the save already derived the edge; the repair adds nothing"
+        );
     }
 
     /// Recall signals are per record: a room recalling its own copy of a shared title bumps
@@ -4463,18 +7250,43 @@ pub(crate) mod tests {
         m.store.bump_signal(&uri, 1_000).unwrap(); // the 0.3.6 form: bare uri
         let count = |m: &LocalMemory, scope: &str| {
             let k = signal_key(&uri, scope);
-            m.store.read_signals(std::slice::from_ref(&k)).unwrap().get(&k).map(|s| s.0).unwrap_or(0)
+            m.store
+                .read_signals(std::slice::from_ref(&k))
+                .unwrap()
+                .get(&k)
+                .map(|s| s.0)
+                .unwrap_or(0)
         };
         as_scope(&mut m, "room:a");
         for _ in 0..3 {
             let hits = m.recall("kestrel signal notes", 5).unwrap();
-            assert_eq!(hits.iter().filter(|h| h.uri == uri).map(|h| h.scope.as_str()).collect::<Vec<_>>(), vec!["room:a"]);
+            assert_eq!(
+                hits.iter()
+                    .filter(|h| h.uri == uri)
+                    .map(|h| h.scope.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["room:a"]
+            );
         }
-        assert_eq!((count(&m, ""), count(&m, "room:a")), (1, 3), "room a's recalls leave the global record's signal alone");
+        assert_eq!(
+            (count(&m, ""), count(&m, "room:a")),
+            (1, 3),
+            "room a's recalls leave the global record's signal alone"
+        );
         as_scope(&mut m, "room:b");
         let hits = m.recall("kestrel signal notes", 5).unwrap();
-        assert_eq!(hits.iter().filter(|h| h.uri == uri).map(|h| h.scope.as_str()).collect::<Vec<_>>(), vec![""]);
-        assert_eq!((count(&m, ""), count(&m, "room:a"), count(&m, "room:b")), (2, 3, 0), "room b recalled the global record");
+        assert_eq!(
+            hits.iter()
+                .filter(|h| h.uri == uri)
+                .map(|h| h.scope.as_str())
+                .collect::<Vec<_>>(),
+            vec![""]
+        );
+        assert_eq!(
+            (count(&m, ""), count(&m, "room:a"), count(&m, "room:b")),
+            (2, 3, 0),
+            "room b recalled the global record"
+        );
     }
 
     #[test]
@@ -4501,12 +7313,29 @@ pub(crate) mod tests {
         save_as(&mut m, "room:b", &format!("{copy} room b"));
         as_full(&mut m);
         for i in 0..3 {
-            m.remember(&format!("zeta rollout checklist note {i}"), "resources/notes", None, None, None).unwrap();
+            m.remember(
+                &format!("zeta rollout checklist note {i}"),
+                "resources/notes",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
         }
         let hits = m.recall("zeta rollout checklist", 4).unwrap();
         let uris: std::collections::HashSet<&str> = hits.iter().map(|h| h.uri.as_str()).collect();
-        assert_eq!((hits.len(), uris.len()), (4, 4), "4 distinct uris: {hits:?}");
-        assert_eq!(hits.iter().filter(|h| h.uri == g).map(|h| h.scope.as_str()).collect::<Vec<_>>(), vec![""]);
+        assert_eq!(
+            (hits.len(), uris.len()),
+            (4, 4),
+            "4 distinct uris: {hits:?}"
+        );
+        assert_eq!(
+            hits.iter()
+                .filter(|h| h.uri == g)
+                .map(|h| h.scope.as_str())
+                .collect::<Vec<_>>(),
+            vec![""]
+        );
     }
 
     #[cfg(feature = "zvec")]
@@ -4519,16 +7348,39 @@ pub(crate) mod tests {
         save_as(&mut m, "room:b", &format!("{copy} room b"));
         as_full(&mut m);
         for i in 0..3 {
-            m.remember(&format!("zeta rollout note {i}"), "resources/notes", None, None, None).unwrap();
+            m.remember(
+                &format!("zeta rollout note {i}"),
+                "resources/notes",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
         }
         let hits = m.recall("zeta rollout checklist", 4).unwrap();
         let uris: std::collections::HashSet<&str> = hits.iter().map(|h| h.uri.as_str()).collect();
-        assert_eq!((hits.len(), uris.len()), (4, 4), "4 distinct uris: {hits:?}");
-        assert_eq!(hits.iter().filter(|h| h.uri == g).map(|h| h.scope.as_str()).collect::<Vec<_>>(), vec![""]);
+        assert_eq!(
+            (hits.len(), uris.len()),
+            (4, 4),
+            "4 distinct uris: {hits:?}"
+        );
+        assert_eq!(
+            hits.iter()
+                .filter(|h| h.uri == g)
+                .map(|h| h.scope.as_str())
+                .collect::<Vec<_>>(),
+            vec![""]
+        );
         // a room reader sees the global record and its own copy: one hit, its own
         as_scope(&mut m, "room:a");
         let hits = m.recall("zeta rollout checklist global", 10).unwrap();
-        assert_eq!(hits.iter().filter(|h| h.uri == g).map(|h| h.scope.as_str()).collect::<Vec<_>>(), vec!["room:a"]);
+        assert_eq!(
+            hits.iter()
+                .filter(|h| h.uri == g)
+                .map(|h| h.scope.as_str())
+                .collect::<Vec<_>>(),
+            vec!["room:a"]
+        );
     }
 
     #[cfg(feature = "zvec")]
@@ -4540,23 +7392,45 @@ pub(crate) mod tests {
         // (cosine is the floor) the keyword channel could not bring it back.
         let mut m = LocalMemory::for_test_vec(tmp_store(), &tmp_vdir());
         as_full(&mut m);
-        m.remember("alpha bravo charlie", "resources/one", None, None, None).unwrap();
-        m.remember("alpha bravo charlie", "resources/two", None, None, None).unwrap();
-        let g = m.remember("alpha bravo charlie delta echo", "resources/three", None, None, None).unwrap();
+        m.remember("alpha bravo charlie", "resources/one", None, None, None)
+            .unwrap();
+        m.remember("alpha bravo charlie", "resources/two", None, None, None)
+            .unwrap();
+        let g = m
+            .remember(
+                "alpha bravo charlie delta echo",
+                "resources/three",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
         as_scope(&mut m, "room:b");
         for i in 0..40 {
-            m.import_record(Kind::Memory, "resources/room", &format!("Room b dup {i}"), "alpha bravo charlie delta").unwrap();
+            m.import_record(
+                Kind::Memory,
+                "resources/room",
+                &format!("Room b dup {i}"),
+                "alpha bravo charlie delta",
+            )
+            .unwrap();
         }
         m.set_scope_context(None, Some(vec!["room:c".into()]));
         let hits = m.recall("alpha bravo charlie", 3).unwrap();
         assert!(hits.iter().all(|h| h.scope.is_empty()), "{hits:?}");
-        assert!(hits.iter().any(|h| h.uri == g), "the visible global record survives: {hits:?}");
+        assert!(
+            hits.iter().any(|h| h.uri == g),
+            "the visible global record survives: {hits:?}"
+        );
         assert_eq!(hits.len(), 3, "{hits:?}");
     }
 
     /// An embedder that counts `embed_chunks` calls (the per-record embeddings).
     #[cfg(feature = "zvec")]
-    struct CountingEmbedder(std::sync::atomic::AtomicUsize, crate::embedder::HashEmbedder);
+    struct CountingEmbedder(
+        std::sync::atomic::AtomicUsize,
+        crate::embedder::HashEmbedder,
+    );
 
     #[cfg(feature = "zvec")]
     impl crate::embedder::Embedder for CountingEmbedder {
@@ -4578,7 +7452,10 @@ pub(crate) mod tests {
     #[cfg(feature = "zvec")]
     #[test]
     fn invalidate_re_embeds_only_when_the_slot_text_changes() {
-        let counter = std::sync::Arc::new(CountingEmbedder(Default::default(), crate::embedder::HashEmbedder::new()));
+        let counter = std::sync::Arc::new(CountingEmbedder(
+            Default::default(),
+            crate::embedder::HashEmbedder::new(),
+        ));
         let mut m = LocalMemory::for_test_vec(tmp_store(), &tmp_vdir());
         m.embedder = counter.clone();
         let embeds = || counter.0.load(std::sync::atomic::Ordering::SeqCst);
@@ -4588,15 +7465,34 @@ pub(crate) mod tests {
         let n = embeds();
         // a cut that leaves each scope's remainder (a copy of the cut segment): no embedding
         assert_eq!(m.invalidate(&uri, now_ms() + 60_000).unwrap(), 2);
-        assert_eq!(embeds(), n, "the remainders carry the text the slots already hold");
+        assert_eq!(
+            embeds(),
+            n,
+            "the remainders carry the text the slots already hold"
+        );
         assert!(slot_score(&m, "kestrel mounts: global procedure", &uri, "").unwrap() > 0.99);
         assert!(slot_score(&m, "kestrel mounts: room a notes", &uri, "room:a").unwrap() > 0.99);
         // a two-segment record whose newer segment is cut away entirely: the slot must follow
         // the older segment's text, so that one is re-embedded
         let t0 = now_ms() - 10_000;
-        let seg = m.remember("lantern stock was forty", "resources/notes", Some(t0), None, None).unwrap();
+        let seg = m
+            .remember(
+                "lantern stock was forty",
+                "resources/notes",
+                Some(t0),
+                None,
+                None,
+            )
+            .unwrap();
         let t1 = now_ms() - 5_000;
-        m.remember("lantern stock was forty", "resources/notes", Some(t1), None, None).unwrap();
+        m.remember(
+            "lantern stock was forty",
+            "resources/notes",
+            Some(t1),
+            None,
+            None,
+        )
+        .unwrap();
         // (same text: same entity; now give the later segment another body)
         let e = m.store.newest_live(&seg, None).unwrap().unwrap();
         let mut later = e.clone();
@@ -4604,7 +7500,11 @@ pub(crate) mod tests {
         later.valid_from_ms = t1;
         m.save_entry(&later).unwrap();
         let n = embeds();
-        assert_eq!(m.invalidate(&seg, t1 - 1).unwrap(), 2, "both segments reach past the cut");
+        assert_eq!(
+            m.invalidate(&seg, t1 - 1).unwrap(),
+            2,
+            "both segments reach past the cut"
+        );
         assert_eq!(embeds(), n + 1, "the slot follows the older segment's text");
         assert!(slot_score(&m, "lantern stock was forty", &seg, "").unwrap() > 0.99);
     }
@@ -4622,7 +7522,11 @@ pub(crate) mod tests {
             self.0.embed(text)
         }
         fn embed_chunks(&self, text: &str) -> Vec<Vec<f32>> {
-            if text.contains("poison") { Vec::new() } else { self.0.embed_chunks(text) }
+            if text.contains("poison") {
+                Vec::new()
+            } else {
+                self.0.embed_chunks(text)
+            }
         }
         fn name(&self) -> &'static str {
             "hash"
@@ -4636,10 +7540,26 @@ pub(crate) mod tests {
         let s = tmp_store();
         for (title, body) in [("aaa bad", "poison body"), ("bbb good", "healthy body")] {
             let uri = make_uri(SHARED_NS, Kind::Runbook, title);
-            s.put(&Entry::new_now(uri.clone(), Kind::Runbook, SHARED_NS.into(), title.into(), body.into(), vec![], 60, uri)).unwrap();
+            s.put(&Entry::new_now(
+                uri.clone(),
+                Kind::Runbook,
+                SHARED_NS.into(),
+                title.into(),
+                body.into(),
+                vec![],
+                60,
+                uri,
+            ))
+            .unwrap();
         }
         let idx = crate::zvec_index::ZvecIndex::open(&vdir).unwrap();
-        let n = backfill_vectors(&s, &idx, &PoisonEmbedder(crate::embedder::HashEmbedder::new()), &vdir).unwrap();
+        let n = backfill_vectors(
+            &s,
+            &idx,
+            &PoisonEmbedder(crate::embedder::HashEmbedder::new()),
+            &vdir,
+        )
+        .unwrap();
         assert_eq!(n, 1, "the good record still got its vector");
         assert!(!backfill_progress(&vdir).exists(), "the run finished");
     }
@@ -4662,12 +7582,22 @@ pub(crate) mod tests {
             let mut uris = Vec::new();
             for title in ["aaa shadowed", "bbb shadowed"] {
                 let uri = make_uri(SHARED_NS, Kind::Runbook, title);
-                let mut e = Entry::new_now(uri.clone(), Kind::Runbook, SHARED_NS.into(), title.into(), g_text.into(), vec![], 60, uri.clone());
+                let mut e = Entry::new_now(
+                    uri.clone(),
+                    Kind::Runbook,
+                    SHARED_NS.into(),
+                    title.into(),
+                    g_text.into(),
+                    vec![],
+                    60,
+                    uri.clone(),
+                );
                 s.put(&e).unwrap();
                 e.scope = "room:a".into();
                 e.body = r_text.into();
                 s.put(&e).unwrap();
-                idx.upsert_chunks(&uri, "", &embed.embed_chunks(r_text)).unwrap(); // 0.3.6: room text in the bare key
+                idx.upsert_chunks(&uri, "", &embed.embed_chunks(r_text))
+                    .unwrap(); // 0.3.6: room text in the bare key
                 uris.push(uri);
             }
             (uris[0].clone(), uris[1].clone())
@@ -4675,11 +7605,20 @@ pub(crate) mod tests {
         assert!(first < second, "the work list runs in uri order");
         std::fs::write(slot_progress(&vdir), &first).unwrap();
         let m = LocalMemory::for_test_vec(SqliteStore::open(&db).unwrap(), &vdir);
-        assert!(slot_score(&m, r_text, &first, "").unwrap() > 0.99, "checkpointed as done: not redone");
-        assert!(slot_score(&m, g_text, &second, "").unwrap() > 0.99, "after the checkpoint: migrated");
+        assert!(
+            slot_score(&m, r_text, &first, "").unwrap() > 0.99,
+            "checkpointed as done: not redone"
+        );
+        assert!(
+            slot_score(&m, g_text, &second, "").unwrap() > 0.99,
+            "after the checkpoint: migrated"
+        );
         assert!(slot_score(&m, r_text, &second, "room:a").unwrap() > 0.99);
         assert!(slot_marker(&vdir).exists());
-        assert!(!slot_progress(&vdir).exists(), "a finished migration leaves no checkpoint");
+        assert!(
+            !slot_progress(&vdir).exists(),
+            "a finished migration leaves no checkpoint"
+        );
     }
 
     #[test]
@@ -4689,25 +7628,59 @@ pub(crate) mod tests {
         // gate exists because hydration-only filtering would leak the bridge node's title
         // through provenance (scope design, section 3.3).
         let mut m = LocalMemory::for_test(tmp_store());
-        let seed = m.remember("Sigma anchor matches the query text", "resources/notes", None, None, None).unwrap();
+        let seed = m
+            .remember(
+                "Sigma anchor matches the query text",
+                "resources/notes",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
         m.set_scope_context(Some("user:secret"), None); // write private, read everything (writer view)
-        let mid = m.remember("Hidden bridge record", "resources/notes", None, None, None).unwrap();
+        let mid = m
+            .remember("Hidden bridge record", "resources/notes", None, None, None)
+            .unwrap();
         m.set_scope_context(Some(""), None);
-        let far = m.remember("Distant global fact", "resources/other", None, None, None).unwrap();
+        let far = m
+            .remember("Distant global fact", "resources/other", None, None, None)
+            .unwrap();
         m.link(&seed, &mid, "links").unwrap();
         m.link(&mid, &far, "links").unwrap();
         // reader WITHOUT the private scope
         m.set_scope_context(Some(""), Some(vec!["room:x".to_string()]));
-        let g = m.recall_expanded_graph("Sigma anchor matches", 2, 3).unwrap();
-        assert!(g.riders.iter().all(|r| r.entry.uri != mid), "invisible node never rides");
-        assert!(g.riders.iter().all(|r| r.entry.uri != far), "unreachable-except-through-invisible stays out");
-        assert!(g.riders.iter().all(|r| r.via != mid), "no via provenance names the invisible node");
-        assert!(g.links.iter().all(|e| e.from_uri != mid && e.to_uri != mid), "mini-subgraph never names it either");
+        let g = m
+            .recall_expanded_graph("Sigma anchor matches", 2, 3)
+            .unwrap();
+        assert!(
+            g.riders.iter().all(|r| r.entry.uri != mid),
+            "invisible node never rides"
+        );
+        assert!(
+            g.riders.iter().all(|r| r.entry.uri != far),
+            "unreachable-except-through-invisible stays out"
+        );
+        assert!(
+            g.riders.iter().all(|r| r.via != mid),
+            "no via provenance names the invisible node"
+        );
+        assert!(
+            g.links.iter().all(|e| e.from_uri != mid && e.to_uri != mid),
+            "mini-subgraph never names it either"
+        );
         // the same reader WITH the scope sees the full chain
         m.set_scope_context(Some(""), Some(vec!["user:secret".to_string()]));
-        let g = m.recall_expanded_graph("Sigma anchor matches", 3, 3).unwrap();
-        assert!(g.riders.iter().any(|r| r.entry.uri == mid), "granted scope: bridge rides");
-        assert!(g.riders.iter().any(|r| r.entry.uri == far), "granted scope: far end reachable through it");
+        let g = m
+            .recall_expanded_graph("Sigma anchor matches", 3, 3)
+            .unwrap();
+        assert!(
+            g.riders.iter().any(|r| r.entry.uri == mid),
+            "granted scope: bridge rides"
+        );
+        assert!(
+            g.riders.iter().any(|r| r.entry.uri == far),
+            "granted scope: far end reachable through it"
+        );
     }
 
     #[test]
@@ -4715,19 +7688,52 @@ pub(crate) mod tests {
         let m = LocalMemory::for_test(tmp_store());
         // No lexical overlap between the query and the rider/outside bodies: the rider must
         // arrive via the edge only, regardless of the (process-global) recall-floor env state.
-        let seed = m.remember("Delta anchor matches the query text", "resources/notes", None, None, None).unwrap();
-        let rider = m.remember("Zeta companion joined by an edge only", "resources/notes", None, None, None).unwrap();
-        let outside = m.remember("Unrelated island far away", "resources/other", None, None, None).unwrap();
+        let seed = m
+            .remember(
+                "Delta anchor matches the query text",
+                "resources/notes",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let rider = m
+            .remember(
+                "Zeta companion joined by an edge only",
+                "resources/notes",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let outside = m
+            .remember(
+                "Unrelated island far away",
+                "resources/other",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
         m.link(&seed, &rider, "informed").unwrap();
         m.link(&rider, &outside, "links").unwrap(); // one endpoint outside -> must not appear
-        let g = m.recall_expanded_graph("Delta anchor matches", 2, 1).unwrap();
-        assert!(g.riders.iter().any(|r| r.entry.uri == rider), "rider present");
+        let g = m
+            .recall_expanded_graph("Delta anchor matches", 2, 1)
+            .unwrap();
         assert!(
-            g.links.iter().any(|e| e.from_uri == seed && e.to_uri == rider && e.rel == "informed"),
+            g.riders.iter().any(|r| r.entry.uri == rider),
+            "rider present"
+        );
+        assert!(
+            g.links
+                .iter()
+                .any(|e| e.from_uri == seed && e.to_uri == rider && e.rel == "informed"),
             "seed->rider edge is in the mini-subgraph"
         );
         assert!(
-            g.links.iter().all(|e| e.from_uri != outside && e.to_uri != outside),
+            g.links
+                .iter()
+                .all(|e| e.from_uri != outside && e.to_uri != outside),
             "edges leaving the result set are excluded"
         );
     }
@@ -4736,15 +7742,41 @@ pub(crate) mod tests {
     fn entity_kg_create_and_relate() {
         let m = LocalMemory::for_test(tmp_store());
         let vendor = m
-            .import_record(Kind::Org, "resources/entities", "Contoso Hardware",
-                &entity_body(Kind::Org, "Contoso Hardware", &[("role".into(), "principal".into()), ("sector".into(), "private".into())], ""))
+            .import_record(
+                Kind::Org,
+                "resources/entities",
+                "Contoso Hardware",
+                &entity_body(
+                    Kind::Org,
+                    "Contoso Hardware",
+                    &[
+                        ("role".into(), "principal".into()),
+                        ("sector".into(), "private".into()),
+                    ],
+                    "",
+                ),
+            )
             .unwrap();
         let proj = m
-            .import_record(Kind::Engagement, "resources/entities", "Project Quillmoor",
-                &entity_body(Kind::Engagement, "Project Quillmoor", &[("stage".into(), "BAU".into())], ""))
+            .import_record(
+                Kind::Engagement,
+                "resources/entities",
+                "Project Quillmoor",
+                &entity_body(
+                    Kind::Engagement,
+                    "Project Quillmoor",
+                    &[("stage".into(), "BAU".into())],
+                    "",
+                ),
+            )
             .unwrap();
         let cx200 = m
-            .import_record(Kind::Product, "resources/entities", "Contoso CX200", &entity_body(Kind::Product, "Contoso CX200", &[], ""))
+            .import_record(
+                Kind::Product,
+                "resources/entities",
+                "Contoso CX200",
+                &entity_body(Kind::Product, "Contoso CX200", &[], ""),
+            )
             .unwrap();
         m.link(&cx200, &vendor, "made-by").unwrap();
         m.link(&proj, &cx200, "uses").unwrap();
@@ -4754,13 +7786,20 @@ pub(crate) mod tests {
         assert!(n2.contains(&vendor), "engagement -> product -> principal");
         // the entity kind survives recall
         let hits = m.recall("Contoso CX200", 5).unwrap();
-        assert!(hits.iter().any(|e| e.kind == Kind::Product && e.title == "Contoso CX200"));
+        assert!(hits
+            .iter()
+            .any(|e| e.kind == Kind::Product && e.title == "Contoso CX200"));
     }
 
     // --- relevance floor: pure gate (no store, no env, deterministic) ---
 
     fn floor(abs_cosine: f64, abs_keyword: f64, rel_ratio: f64) -> crate::config::RecallFloor {
-        crate::config::RecallFloor { enabled: true, abs_cosine, abs_keyword, rel_ratio }
+        crate::config::RecallFloor {
+            enabled: true,
+            abs_cosine,
+            abs_keyword,
+            rel_ratio,
+        }
     }
     fn v(uri: &str, c: f32) -> (String, f32) {
         (uri.to_string(), c)
@@ -4774,7 +7813,10 @@ pub(crate) mod tests {
         // off-topic query: every vector hit is below the absolute cosine floor.
         let vec = vec![v("a", 0.12), v("b", 0.08), v("c", 0.20)];
         let keep = floor_survivors(&[], &vec, &floor(0.30, 0.0, 0.45), 0);
-        assert!(keep.is_empty(), "all cosines < 0.30 must inject nothing, got {keep:?}");
+        assert!(
+            keep.is_empty(),
+            "all cosines < 0.30 must inject nothing, got {keep:?}"
+        );
     }
 
     #[test]
@@ -4783,8 +7825,14 @@ pub(crate) mod tests {
         // floor is cleared by the strong ones. A 2-relevant query injects ~2, not the whole pool.
         let vec = vec![v("s1", 0.82), v("s2", 0.78), v("w1", 0.33), v("w2", 0.31)];
         let keep = floor_survivors(&[], &vec, &floor(0.30, 0.0, 0.45), 0);
-        assert!(keep.contains("s1") && keep.contains("s2"), "strong hits kept");
-        assert!(!keep.contains("w1") && !keep.contains("w2"), "weak tail dropped by ratio: {keep:?}");
+        assert!(
+            keep.contains("s1") && keep.contains("s2"),
+            "strong hits kept"
+        );
+        assert!(
+            !keep.contains("w1") && !keep.contains("w2"),
+            "weak tail dropped by ratio: {keep:?}"
+        );
     }
 
     #[test]
@@ -4793,7 +7841,10 @@ pub(crate) mod tests {
         // invert into admitting worse hits; the absolute gate empties the channel.
         let vec = vec![v("a", -0.10), v("b", -0.20), v("c", -0.05)];
         let keep = floor_survivors(&[], &vec, &floor(0.30, 0.0, 0.45), 0);
-        assert!(keep.is_empty(), "negative cosines must not survive, got {keep:?}");
+        assert!(
+            keep.is_empty(),
+            "negative cosines must not survive, got {keep:?}"
+        );
     }
 
     #[test]
@@ -4804,8 +7855,14 @@ pub(crate) mod tests {
         let kw = vec![kwh("kw_overlap_junk", 9.0), kwh("relevant", 3.0)];
         let vec = vec![v("relevant", 0.82), v("kw_overlap_junk", 0.18)];
         let keep = floor_survivors(&kw, &vec, &floor(0.30, 0.0, 0.45), 0);
-        assert!(keep.contains("relevant"), "semantically-relevant hit survives");
-        assert!(!keep.contains("kw_overlap_junk"), "shared-word junk with low cosine must be dropped: {keep:?}");
+        assert!(
+            keep.contains("relevant"),
+            "semantically-relevant hit survives"
+        );
+        assert!(
+            !keep.contains("kw_overlap_junk"),
+            "shared-word junk with low cosine must be dropped: {keep:?}"
+        );
     }
 
     #[test]
@@ -4814,8 +7871,14 @@ pub(crate) mod tests {
         // floor - the top match and anything within the ratio survive, the weak tail is dropped.
         let kw = vec![kwh("strong", 8.0), kwh("mid", 4.0), kwh("weak", 1.0)];
         let keep = floor_survivors(&kw, &[], &floor(0.30, 0.0, 0.45), 0); // 0.45*8 = 3.6
-        assert!(keep.contains("strong") && keep.contains("mid"), "top + within-ratio kept");
-        assert!(!keep.contains("weak"), "weak tail (1.0 < 3.6) dropped: {keep:?}");
+        assert!(
+            keep.contains("strong") && keep.contains("mid"),
+            "top + within-ratio kept"
+        );
+        assert!(
+            !keep.contains("weak"),
+            "weak tail (1.0 < 3.6) dropped: {keep:?}"
+        );
     }
 
     #[test]
@@ -4825,9 +7888,16 @@ pub(crate) mod tests {
         // trusted and everything comes back.
         let kw = vec![kwh("a", 0.4), kwh("b", 0.3)];
         let f = floor(0.30, 2.0, 0.45); // abs_keyword 2.0 gates both
-        assert!(floor_survivors(&kw, &[], &f, 0).is_empty(), "guard off (0): gate stands");
+        assert!(
+            floor_survivors(&kw, &[], &f, 0).is_empty(),
+            "guard off (0): gate stands"
+        );
         let keep = floor_survivors(&kw, &[], &f, 6);
-        assert_eq!(keep.len(), 2, "guard on: the whole tiny pool is rescued: {keep:?}");
+        assert_eq!(
+            keep.len(),
+            2,
+            "guard on: the whole tiny pool is rescued: {keep:?}"
+        );
     }
 
     #[test]
@@ -4836,13 +7906,22 @@ pub(crate) mod tests {
         let kw = vec![kwh("strong", 8.0), kwh("weak", 0.3)];
         let f = floor(0.30, 2.0, 0.01);
         let keep = floor_survivors(&kw, &[], &f, 6);
-        assert!(keep.contains("strong") && !keep.contains("weak"), "partial survival: no rescue: {keep:?}");
+        assert!(
+            keep.contains("strong") && !keep.contains("weak"),
+            "partial survival: no rescue: {keep:?}"
+        );
         // pool bigger than the injectable window -> a big corpus, gate stands even if all-gated
         let big: Vec<(String, f64)> = (0..8).map(|i| kwh(&format!("r{i}"), 0.2)).collect();
-        assert!(floor_survivors(&big, &[], &f, 6).is_empty(), "8 all-gated hits > max 6: no rescue");
+        assert!(
+            floor_survivors(&big, &[], &f, 6).is_empty(),
+            "8 all-gated hits > max 6: no rescue"
+        );
         // hybrid mode (vector channel present): cosine is the floor, the guard is keyword-only
         let keep = floor_survivors(&kw, &[v("strong", 0.9)], &f, 6);
-        assert!(keep.contains("strong") && !keep.contains("weak"), "hybrid path untouched by the guard");
+        assert!(
+            keep.contains("strong") && !keep.contains("weak"),
+            "hybrid path untouched by the guard"
+        );
     }
 
     // Serializes the few tests that mutate DM_RECALL_FLOOR (the other recall-calling tests assert
@@ -4856,15 +7935,39 @@ pub(crate) mod tests {
         let _g = RECALL_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         std::env::set_var("DM_RECALL_FLOOR", "0");
         let m = LocalMemory::for_test(tmp_store());
-        m.remember("alpha bravo charlie delta", "resources/notes", None, None, None).unwrap();
-        m.remember("alpha only here", "resources/notes", None, None, None).unwrap();
-        let disabled: std::collections::HashSet<String> =
-            m.recall("alpha", 10).unwrap().into_iter().map(|e| e.uri).collect();
-        let prefloor: std::collections::HashSet<String> =
-            m.store.recall("alpha", 10).unwrap().into_iter().map(|e| e.uri).collect();
+        m.remember(
+            "alpha bravo charlie delta",
+            "resources/notes",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        m.remember("alpha only here", "resources/notes", None, None, None)
+            .unwrap();
+        let disabled: std::collections::HashSet<String> = m
+            .recall("alpha", 10)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.uri)
+            .collect();
+        let prefloor: std::collections::HashSet<String> = m
+            .store
+            .recall("alpha", 10)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.uri)
+            .collect();
         std::env::remove_var("DM_RECALL_FLOOR");
-        assert_eq!(disabled, prefloor, "floor-disabled recall must equal pre-floor (plain) recall");
-        assert_eq!(disabled.len(), 2, "both keyword matches present when the floor is disabled");
+        assert_eq!(
+            disabled, prefloor,
+            "floor-disabled recall must equal pre-floor (plain) recall"
+        );
+        assert_eq!(
+            disabled.len(),
+            2,
+            "both keyword matches present when the floor is disabled"
+        );
     }
 
     #[test]
@@ -4872,11 +7975,18 @@ pub(crate) mod tests {
         // the empty/short-query sentinel (f64::INFINITY = recent() boot rows) is never floored out,
         // whether or not a vector channel is present.
         let kw = vec![kwh("recent1", f64::INFINITY), kwh("recent2", f64::INFINITY)];
-        assert_eq!(floor_survivors(&kw, &[], &floor(0.30, 0.0, 0.45), 0).len(), 2, "keyword-only mode");
+        assert_eq!(
+            floor_survivors(&kw, &[], &floor(0.30, 0.0, 0.45), 0).len(),
+            2,
+            "keyword-only mode"
+        );
         // hybrid: a low-cosine vector pool would gate everything, but INFINITY recent rows still pass
         let vec = vec![v("x", 0.05)];
         let keep = floor_survivors(&kw, &vec, &floor(0.30, 0.0, 0.45), 0);
-        assert!(keep.contains("recent1") && keep.contains("recent2"), "recent rows survive in hybrid too");
+        assert!(
+            keep.contains("recent1") && keep.contains("recent2"),
+            "recent rows survive in hybrid too"
+        );
     }
 
     // A small area behind a big one (0.5.3). The knowledge plane asks recall_in for a few
@@ -4898,7 +8008,12 @@ pub(crate) mod tests {
     }
 
     fn assert_only(hits: &[Entry], prefix: &str, n: usize) {
-        assert_eq!(hits.len(), n, "{:?}", hits.iter().map(|e| e.namespace.clone()).collect::<Vec<_>>());
+        assert_eq!(
+            hits.len(),
+            n,
+            "{:?}",
+            hits.iter().map(|e| e.namespace.clone()).collect::<Vec<_>>()
+        );
         assert!(hits.iter().all(|e| e.namespace.starts_with(prefix)));
     }
 
@@ -4906,7 +8021,12 @@ pub(crate) mod tests {
     fn recall_in_finds_a_small_area_behind_a_big_one_keyword() {
         let m = LocalMemory::for_test(tmp_store());
         fill_big_and_small(&m);
-        assert_only(&m.recall_in("tender evaluation", 10, &["Small/".to_string()]).unwrap(), "Small/", 3);
+        assert_only(
+            &m.recall_in("tender evaluation", 10, &["Small/".to_string()])
+                .unwrap(),
+            "Small/",
+            3,
+        );
     }
 
     #[cfg(feature = "zvec")]
@@ -4914,16 +8034,29 @@ pub(crate) mod tests {
     fn recall_in_finds_a_small_area_behind_a_big_one_hybrid() {
         let m = LocalMemory::for_test_vec(tmp_store(), &tmp_vdir());
         fill_big_and_small(&m);
-        assert_only(&m.recall_in("tender evaluation", 10, &["Small/".to_string()]).unwrap(), "Small/", 3);
+        assert_only(
+            &m.recall_in("tender evaluation", 10, &["Small/".to_string()])
+                .unwrap(),
+            "Small/",
+            3,
+        );
     }
 
     #[test]
     fn recall_in_with_several_prefixes_returns_each_area_keyword() {
         let m = LocalMemory::for_test(tmp_store());
         fill_big_and_small(&m);
-        let hits = m.recall_in("tender evaluation", 10, &["Small/".to_string(), "Other/".to_string()]).unwrap();
+        let hits = m
+            .recall_in(
+                "tender evaluation",
+                10,
+                &["Small/".to_string(), "Other/".to_string()],
+            )
+            .unwrap();
         assert_eq!(hits.len(), 5);
-        assert!(hits.iter().all(|e| e.namespace.starts_with("Small/") || e.namespace.starts_with("Other/")));
+        assert!(hits
+            .iter()
+            .all(|e| e.namespace.starts_with("Small/") || e.namespace.starts_with("Other/")));
     }
 
     #[cfg(feature = "zvec")]
@@ -4931,43 +8064,115 @@ pub(crate) mod tests {
     fn recall_in_with_several_prefixes_returns_each_area_hybrid() {
         let m = LocalMemory::for_test_vec(tmp_store(), &tmp_vdir());
         fill_big_and_small(&m);
-        let hits = m.recall_in("tender evaluation", 10, &["Small/".to_string(), "Other/".to_string()]).unwrap();
+        let hits = m
+            .recall_in(
+                "tender evaluation",
+                10,
+                &["Small/".to_string(), "Other/".to_string()],
+            )
+            .unwrap();
         assert_eq!(hits.len(), 5);
-        assert!(hits.iter().all(|e| e.namespace.starts_with("Small/") || e.namespace.starts_with("Other/")));
+        assert!(hits
+            .iter()
+            .all(|e| e.namespace.starts_with("Small/") || e.namespace.starts_with("Other/")));
     }
 
     // With the per-area floor off, a recall over every folder gates exactly as a whole-tenant
     // recall (0.5.2): the same records in the same order, however the fixture is shaped.
     #[test]
     fn recall_in_over_every_folder_gates_like_a_whole_tenant_recall_keyword() {
-        let _g = crate::config::TEST_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _g = crate::config::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let m = LocalMemory::for_test(tmp_store());
         fill_big_and_small(&m);
-        m.import_record_at(Kind::Chunk, "Weak/Area/w.docx", "weak", "tender notes", 1000, None).unwrap();
-        let whole: Vec<String> = m.recall("tender evaluation", 20).unwrap().into_iter().map(|e| e.uri).collect();
-        let all: Vec<String> = m.recall_in_with("tender evaluation", 20, &[String::new()], false).unwrap().into_iter().map(|e| e.uri).collect();
+        m.import_record_at(
+            Kind::Chunk,
+            "Weak/Area/w.docx",
+            "weak",
+            "tender notes",
+            1000,
+            None,
+        )
+        .unwrap();
+        let whole: Vec<String> = m
+            .recall("tender evaluation", 20)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.uri)
+            .collect();
+        let all: Vec<String> = m
+            .recall_in_with("tender evaluation", 20, &[String::new()], false)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.uri)
+            .collect();
         assert_eq!(whole, all);
     }
 
     #[cfg(feature = "zvec")]
     #[test]
     fn recall_in_over_every_folder_gates_like_a_whole_tenant_recall_hybrid() {
-        let _g = crate::config::TEST_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _g = crate::config::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let m = LocalMemory::for_test_vec(tmp_store(), &tmp_vdir());
         fill_big_and_small(&m);
-        m.import_record_at(Kind::Chunk, "Weak/Area/w.docx", "weak", "tender notes", 1000, None).unwrap();
-        let whole: Vec<String> = m.recall("tender evaluation", 20).unwrap().into_iter().map(|e| e.uri).collect();
-        let all: Vec<String> = m.recall_in_with("tender evaluation", 20, &[String::new()], false).unwrap().into_iter().map(|e| e.uri).collect();
+        m.import_record_at(
+            Kind::Chunk,
+            "Weak/Area/w.docx",
+            "weak",
+            "tender notes",
+            1000,
+            None,
+        )
+        .unwrap();
+        let whole: Vec<String> = m
+            .recall("tender evaluation", 20)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.uri)
+            .collect();
+        let all: Vec<String> = m
+            .recall_in_with("tender evaluation", 20, &[String::new()], false)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.uri)
+            .collect();
         assert_eq!(whole, all);
     }
 
     // Pins today's recall ORDER for one fixture (a clear winner, a middling hit, a long diluted hit,
     // an off-topic record), so the explain path can be shown not to reorder normal recall.
     fn recall_order_fixture(m: &LocalMemory) {
-        m.import_record_at(Kind::Chunk, "Pin/strong.docx", "strong", "tender evaluation tender evaluation criteria", 1000, None).unwrap();
-        m.import_record_at(Kind::Chunk, "Pin/mid.docx", "mid", "tender evaluation notes", 1000, None).unwrap();
+        m.import_record_at(
+            Kind::Chunk,
+            "Pin/strong.docx",
+            "strong",
+            "tender evaluation tender evaluation criteria",
+            1000,
+            None,
+        )
+        .unwrap();
+        m.import_record_at(
+            Kind::Chunk,
+            "Pin/mid.docx",
+            "mid",
+            "tender evaluation notes",
+            1000,
+            None,
+        )
+        .unwrap();
         m.import_record_at(Kind::Chunk, "Pin/diluted.docx", "diluted", "a tender once in a long passage about lunch rosters parking permits printer toner and the evaluation of nothing", 1000, None).unwrap();
-        m.import_record_at(Kind::Chunk, "Pin/off.docx", "off", "gardening notes about roses", 1000, None).unwrap();
+        m.import_record_at(
+            Kind::Chunk,
+            "Pin/off.docx",
+            "off",
+            "gardening notes about roses",
+            1000,
+            None,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -4975,7 +8180,12 @@ pub(crate) mod tests {
         let _g = RECALL_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let m = LocalMemory::for_test(tmp_store());
         recall_order_fixture(&m);
-        let titles: Vec<String> = m.recall("tender evaluation", 10).unwrap().into_iter().map(|e| e.title).collect();
+        let titles: Vec<String> = m
+            .recall("tender evaluation", 10)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.title)
+            .collect();
         assert_eq!(titles, ["strong", "mid"]);
     }
 
@@ -4985,7 +8195,12 @@ pub(crate) mod tests {
         let _g = RECALL_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let m = LocalMemory::for_test_vec(tmp_store(), &tmp_vdir());
         recall_order_fixture(&m);
-        let titles: Vec<String> = m.recall("tender evaluation", 10).unwrap().into_iter().map(|e| e.title).collect();
+        let titles: Vec<String> = m
+            .recall("tender evaluation", 10)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.title)
+            .collect();
         assert_eq!(titles, ["strong", "mid"]);
     }
 
@@ -4994,16 +8209,36 @@ pub(crate) mod tests {
         let _g = RECALL_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let m = LocalMemory::for_test(tmp_store());
         recall_order_fixture(&m);
-        let plain: Vec<String> = m.recall("tender evaluation", 10).unwrap().into_iter().map(|e| e.uri).collect();
+        let plain: Vec<String> = m
+            .recall("tender evaluation", 10)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.uri)
+            .collect();
         let (hits, ex) = m.recall_explain("tender evaluation", 10).unwrap();
         assert_eq!(hits.into_iter().map(|e| e.uri).collect::<Vec<_>>(), plain);
-        assert_eq!((ex.mode.as_str(), ex.embedder.as_str(), ex.floor_enabled), ("keyword-only", "none", true));
+        assert_eq!(
+            (ex.mode.as_str(), ex.embedder.as_str(), ex.floor_enabled),
+            ("keyword-only", "none", true)
+        );
         let strong = ex.hits.iter().find(|h| h.title == "strong").unwrap();
-        assert_eq!((strong.final_rank, strong.kw_rank, strong.floor_kept, strong.drop_reason.as_str()), (Some(1), Some(1), true, ""));
+        assert_eq!(
+            (
+                strong.final_rank,
+                strong.kw_rank,
+                strong.floor_kept,
+                strong.drop_reason.as_str()
+            ),
+            (Some(1), Some(1), true, "")
+        );
         let diluted = ex.hits.iter().find(|h| h.title == "diluted").unwrap();
         assert!(diluted.kw_score.is_some() && diluted.final_rank.is_none() && !diluted.floor_kept);
         assert_eq!(diluted.drop_reason, "keyword -bm25 below 0.45 of the top");
-        assert_eq!(ex.hits.len(), 3, "every keyword candidate is listed; the off-topic record is in no pool");
+        assert_eq!(
+            ex.hits.len(),
+            3,
+            "every keyword candidate is listed; the off-topic record is in no pool"
+        );
     }
 
     #[test]
@@ -5015,8 +8250,17 @@ pub(crate) mod tests {
         let (hits, ex) = m.recall_explain("tender evaluation", 10).unwrap();
         std::env::remove_var("DM_RECALL_FLOOR");
         assert!(!ex.floor_enabled);
-        assert_eq!(hits.len(), 3, "the pre-floor pool, all three keyword matches");
-        assert!(ex.hits.iter().all(|h| h.floor_kept && h.final_rank.is_some() && h.drop_reason.is_empty()), "{ex:?}");
+        assert_eq!(
+            hits.len(),
+            3,
+            "the pre-floor pool, all three keyword matches"
+        );
+        assert!(
+            ex.hits
+                .iter()
+                .all(|h| h.floor_kept && h.final_rank.is_some() && h.drop_reason.is_empty()),
+            "{ex:?}"
+        );
     }
 
     #[test]
@@ -5025,11 +8269,20 @@ pub(crate) mod tests {
         assert!(gate_fail(0.2, 0.3, 0.45, 1.0).is_some_and(|g| matches!(g, GateFail::Absolute)));
         assert!(gate_fail(0.4, 0.3, 0.45, 1.0).is_some_and(|g| matches!(g, GateFail::Relative)));
         assert!(gate_fail(0.5, 0.3, 0.45, 0.6).is_none());
-        assert_eq!(keyword_reason(GateFail::Absolute, 0.2, &f), "keyword -bm25 0.200 below the absolute floor 0.3");
+        assert_eq!(
+            keyword_reason(GateFail::Absolute, 0.2, &f),
+            "keyword -bm25 0.200 below the absolute floor 0.3"
+        );
         #[cfg(feature = "zvec")]
         {
-            assert_eq!(cosine_reason(GateFail::Absolute, 0.3, &f), "cosine 0.300 below the absolute floor 0.62");
-            assert_eq!(cosine_reason(GateFail::Relative, 0.3, &f), "cosine below 0.45 of the top cosine");
+            assert_eq!(
+                cosine_reason(GateFail::Absolute, 0.3, &f),
+                "cosine 0.300 below the absolute floor 0.62"
+            );
+            assert_eq!(
+                cosine_reason(GateFail::Relative, 0.3, &f),
+                "cosine below 0.45 of the top cosine"
+            );
         }
     }
 
@@ -5067,19 +8320,66 @@ pub(crate) mod tests {
         let _g = RECALL_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let mut m = LocalMemory::for_test_vec(tmp_store(), &tmp_vdir());
         m.embedder = std::sync::Arc::new(ParaphraseEmbedder(crate::embedder::HashEmbedder::new()));
-        m.import_record_at(Kind::Chunk, "Para/strong.docx", "strong", "tender evaluation criteria for the bid", 1000, None).unwrap();
-        m.import_record_at(Kind::Chunk, "Para/paraphrase.docx", "paraphrase", "the panel scores bids each week", 1000, None).unwrap();
-        m.import_record_at(Kind::Chunk, "Para/other.docx", "other", "gardening notes about roses", 1000, None).unwrap();
+        m.import_record_at(
+            Kind::Chunk,
+            "Para/strong.docx",
+            "strong",
+            "tender evaluation criteria for the bid",
+            1000,
+            None,
+        )
+        .unwrap();
+        m.import_record_at(
+            Kind::Chunk,
+            "Para/paraphrase.docx",
+            "paraphrase",
+            "the panel scores bids each week",
+            1000,
+            None,
+        )
+        .unwrap();
+        m.import_record_at(
+            Kind::Chunk,
+            "Para/other.docx",
+            "other",
+            "gardening notes about roses",
+            1000,
+            None,
+        )
+        .unwrap();
         let (hits, ex) = m.recall_explain("tender evaluation", 10).unwrap();
-        assert_eq!((ex.mode.as_str(), ex.embedder.as_str()), ("hybrid", "test-bge"));
-        assert_eq!(hits.iter().map(|e| e.title.as_str()).collect::<Vec<_>>(), ["strong"]);
+        assert_eq!(
+            (ex.mode.as_str(), ex.embedder.as_str()),
+            ("hybrid", "test-bge")
+        );
+        assert_eq!(
+            hits.iter().map(|e| e.title.as_str()).collect::<Vec<_>>(),
+            ["strong"]
+        );
         let para = ex.hits.iter().find(|h| h.title == "paraphrase").unwrap();
         assert!(para.kw_rank.is_none() && para.final_rank.is_none() && !para.floor_kept);
-        assert!(para.cosine.is_some_and(|c| (c - 0.3).abs() < 1e-3), "{para:?}");
-        assert_eq!(para.drop_reason, "cosine 0.300 below the absolute floor 0.62");
+        assert!(
+            para.cosine.is_some_and(|c| (c - 0.3).abs() < 1e-3),
+            "{para:?}"
+        );
+        assert_eq!(
+            para.drop_reason,
+            "cosine 0.300 below the absolute floor 0.62"
+        );
         let strong = ex.hits.iter().find(|h| h.title == "strong").unwrap();
-        assert_eq!((strong.final_rank, strong.kw_rank.is_some(), strong.drop_reason.as_str()), (Some(1), true, ""));
-        assert!(strong.vec_rank.is_some() && strong.cosine.is_some_and(|c| c > 0.99) && strong.rrf > 0.0);
+        assert_eq!(
+            (
+                strong.final_rank,
+                strong.kw_rank.is_some(),
+                strong.drop_reason.as_str()
+            ),
+            (Some(1), true, "")
+        );
+        assert!(
+            strong.vec_rank.is_some()
+                && strong.cosine.is_some_and(|c| c > 0.99)
+                && strong.rrf > 0.0
+        );
     }
 
     #[cfg(feature = "zvec")]
@@ -5088,15 +8388,27 @@ pub(crate) mod tests {
         let _g = RECALL_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let m = LocalMemory::for_test_vec(tmp_store(), &tmp_vdir());
         recall_order_fixture(&m);
-        let plain: Vec<String> = m.recall("tender evaluation", 10).unwrap().into_iter().map(|e| e.uri).collect();
+        let plain: Vec<String> = m
+            .recall("tender evaluation", 10)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.uri)
+            .collect();
         let (hits, ex) = m.recall_explain("tender evaluation", 10).unwrap();
         assert_eq!(hits.into_iter().map(|e| e.uri).collect::<Vec<_>>(), plain);
         assert_eq!(ex.mode, "hybrid");
         for h in ex.hits.iter().filter(|h| h.final_rank.is_some()) {
-            assert!(h.vec_rank.is_some() && h.cosine.is_some() && h.rrf > 0.0 && h.floor_kept, "{h:?}");
+            assert!(
+                h.vec_rank.is_some() && h.cosine.is_some() && h.rrf > 0.0 && h.floor_kept,
+                "{h:?}"
+            );
         }
         let finals: Vec<usize> = ex.hits.iter().filter_map(|h| h.final_rank).collect();
-        assert_eq!(finals, (1..=plain.len()).collect::<Vec<_>>(), "results first, in rank order");
+        assert_eq!(
+            finals,
+            (1..=plain.len()).collect::<Vec<_>>(),
+            "results first, in rank order"
+        );
     }
 
     // The relative gate (a hit must reach 45% of the best hit) is the part of the floor that
@@ -5104,7 +8416,9 @@ pub(crate) mod tests {
     // gated by default (as a whole-tenant recall gates them) and found with the per-area floor.
     #[test]
     fn a_weak_folder_is_judged_against_the_tenant_best_unless_the_area_floor_is_on() {
-        let _g = crate::config::TEST_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _g = crate::config::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let m = LocalMemory::for_test(tmp_store());
         for i in 0..5 {
             m.import_record_at(Kind::Chunk, &format!("Strong/f{i}.docx"), &format!("strong {i}"),
@@ -5112,20 +8426,46 @@ pub(crate) mod tests {
         }
         // padding so the weak record's bm25 is a small fraction of the strong ones
         let pad = "lorem ipsum dolor sit amet ".repeat(40);
-        m.import_record_at(Kind::Chunk, "Weak/w.docx", "weak", &format!("{pad} tender {pad} evaluation {pad}"), 1000, None).unwrap();
-        let off = m.recall_in_with("tender evaluation", 10, &["Weak/".to_string()], false).unwrap();
-        let on = m.recall_in_with("tender evaluation", 10, &["Weak/".to_string()], true).unwrap();
+        m.import_record_at(
+            Kind::Chunk,
+            "Weak/w.docx",
+            "weak",
+            &format!("{pad} tender {pad} evaluation {pad}"),
+            1000,
+            None,
+        )
+        .unwrap();
+        let off = m
+            .recall_in_with("tender evaluation", 10, &["Weak/".to_string()], false)
+            .unwrap();
+        let on = m
+            .recall_in_with("tender evaluation", 10, &["Weak/".to_string()], true)
+            .unwrap();
         let whole = m.recall("tender evaluation", 10).unwrap();
-        assert_eq!(off.iter().any(|e| e.namespace.starts_with("Weak/")), whole.iter().any(|e| e.namespace.starts_with("Weak/")),
-            "off: the weak folder is gated exactly as in a whole-tenant recall");
-        assert_eq!(on.len(), 1, "on: the folder is judged against its own best hit");
+        assert_eq!(
+            off.iter().any(|e| e.namespace.starts_with("Weak/")),
+            whole.iter().any(|e| e.namespace.starts_with("Weak/")),
+            "off: the weak folder is gated exactly as in a whole-tenant recall"
+        );
+        assert_eq!(
+            on.len(),
+            1,
+            "on: the folder is judged against its own best hit"
+        );
     }
 
     #[test]
     fn the_per_area_floor_setting_is_only_the_word_area() {
         assert!(config::parse_recall_floor_scope_area(Some("area")));
         assert!(config::parse_recall_floor_scope_area(Some(" AREA ")));
-        for v in [None, Some(""), Some("0"), Some("tenant"), Some("on"), Some("1")] {
+        for v in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("tenant"),
+            Some("on"),
+            Some("1"),
+        ] {
             assert!(!config::parse_recall_floor_scope_area(v), "{v:?}");
         }
     }
@@ -5134,32 +8474,62 @@ pub(crate) mod tests {
     // absolute magnitudes of a tiny corpus mean nothing) is unchanged for a whole-tenant recall,
     // and does not fire for a folder when the tenant-wide best hit clears the floor.
     #[test]
-    fn the_small_corpus_guard_is_unchanged_by_default_and_not_applied_to_a_folder_of_a_larger_tenant() {
+    fn the_small_corpus_guard_is_unchanged_by_default_and_not_applied_to_a_folder_of_a_larger_tenant(
+    ) {
         let mut f = config::RecallFloor::DEFAULTS;
         f.abs_keyword = 1000.0; // every hit of a small corpus is under the absolute floor
         let kw = vec![("a".to_string(), 3.0), ("b".to_string(), 2.0)];
-        let keep_all: std::collections::HashSet<String> = ["a", "b"].iter().map(|s| s.to_string()).collect();
-        assert_eq!(floor_survivors(&kw, &[], &f, 5), keep_all, "whole tenant: the guard keeps the small pool");
+        let keep_all: std::collections::HashSet<String> =
+            ["a", "b"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(
+            floor_survivors(&kw, &[], &f, 5),
+            keep_all,
+            "whole tenant: the guard keeps the small pool"
+        );
         assert_eq!(floor_survivors_ref(&kw, &[], &f, 5, None, None), keep_all);
         // a folder whose tenant-wide best also fails the floor: the tenant is small, the guard still holds
-        assert_eq!(floor_survivors_ref(&kw, &[], &f, 5, Some(5.0), None), keep_all);
+        assert_eq!(
+            floor_survivors_ref(&kw, &[], &f, 5, Some(5.0), None),
+            keep_all
+        );
         // a folder of a larger tenant whose best hit clears the floor: its gated hits stay gated
         f.abs_keyword = 2.5;
         assert!(floor_survivors_ref(&kw, &[], &f, 5, Some(50.0), None).is_empty());
-        assert_eq!(floor_survivors(&kw, &[], &f, 5).len(), 1, "whole tenant: only the top clears the floor");
+        assert_eq!(
+            floor_survivors(&kw, &[], &f, 5).len(),
+            1,
+            "whole tenant: only the top clears the floor"
+        );
     }
 
     #[test]
     fn floor_survivors_ref_without_references_is_floor_survivors() {
         let f = config::RecallFloor::DEFAULTS;
-        let kw = vec![("a".to_string(), 10.0), ("b".to_string(), 3.0), ("c".to_string(), 0.5)];
-        let vc = [("a".to_string(), 0.9f32), ("b".to_string(), 0.7), ("c".to_string(), 0.3)];
+        let kw = vec![
+            ("a".to_string(), 10.0),
+            ("b".to_string(), 3.0),
+            ("c".to_string(), 0.5),
+        ];
+        let vc = [
+            ("a".to_string(), 0.9f32),
+            ("b".to_string(), 0.7),
+            ("c".to_string(), 0.3),
+        ];
         for (k, v) in [(&kw[..], &[][..]), (&kw[..], &vc[..]), (&[][..], &vc[..])] {
-            assert_eq!(floor_survivors(k, v, &f, 5), floor_survivors_ref(k, v, &f, 5, None, None));
+            assert_eq!(
+                floor_survivors(k, v, &f, 5),
+                floor_survivors_ref(k, v, &f, 5, None, None)
+            );
         }
         // a higher tenant-wide reference gates more; a lower one changes nothing
-        assert!(floor_survivors_ref(&kw, &[], &f, 1, Some(100.0), None).len() < floor_survivors(&kw, &[], &f, 1).len());
-        assert_eq!(floor_survivors_ref(&kw, &[], &f, 1, Some(1.0), None), floor_survivors(&kw, &[], &f, 1));
+        assert!(
+            floor_survivors_ref(&kw, &[], &f, 1, Some(100.0), None).len()
+                < floor_survivors(&kw, &[], &f, 1).len()
+        );
+        assert_eq!(
+            floor_survivors_ref(&kw, &[], &f, 1, Some(1.0), None),
+            floor_survivors(&kw, &[], &f, 1)
+        );
     }
 
     // Needs the offline bge model (HF_HOME with HF_HUB_OFFLINE=1) and a candle build; run by hand:
@@ -5170,21 +8540,58 @@ pub(crate) mod tests {
     #[test]
     #[ignore]
     fn real_embedder_folder_recall() {
-        let _g = crate::config::TEST_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _g = crate::config::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let dir = crate::testutil::tmp_dir("real");
         let _ = std::fs::remove_dir_all(&dir);
         std::env::set_var("DM_DATA_DIR", dir.path());
         let m = LocalMemory::open_tenant("realcheck").expect("open tenant");
-        assert_ne!(m.embedder.name(), "hash", "this check needs the real embedder");
-        eprintln!("REAL embedder = {} (dim {})", m.embedder.name(), m.embedder.dim());
-        let projects = ["the data centre refurbishment", "the network refresh", "the records digitisation service", "the fleet maintenance contract",
-            "the cleaning and security services", "the library furniture supply", "the cloud hosting service", "the printer lease", "the laptop supply", "the training programme"];
-        let criteria = ["price", "technical merit", "delivery time", "past performance", "after-sales support", "financial standing", "compliance with the specification", "risk"];
+        assert_ne!(
+            m.embedder.name(),
+            "hash",
+            "this check needs the real embedder"
+        );
+        eprintln!(
+            "REAL embedder = {} (dim {})",
+            m.embedder.name(),
+            m.embedder.dim()
+        );
+        let projects = [
+            "the data centre refurbishment",
+            "the network refresh",
+            "the records digitisation service",
+            "the fleet maintenance contract",
+            "the cleaning and security services",
+            "the library furniture supply",
+            "the cloud hosting service",
+            "the printer lease",
+            "the laptop supply",
+            "the training programme",
+        ];
+        let criteria = [
+            "price",
+            "technical merit",
+            "delivery time",
+            "past performance",
+            "after-sales support",
+            "financial standing",
+            "compliance with the specification",
+            "risk",
+        ];
         for i in 0..400 {
             let text = format!(
                 "The evaluation committee scored bid number {i} for {} on {} and {}, then ranked the bidders by total marks and recorded the result in the tender evaluation report.",
                 projects[i % projects.len()], criteria[i % criteria.len()], criteria[(i / 3 + 1) % criteria.len()]);
-            m.import_record_at(Kind::Chunk, &format!("Big/Area/report{i}.docx"), &format!("evaluation {i}"), &text, 1000, None).unwrap();
+            m.import_record_at(
+                Kind::Chunk,
+                &format!("Big/Area/report{i}.docx"),
+                &format!("evaluation {i}"),
+                &text,
+                1000,
+                None,
+            )
+            .unwrap();
         }
         let small = [
             "After the technical evaluation the channel kept a shortlist of three bidders and noted why each one was ranked where it was.",
@@ -5192,23 +8599,63 @@ pub(crate) mod tests {
             "The panel for this channel scored every tender against the published criteria and the winning bid was the lowest compliant offer.",
         ];
         for (i, t) in small.iter().enumerate() {
-            m.import_record_at(Kind::Chunk, &format!("Small/Channel/notes{i}.docx"), &format!("notes {i}"), t, 1000, None).unwrap();
+            m.import_record_at(
+                Kind::Chunk,
+                &format!("Small/Channel/notes{i}.docx"),
+                &format!("notes {i}"),
+                t,
+                1000,
+                None,
+            )
+            .unwrap();
         }
         let q = "how were the tender bids evaluated and ranked";
         let qv = m.embedder.embed(q);
-        let cos: Vec<(String, f32)> = m.vindex.as_ref().unwrap().search(&qv, 4096).unwrap().into_iter().map(|h| (h.uri, h.score)).collect();
-        let top_big = cos.iter().find(|(u, _)| u.contains("/Big/") || u.contains("Big/")).map(|x| x.1);
+        let cos: Vec<(String, f32)> = m
+            .vindex
+            .as_ref()
+            .unwrap()
+            .search(&qv, 4096)
+            .unwrap()
+            .into_iter()
+            .map(|h| (h.uri, h.score))
+            .collect();
+        let top_big = cos
+            .iter()
+            .find(|(u, _)| u.contains("/Big/") || u.contains("Big/"))
+            .map(|x| x.1);
         eprintln!("REAL top cosine among Big = {top_big:?}");
         for (i, _) in small.iter().enumerate() {
-            let c = cos.iter().position(|(u, _)| u.contains(&format!("Small/Channel/notes{i}")));
-            eprintln!("REAL Small notes{i}: cosine {:?} at rank {:?} of {}", c.map(|r| cos[r].1), c, cos.len());
+            let c = cos
+                .iter()
+                .position(|(u, _)| u.contains(&format!("Small/Channel/notes{i}")));
+            eprintln!(
+                "REAL Small notes{i}: cosine {:?} at rank {:?} of {}",
+                c.map(|r| cos[r].1),
+                c,
+                cos.len()
+            );
         }
-        let n_small = |v: &[Entry]| v.iter().filter(|e| e.namespace.starts_with("Small/")).count();
+        let n_small = |v: &[Entry]| {
+            v.iter()
+                .filter(|e| e.namespace.starts_with("Small/"))
+                .count()
+        };
         let whole = m.recall(q, 100).unwrap();
-        eprintln!("REAL recall(limit 100): {} hits, Small={}", whole.len(), n_small(&whole));
+        eprintln!(
+            "REAL recall(limit 100): {} hits, Small={}",
+            whole.len(),
+            n_small(&whole)
+        );
         for area in [false, true] {
-            let scoped = m.recall_in_with(q, 10, &["Small/".to_string()], area).unwrap();
-            eprintln!("REAL recall_in([Small/], 10, area_floor={area}): {} hits, Small={}", scoped.len(), n_small(&scoped));
+            let scoped = m
+                .recall_in_with(q, 10, &["Small/".to_string()], area)
+                .unwrap();
+            eprintln!(
+                "REAL recall_in([Small/], 10, area_floor={area}): {} hits, Small={}",
+                scoped.len(),
+                n_small(&scoped)
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5217,23 +8664,71 @@ pub(crate) mod tests {
     fn recall_in_prefix_is_a_literal_prefix_not_a_pattern() {
         // LIKE metacharacters in a folder name must match themselves only
         let m = LocalMemory::for_test(tmp_store());
-        m.import_record_at(Kind::Chunk, "100%_done/a.docx", "a", "tender evaluation notes", 1000, None).unwrap();
-        m.import_record_at(Kind::Chunk, "100xxdone/b.docx", "b", "tender evaluation notes", 1000, None).unwrap();
-        let hits = m.recall_in("tender evaluation", 10, &["100%_done/".to_string()]).unwrap();
+        m.import_record_at(
+            Kind::Chunk,
+            "100%_done/a.docx",
+            "a",
+            "tender evaluation notes",
+            1000,
+            None,
+        )
+        .unwrap();
+        m.import_record_at(
+            Kind::Chunk,
+            "100xxdone/b.docx",
+            "b",
+            "tender evaluation notes",
+            1000,
+            None,
+        )
+        .unwrap();
+        let hits = m
+            .recall_in("tender evaluation", 10, &["100%_done/".to_string()])
+            .unwrap();
         assert_only(&hits, "100%_done/", 1);
     }
 
     #[test]
     fn recall_in_filters_by_namespace_prefix() {
         let m = LocalMemory::for_test(tmp_store());
-        m.import_record_at(Kind::Chunk, "ProjectAlpha/Plans/renovation.docx", "renovation §1 scope", "The renovation covers the reading room lighting and the archive shelving.", 1000, None).unwrap();
-        m.import_record_at(Kind::Chunk, "ProjectBeta/Budget.xlsx", "budget §1", "The renovation budget lists reading room lighting and shelving.", 1000, None).unwrap();
-        let all = m.recall_in("renovation lighting shelving", 10, &[]).unwrap();
+        m.import_record_at(
+            Kind::Chunk,
+            "ProjectAlpha/Plans/renovation.docx",
+            "renovation §1 scope",
+            "The renovation covers the reading room lighting and the archive shelving.",
+            1000,
+            None,
+        )
+        .unwrap();
+        m.import_record_at(
+            Kind::Chunk,
+            "ProjectBeta/Budget.xlsx",
+            "budget §1",
+            "The renovation budget lists reading room lighting and shelving.",
+            1000,
+            None,
+        )
+        .unwrap();
+        let all = m
+            .recall_in("renovation lighting shelving", 10, &[])
+            .unwrap();
         assert_eq!(all.len(), 2);
-        let scoped = m.recall_in("renovation lighting shelving", 10, &["ProjectAlpha/".to_string()]).unwrap();
+        let scoped = m
+            .recall_in(
+                "renovation lighting shelving",
+                10,
+                &["ProjectAlpha/".to_string()],
+            )
+            .unwrap();
         assert_eq!(scoped.len(), 1);
         assert!(scoped[0].namespace.starts_with("ProjectAlpha/"));
-        let none = m.recall_in("renovation lighting shelving", 10, &["ProjectGamma/".to_string()]).unwrap();
+        let none = m
+            .recall_in(
+                "renovation lighting shelving",
+                10,
+                &["ProjectGamma/".to_string()],
+            )
+            .unwrap();
         assert!(none.is_empty());
     }
 
@@ -5252,18 +8747,36 @@ pub(crate) mod tests {
         marker[7] = 1.0;
         let mut pre = PreEmbedded::default();
         pre.chunks.insert(body.to_string(), vec![marker.clone()]);
-        pre.queries.insert("zpe query".to_string(), m.embedder.embed(body));
+        pre.queries
+            .insert("zpe query".to_string(), m.embedder.embed(body));
         m.set_pre_embedded(pre);
-        let uri = m.remember(body, "resources/notes", None, None, None).unwrap();
-        assert_eq!(m.engine_embed_count(), 0, "the save embedded nothing itself");
+        let uri = m
+            .remember(body, "resources/notes", None, None, None)
+            .unwrap();
+        assert_eq!(
+            m.engine_embed_count(),
+            0,
+            "the save embedded nothing itself"
+        );
         let hits = m.vindex.as_ref().unwrap().search(&marker, 5).unwrap();
-        assert!(hits.iter().any(|h| h.uri == uri && h.score > 0.99), "the pre-embedded vector was stored: {hits:?}");
+        assert!(
+            hits.iter().any(|h| h.uri == uri && h.score > 0.99),
+            "the pre-embedded vector was stored: {hits:?}"
+        );
         let got = m.recall("zpe query", 5).unwrap();
-        assert!(got.iter().any(|e| e.uri == uri), "recall used the pre-embedded query vector");
-        assert_eq!(m.engine_embed_count(), 0, "the recall embedded nothing itself");
+        assert!(
+            got.iter().any(|e| e.uri == uri),
+            "recall used the pre-embedded query vector"
+        );
+        assert_eq!(
+            m.engine_embed_count(),
+            0,
+            "the recall embedded nothing itself"
+        );
         // an unplanned text is embedded by the engine, as before
         m.clear_pre_embedded();
-        m.remember("zpe unplanned note", "resources/notes", None, None, None).unwrap();
+        m.remember("zpe unplanned note", "resources/notes", None, None, None)
+            .unwrap();
         assert_eq!(m.engine_embed_count(), 1);
     }
 
@@ -5274,9 +8787,20 @@ pub(crate) mod tests {
         assert!(check_model_requirement(Some("hash"), false).is_ok());
         assert!(check_model_requirement(None, false).is_ok());
         let e = check_model_requirement(Some("hash"), true).unwrap_err();
-        assert!(format!("{e:#}").contains("placeholder hash embedder"), "{e:#}");
-        assert!(format!("{:#}", check_model_requirement(None, true).unwrap_err()).contains("no embedding model"));
-        for real in ["candle-bge-small", "candle-custom", "fastembed-bge-small", "model2vec"] {
+        assert!(
+            format!("{e:#}").contains("placeholder hash embedder"),
+            "{e:#}"
+        );
+        assert!(
+            format!("{:#}", check_model_requirement(None, true).unwrap_err())
+                .contains("no embedding model")
+        );
+        for real in [
+            "candle-bge-small",
+            "candle-custom",
+            "fastembed-bge-small",
+            "model2vec",
+        ] {
             assert!(check_model_requirement(Some(real), true).is_ok(), "{real}");
         }
     }
@@ -5285,20 +8809,33 @@ pub(crate) mod tests {
     // pre-install the model, and the escape hatch; a build without a model says that instead.
     #[test]
     fn the_model_refusal_names_the_model_the_cache_the_fix_and_the_escape_hatch() {
-        let e = format!("{:#}", check_model_requirement(Some("hash"), true).unwrap_err());
+        let e = format!(
+            "{:#}",
+            check_model_requirement(Some("hash"), true).unwrap_err()
+        );
         let d = crate::embedder::active_embedder_diag();
         match d.model_id {
             Some(m) => {
-                assert!(e.contains(&format!("the embedding model {m} did not load")), "{e}");
+                assert!(
+                    e.contains(&format!("the embedding model {m} did not load")),
+                    "{e}"
+                );
                 let cache = d.cache_dir.expect("a cache dir").display().to_string();
                 assert!(e.contains(&format!("Model cache: {cache} (")), "{e}");
-                assert!(e.contains("`dmem doctor`") && e.contains("README: Offline / air-gapped"), "{e}");
+                assert!(
+                    e.contains("`dmem doctor`") && e.contains("README: Offline / air-gapped"),
+                    "{e}"
+                );
             }
             None => assert!(e.contains("this dmem build has no embedding model"), "{e}"),
         }
         assert!(e.contains("DM_REQUIRE_MODEL is set to 0"), "{e}");
         let e = format!("{:#}", check_model_requirement(None, true).unwrap_err());
-        assert!(e.contains("this dmem build has no embedding model") && e.contains("DM_REQUIRE_MODEL is set to 0"), "{e}");
+        assert!(
+            e.contains("this dmem build has no embedding model")
+                && e.contains("DM_REQUIRE_MODEL is set to 0"),
+            "{e}"
+        );
     }
 
     /// An embedder that answers every text with the same vector.
@@ -5327,9 +8864,18 @@ pub(crate) mod tests {
         let mut ok = vec![0.0; DIM];
         ok[7] = 1.0;
         assert_eq!(probe_embedder(&FixedEmbedder(ok.clone())), Ok(()));
-        assert_eq!(probe_embedder(&crate::embedder::HashEmbedder::new()), Ok(()));
+        assert_eq!(
+            probe_embedder(&crate::embedder::HashEmbedder::new()),
+            Ok(())
+        );
         let wide = probe_embedder(&FixedEmbedder(vec![0.1; 768])).unwrap_err();
-        assert!(wide.starts_with("candle-custom: ") && wide.contains(&format!("as a 768-d vector; dmem needs a non-zero {DIM}-d vector")), "{wide}");
+        assert!(
+            wide.starts_with("candle-custom: ")
+                && wide.contains(&format!(
+                    "as a 768-d vector; dmem needs a non-zero {DIM}-d vector"
+                )),
+            "{wide}"
+        );
         let zero = probe_embedder(&FixedEmbedder(vec![0.0; DIM])).unwrap_err();
         assert!(zero.contains("as a zero vector"), "{zero}");
         ok[3] = f32::NAN;
@@ -5347,8 +8893,15 @@ pub(crate) mod tests {
         std::fs::create_dir_all(vdir.parent().unwrap()).unwrap();
         std::fs::write(&vdir, "not a vector index").unwrap(); // a file where the index dir belongs
         let embedder = crate::embedder::HashEmbedder::new();
-        assert!(open_vector_index(&store, &vdir, &embedder, false, false).unwrap().is_none(), "keyword-only, as before");
-        let Err(e) = open_vector_index(&store, &vdir, &embedder, true, false) else { panic!("the open must fail") };
+        assert!(
+            open_vector_index(&store, &vdir, &embedder, false, false)
+                .unwrap()
+                .is_none(),
+            "keyword-only, as before"
+        );
+        let Err(e) = open_vector_index(&store, &vdir, &embedder, true, false) else {
+            panic!("the open must fail")
+        };
         assert!(e.downcast_ref::<VectorIndexRequired>().is_some(), "{e:#}");
         assert!(format!("{e:#}").contains("DM_REQUIRE_VECTORS"), "{e:#}");
     }
@@ -5359,12 +8912,42 @@ pub(crate) mod tests {
     fn typed_save_bodies_match_their_builders() {
         let m = LocalMemory::for_test(tmp_store());
         let body_of = |uri: String| m.store.get(&uri).unwrap().unwrap().body;
-        assert_eq!(body_of(m.log_decision("t1", "c", "d", "r", "resources/notes", None).unwrap()), decision_body("t1", "c", "d", "r"));
-        assert_eq!(body_of(m.log_lesson("t2", "l", "agent/lessons", None).unwrap()), lesson_body("t2", "l"));
-        assert_eq!(body_of(m.log_incident("t3", "i", "r", "resources/incidents", None).unwrap()), incident_body("t3", "i", "r"));
-        assert_eq!(body_of(m.add_reminder("t4", "x", "agent/reminders", None).unwrap()), reminder_body("t4", "x"));
-        assert_eq!(body_of(m.log_runbook("t5", "s", "resources/runbooks", None).unwrap()), runbook_body("t5", "s"));
-        assert_eq!(body_of(m.log_convention("t6", "r", "resources/conventions", None).unwrap()), convention_body("t6", "r"));
+        assert_eq!(
+            body_of(
+                m.log_decision("t1", "c", "d", "r", "resources/notes", None)
+                    .unwrap()
+            ),
+            decision_body("t1", "c", "d", "r")
+        );
+        assert_eq!(
+            body_of(m.log_lesson("t2", "l", "agent/lessons", None).unwrap()),
+            lesson_body("t2", "l")
+        );
+        assert_eq!(
+            body_of(
+                m.log_incident("t3", "i", "r", "resources/incidents", None)
+                    .unwrap()
+            ),
+            incident_body("t3", "i", "r")
+        );
+        assert_eq!(
+            body_of(m.add_reminder("t4", "x", "agent/reminders", None).unwrap()),
+            reminder_body("t4", "x")
+        );
+        assert_eq!(
+            body_of(
+                m.log_runbook("t5", "s", "resources/runbooks", None)
+                    .unwrap()
+            ),
+            runbook_body("t5", "s")
+        );
+        assert_eq!(
+            body_of(
+                m.log_convention("t6", "r", "resources/conventions", None)
+                    .unwrap()
+            ),
+            convention_body("t6", "r")
+        );
     }
 }
 
@@ -5432,19 +9015,27 @@ mod floor_eval {
     // (query, relevant labels). Empty relevant set = deliberately off-topic (must inject 0).
     fn train() -> Vec<(&'static str, Vec<&'static str>)> {
         vec![
-            ("postgres database ran out of memory and was OOM killed during the migration",
-                vec!["A1", "A2", "A3", "A4", "A5", "A6"]),
-            ("kubernetes ingress failed to renew its TLS certificate",
-                vec!["B1", "B2", "B3", "B4", "B5", "B6"]),
+            (
+                "postgres database ran out of memory and was OOM killed during the migration",
+                vec!["A1", "A2", "A3", "A4", "A5", "A6"],
+            ),
+            (
+                "kubernetes ingress failed to renew its TLS certificate",
+                vec!["B1", "B2", "B3", "B4", "B5", "B6"],
+            ),
             ("the rules and format of test match cricket", vec![]),
         ]
     }
     fn heldout() -> Vec<(&'static str, Vec<&'static str>)> {
         vec![
-            ("Quillmoor Library grant application submission to the arts council",
-                vec!["C1", "C2", "C3", "C4", "C5", "C6"]),
-            ("the production cluster became unresponsive when traffic surged",
-                vec!["VO1", "VO2"]),
+            (
+                "Quillmoor Library grant application submission to the arts council",
+                vec!["C1", "C2", "C3", "C4", "C5", "C6"],
+            ),
+            (
+                "the production cluster became unresponsive when traffic surged",
+                vec!["VO1", "VO2"],
+            ),
             ("lattice gauge theory in quantum chromodynamics", vec![]),
         ]
     }
@@ -5464,7 +9055,11 @@ mod floor_eval {
         let rel_in_pool: usize = q.rel.iter().filter(|u| q.pool.contains(*u)).count();
         let rel_kept = keep.iter().filter(|u| q.rel.contains(*u)).count();
         let junk_kept = keep.len() - rel_kept;
-        let retained = if rel_in_pool == 0 { 1.0 } else { rel_kept as f64 / rel_in_pool as f64 };
+        let retained = if rel_in_pool == 0 {
+            1.0
+        } else {
+            rel_kept as f64 / rel_in_pool as f64
+        };
         (retained, junk_kept, keep.len())
     }
 
@@ -5476,24 +9071,48 @@ mod floor_eval {
         std::env::set_var("DM_DATA_DIR", dir.path());
         let m = LocalMemory::open_tenant("eval").expect("open eval tenant");
         // HIGH-2 guard: a silent HashEmbedder fallback would make every cosine number bogus.
-        assert_ne!(m.embedder.name(), "hash", "calibration needs a real embedder; build --features candle");
-        eprintln!("\nEVAL embedder = {}  (dim {})", m.embedder.name(), m.embedder.dim());
+        assert_ne!(
+            m.embedder.name(),
+            "hash",
+            "calibration needs a real embedder; build --features candle"
+        );
+        eprintln!(
+            "\nEVAL embedder = {}  (dim {})",
+            m.embedder.name(),
+            m.embedder.dim()
+        );
 
         let mut uri_of: HashMap<&str, String> = HashMap::new();
         for (label, text) in corpus() {
-            uri_of.insert(label, m.remember(text, "resources/eval", None, None, None).unwrap());
+            uri_of.insert(
+                label,
+                m.remember(text, "resources/eval", None, None, None)
+                    .unwrap(),
+            );
         }
         let channels = |qs: Vec<(&'static str, Vec<&'static str>)>| -> Vec<QChannels> {
             qs.into_iter()
                 .map(|(q, labels)| {
                     let kw = m.store.recall_scored(q, POOL).unwrap();
                     let qv = m.embedder.embed(q);
-                    let vec: Vec<(String, f32)> =
-                        m.vindex.as_ref().unwrap().search(&qv, POOL).unwrap().into_iter().map(|h| (h.uri, h.score)).collect();
+                    let vec: Vec<(String, f32)> = m
+                        .vindex
+                        .as_ref()
+                        .unwrap()
+                        .search(&qv, POOL)
+                        .unwrap()
+                        .into_iter()
+                        .map(|h| (h.uri, h.score))
+                        .collect();
                     let rel: HashSet<String> = labels.iter().map(|l| uri_of[*l].clone()).collect();
                     let mut pool: HashSet<String> = kw.iter().map(|(e, _)| e.uri.clone()).collect();
                     pool.extend(vec.iter().map(|(u, _)| u.clone()));
-                    QChannels { kw: kw.iter().map(|(e, s)| (e.uri.clone(), *s)).collect(), vec, rel, pool }
+                    QChannels {
+                        kw: kw.iter().map(|(e, s)| (e.uri.clone(), *s)).collect(),
+                        vec,
+                        rel,
+                        pool,
+                    }
                 })
                 .collect()
         };
@@ -5504,19 +9123,38 @@ mod floor_eval {
         let (mut rc, mut jc) = (Vec::new(), Vec::new());
         for q in &train {
             for (u, c) in &q.vec {
-                if q.rel.contains(u) { rc.push(*c) } else { jc.push(*c) }
+                if q.rel.contains(u) {
+                    rc.push(*c)
+                } else {
+                    jc.push(*c)
+                }
             }
         }
         rc.sort_by(|a, b| a.partial_cmp(b).unwrap());
         jc.sort_by(|a, b| b.partial_cmp(a).unwrap());
-        eprintln!("EVAL train cosine: relevant min={:.3} (all={:?})", rc.first().copied().unwrap_or(0.0),
-            rc.iter().map(|x| format!("{x:.2}")).collect::<Vec<_>>());
-        eprintln!("EVAL train cosine: junk top5={:?}", jc.iter().take(5).map(|x| format!("{x:.2}")).collect::<Vec<_>>());
+        eprintln!(
+            "EVAL train cosine: relevant min={:.3} (all={:?})",
+            rc.first().copied().unwrap_or(0.0),
+            rc.iter().map(|x| format!("{x:.2}")).collect::<Vec<_>>()
+        );
+        eprintln!(
+            "EVAL train cosine: junk top5={:?}",
+            jc.iter()
+                .take(5)
+                .map(|x| format!("{x:.2}"))
+                .collect::<Vec<_>>()
+        );
         // off-topic queries set the leak threshold: their top cosine is the bar abs_cosine must clear
         for q in train.iter().filter(|q| q.rel.is_empty()) {
             let mut tops: Vec<f32> = q.vec.iter().map(|(_, c)| *c).collect();
             tops.sort_by(|a, b| b.partial_cmp(a).unwrap());
-            eprintln!("EVAL off-topic top5 cosine={:?}", tops.iter().take(5).map(|x| format!("{x:.2}")).collect::<Vec<_>>());
+            eprintln!(
+                "EVAL off-topic top5 cosine={:?}",
+                tops.iter()
+                    .take(5)
+                    .map(|x| format!("{x:.2}"))
+                    .collect::<Vec<_>>()
+            );
         }
 
         // Sweep (abs_cosine, rel_ratio). PRIORITY: off-topic-injects-zero is the hard guarantee
@@ -5528,13 +9166,26 @@ mod floor_eval {
             let ac = ac_i as f64 / 100.0;
             for rr_i in (20..=70).step_by(5) {
                 let rr = rr_i as f64 / 100.0;
-                let f = config::RecallFloor { enabled: true, abs_cosine: ac, abs_keyword: 0.0, rel_ratio: rr };
+                let f = config::RecallFloor {
+                    enabled: true,
+                    abs_cosine: ac,
+                    abs_keyword: 0.0,
+                    rel_ratio: rr,
+                };
                 let (mut ret_sum, mut ret_n, mut junk, mut leak) = (0.0, 0, 0usize, 0usize);
                 for q in &train {
                     let (ret, jk, tot) = eval_query(q, &f);
-                    if q.rel.is_empty() { leak += tot } else { ret_sum += ret; ret_n += 1; junk += jk; }
+                    if q.rel.is_empty() {
+                        leak += tot
+                    } else {
+                        ret_sum += ret;
+                        ret_n += 1;
+                        junk += jk;
+                    }
                 }
-                if leak != 0 { continue; }
+                if leak != 0 {
+                    continue;
+                }
                 let retained = ret_sum / ret_n as f64;
                 let better = match best {
                     None => true,
@@ -5544,11 +9195,19 @@ mod floor_eval {
                             || ((retained - bret).abs() < 1e-9 && junk == bj && ac < bac)
                     }
                 };
-                if better { best = Some((ac, rr, retained, junk)); }
+                if better {
+                    best = Some((ac, rr, retained, junk));
+                }
             }
         }
-        let (ac, rr, ret, _j) = best.expect("no abs_cosine achieved zero off-topic leak (off-topic top cosine too high)");
-        let chosen = config::RecallFloor { enabled: true, abs_cosine: ac, abs_keyword: 0.0, rel_ratio: rr };
+        let (ac, rr, ret, _j) = best
+            .expect("no abs_cosine achieved zero off-topic leak (off-topic top cosine too high)");
+        let chosen = config::RecallFloor {
+            enabled: true,
+            abs_cosine: ac,
+            abs_keyword: 0.0,
+            rel_ratio: rr,
+        };
         eprintln!("EVAL RECOMMEND  abs_cosine={ac:.2}  rel_ratio={rr:.2}  abs_keyword=0.0  (train recall-retained={ret:.2})");
 
         let _ = chosen; // the sweep RECOMMEND is informational; we ship + validate DEFAULTS below.
@@ -5557,18 +9216,45 @@ mod floor_eval {
         // HARD guarantees: off-topic injects ZERO; named-entity cluster recall stays high; the
         // zero-keyword-overlap paraphrase still survives the cosine floor (semantic recall).
         let ship = config::RecallFloor::DEFAULTS;
-        eprintln!("EVAL held-out @ SHIPPED defaults (abs_cosine={:.2} rel_ratio={:.2}):", ship.abs_cosine, ship.rel_ratio);
+        eprintln!(
+            "EVAL held-out @ SHIPPED defaults (abs_cosine={:.2} rel_ratio={:.2}):",
+            ship.abs_cosine, ship.rel_ratio
+        );
         for (q, labels) in heldout() {
-            let qc = held.iter().find(|c| c.rel == labels.iter().map(|l| uri_of[*l].clone()).collect::<HashSet<_>>()).unwrap();
+            let qc = held
+                .iter()
+                .find(|c| {
+                    c.rel
+                        == labels
+                            .iter()
+                            .map(|l| uri_of[*l].clone())
+                            .collect::<HashSet<_>>()
+                })
+                .unwrap();
             let (ret, jk, tot) = eval_query(qc, &ship);
-            let kind = if labels.is_empty() { "off-topic" } else if labels.iter().all(|l| l.starts_with("VO")) { "vector-only" } else { "cluster" };
+            let kind = if labels.is_empty() {
+                "off-topic"
+            } else if labels.iter().all(|l| l.starts_with("VO")) {
+                "vector-only"
+            } else {
+                "cluster"
+            };
             eprintln!("  [{kind}] q={q:?}  retained={ret:.2} survivors={tot} junk={jk}");
             if labels.is_empty() {
-                assert_eq!(tot, 0, "off-topic must inject zero at shipped defaults, got {tot}");
+                assert_eq!(
+                    tot, 0,
+                    "off-topic must inject zero at shipped defaults, got {tot}"
+                );
             } else if kind == "cluster" {
-                assert!(ret >= 0.8, "named-entity cluster recall fell to {ret:.2} at shipped defaults");
+                assert!(
+                    ret >= 0.8,
+                    "named-entity cluster recall fell to {ret:.2} at shipped defaults"
+                );
             } else if kind == "vector-only" {
-                assert!(ret > 0.0, "shipped cosine floor must keep >=1 zero-keyword-overlap paraphrase");
+                assert!(
+                    ret > 0.0,
+                    "shipped cosine floor must keep >=1 zero-keyword-overlap paraphrase"
+                );
             }
         }
         let _ = std::fs::remove_dir_all(&dir);

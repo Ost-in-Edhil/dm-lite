@@ -64,10 +64,8 @@ stages: [check, test, supply-chain]
 
 fmt:
   stage: check
-  # shortcut: informational. The tree was never rustfmt'd (about 1500 diff hunks, mostly server.rs,
-  # tools.rs, sqlite.rs); one whole-tree `cargo fmt` commit, right after a release merge so no
-  # open branch is hurt, then this job becomes blocking (remove allow_failure).
-  allow_failure: true
+  # Blocking since the whole-tree format (#20). src/iam.rs, src/upgrade.rs, src/tls.rs and
+  # src/clientcert.rs are skipped with #[rustfmt::skip] in src/lib.rs until a real change touches them.
   cache: []
   script:
     - rustup component add rustfmt

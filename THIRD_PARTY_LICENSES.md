@@ -454,7 +454,7 @@ Used by: deranged 0.5.8
 
 ### Apache License 2.0 (`Apache-2.0`)
 
-Used by: dm-lite 0.5.8, encode_unicode 1.0.0, encoding_rs 0.8.35, static_assertions 1.1.0, utf8_iter 1.0.4, zeroize 1.9.0
+Used by: dm-lite 0.5.11, encode_unicode 1.0.0, encoding_rs 0.8.35, static_assertions 1.1.0, utf8_iter 1.0.4, zeroize 1.9.0
 
 ~~~~~~~~text
 
@@ -6664,7 +6664,7 @@ limitations under the License.
 
 ### Apache License 2.0 (`Apache-2.0`)
 
-Used by: zvec-sys 0.5.0, zvec 0.5.0, anyhow 1.0.104, asn1-rs-impl 0.2.0, async-trait 0.1.89, aws-lc-sys 0.45.0, candle-nn 0.8.4, candle-transformers 0.8.4, dary_heap 0.3.9, dirs-sys 0.4.1, dirs-sys 0.5.0, dirs 5.0.1, dirs 6.0.0, half 2.7.1, ident_case 1.0.1, itoa 1.0.18, libc 0.2.186, miniz_oxide 0.8.9, monostate-impl 0.1.18, monostate 0.1.18, num-conv 0.2.2, num_enum 0.7.6, num_enum_derive 0.7.6, paste 1.0.15, pin-project-lite 0.2.17, portable-atomic 1.13.1, proc-macro2 1.0.106, quote 1.0.45, rand 0.9.4, rand_chacha 0.9.0, rcgen 0.13.2, rustversion 1.0.22, ryu 1.0.23, semver 1.0.28, seq-macro 0.3.6, serde 1.0.228, serde_core 1.0.228, serde_derive 1.0.228, serde_json 1.0.150, serde_path_to_error 0.1.20, serde_urlencoded 0.7.1, syn 2.0.118, syn 3.0.10, sync_wrapper 1.0.2, thiserror-impl 1.0.69, thiserror-impl 2.0.21, thiserror 1.0.69, thiserror 2.0.21, time-core 0.1.9, time-macros 0.2.29, time 0.3.49, ug 0.1.0, unicode-ident 1.0.24, utf8parse 0.2.2, yasna 0.5.2
+Used by: zvec-sys 0.5.0, zvec 0.5.0, anyhow 1.0.104, asn1-rs-impl 0.2.0, async-trait 0.1.89, aws-lc-sys 0.45.0, candle-nn 0.8.4, candle-transformers 0.8.4, dary_heap 0.3.9, dirs-sys 0.4.1, dirs-sys 0.5.0, dirs 5.0.1, dirs 6.0.0, half 2.7.1, ident_case 1.0.1, itoa 1.0.18, libc 0.2.186, miniz_oxide 0.8.9, monostate-impl 0.1.18, monostate 0.1.18, num-conv 0.2.2, num_enum 0.7.6, num_enum_derive 0.7.6, paste 1.0.15, pin-project-lite 0.2.19, portable-atomic 1.13.1, proc-macro2 1.0.106, quote 1.0.45, rand 0.9.4, rand_chacha 0.9.0, rcgen 0.13.2, rustversion 1.0.22, ryu 1.0.23, semver 1.0.28, seq-macro 0.3.6, serde 1.0.228, serde_core 1.0.228, serde_derive 1.0.228, serde_json 1.0.157, serde_path_to_error 0.1.20, serde_urlencoded 0.7.1, syn 2.0.118, syn 3.0.10, sync_wrapper 1.0.2, thiserror-impl 1.0.69, thiserror-impl 2.0.21, thiserror 1.0.69, thiserror 2.0.21, time-core 0.1.9, time-macros 0.2.29, time 0.3.49, ug 0.1.0, unicode-ident 1.0.24, utf8parse 0.2.2, yasna 0.5.2
 
 ~~~~~~~~text
 Apache License

@@ -72,32 +72,51 @@ impl std::error::Error for Refused {}
 /// anything else, so a refused upgrade makes no request and writes no file.
 pub fn check() -> Result<(), Refused> {
     let env = std::env::var_os(ENV).and_then(|v| v.into_string().ok());
-    decide(std::env::current_exe(), env.as_deref(), &|p| std::fs::symlink_metadata(p).map(|_| ()))
+    decide(std::env::current_exe(), env.as_deref(), &|p| {
+        std::fs::symlink_metadata(p).map(|_| ())
+    })
 }
 
 /// The decision, with its three inputs passed in. `exe` is what `std::env::current_exe` gave,
 /// `env` the value of [`ENV`] and `probe` the look for a file: `Ok` when something is there
 /// (also a symlink that points nowhere), an error of kind `NotFound` when nothing is.
-pub fn decide(exe: io::Result<PathBuf>, env: Option<&str>, probe: &dyn Fn(&Path) -> io::Result<()>) -> Result<(), Refused> {
+pub fn decide(
+    exe: io::Result<PathBuf>,
+    env: Option<&str>,
+    probe: &dyn Fn(&Path) -> io::Result<()>,
+) -> Result<(), Refused> {
     if env.is_some_and(env_says_managed) {
         return Err(Refused::Managed(format!("{ENV} is set")));
     }
-    let exe = exe.map_err(|e| Refused::Unknown(format!("cannot find the path of this program: {e}")))?;
+    let exe =
+        exe.map_err(|e| Refused::Unknown(format!("cannot find the path of this program: {e}")))?;
     // The directory of the real file: a symlink to `dmem` elsewhere must not hide the marker,
     // and a marker beside a symlink is not the installer's.
-    let real = std::fs::canonicalize(&exe).map_err(|e| Refused::Unknown(format!("cannot resolve {}: {e}", exe.display())))?;
-    let dir = real.parent().ok_or_else(|| Refused::Unknown(format!("{} has no directory", real.display())))?;
+    let real = std::fs::canonicalize(&exe)
+        .map_err(|e| Refused::Unknown(format!("cannot resolve {}: {e}", exe.display())))?;
+    let dir = real
+        .parent()
+        .ok_or_else(|| Refused::Unknown(format!("{} has no directory", real.display())))?;
     let marker = dir.join(MARKER);
     match probe(&marker) {
-        Ok(()) => Err(Refused::Managed(format!("{MARKER} is in {}", dir.display()))),
+        Ok(()) => Err(Refused::Managed(format!(
+            "{MARKER} is in {}",
+            dir.display()
+        ))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(Refused::Unknown(format!("cannot look for {}: {e}", marker.display()))),
+        Err(e) => Err(Refused::Unknown(format!(
+            "cannot look for {}: {e}",
+            marker.display()
+        ))),
     }
 }
 
 /// The spellings of "yes" that [`ENV`] accepts, as the hub's `DAIMON_HUB_MANAGED` does.
 fn env_says_managed(value: &str) -> bool {
-    matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
 }
 
 #[cfg(test)]
@@ -133,7 +152,10 @@ mod tests {
                 use std::os::unix::fs::PermissionsExt;
                 if let Ok(rd) = std::fs::read_dir(&self.0) {
                     for e in rd.flatten() {
-                        let _ = std::fs::set_permissions(e.path(), std::fs::Permissions::from_mode(0o755));
+                        let _ = std::fs::set_permissions(
+                            e.path(),
+                            std::fs::Permissions::from_mode(0o755),
+                        );
                     }
                 }
             }
@@ -187,7 +209,9 @@ mod tests {
     fn the_variable_refuses_in_every_accepted_spelling() {
         let s = Scratch::new();
         let exe = install(&s, "plain");
-        for v in ["1", "true", "TRUE", "True", "yes", "YES", "on", "On", " 1 ", "\ttrue\n", "  yes"] {
+        for v in [
+            "1", "true", "TRUE", "True", "yes", "YES", "on", "On", " 1 ", "\ttrue\n", "  yes",
+        ] {
             let err = run(&exe, Some(v)).unwrap_err();
             assert!(matches!(err, Refused::Managed(_)), "{v:?}: {err:?}");
             assert!(err.to_string().contains(ENV), "{v:?}: {err}");
@@ -198,7 +222,20 @@ mod tests {
     fn other_values_of_the_variable_do_not_fence() {
         let s = Scratch::new();
         let exe = install(&s, "plain");
-        for v in ["", " ", "0", "false", "no", "off", "2", "enabled", "y", "t", "truee", "yes please"] {
+        for v in [
+            "",
+            " ",
+            "0",
+            "false",
+            "no",
+            "off",
+            "2",
+            "enabled",
+            "y",
+            "t",
+            "truee",
+            "yes please",
+        ] {
             assert_eq!(run(&exe, Some(v)), Ok(()), "{v:?}");
         }
     }
@@ -207,7 +244,10 @@ mod tests {
     fn the_variable_alone_decides_without_looking_at_the_file_system() {
         // the program's own path is not even needed
         let broken = io::Error::other("no path");
-        assert!(matches!(decide(Err(broken), Some("1"), &|_| panic!("probed")), Err(Refused::Managed(_))));
+        assert!(matches!(
+            decide(Err(broken), Some("1"), &|_| panic!("probed")),
+            Err(Refused::Managed(_))
+        ));
     }
 
     #[test]
@@ -264,7 +304,12 @@ mod tests {
         let err = run(&gone, None).unwrap_err();
         assert!(matches!(err, Refused::Unknown(_)), "{err:?}");
         // a bare name has no directory to look in and does not resolve either
-        let err = decide(Ok(PathBuf::from("dmem-not-in-the-working-directory")), None, &real_probe).unwrap_err();
+        let err = decide(
+            Ok(PathBuf::from("dmem-not-in-the-working-directory")),
+            None,
+            &real_probe,
+        )
+        .unwrap_err();
         assert!(matches!(err, Refused::Unknown(_)), "{err:?}");
     }
 
@@ -272,13 +317,27 @@ mod tests {
     fn a_marker_lookup_that_fails_other_than_not_found_refuses() {
         let s = Scratch::new();
         let exe = install(&s, "plain");
-        for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::Other, io::ErrorKind::InvalidData, io::ErrorKind::TimedOut] {
-            let err = decide(Ok(exe.clone()), None, &|_| Err(io::Error::new(kind, "lookup failed"))).unwrap_err();
+        for kind in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::Other,
+            io::ErrorKind::InvalidData,
+            io::ErrorKind::TimedOut,
+        ] {
+            let err = decide(Ok(exe.clone()), None, &|_| {
+                Err(io::Error::new(kind, "lookup failed"))
+            })
+            .unwrap_err();
             assert!(matches!(err, Refused::Unknown(_)), "{kind:?}: {err:?}");
             assert!(err.to_string().contains("lookup failed"), "{err}");
         }
         // only "not found" means "no marker"
-        assert_eq!(decide(Ok(exe), None, &|_| Err(io::Error::new(io::ErrorKind::NotFound, "gone"))), Ok(()));
+        assert_eq!(
+            decide(Ok(exe), None, &|_| Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "gone"
+            ))),
+            Ok(())
+        );
     }
 
     #[test]
@@ -303,8 +362,12 @@ mod tests {
 
     #[test]
     fn the_refusals_say_what_to_run_instead() {
-        assert!(Refused::Managed("x".into()).to_string().contains("`daimon-expert upgrade`"));
-        assert!(Refused::Unknown("x".into()).to_string().contains("`daimon-expert upgrade`"));
+        assert!(Refused::Managed("x".into())
+            .to_string()
+            .contains("`daimon-expert upgrade`"));
+        assert!(Refused::Unknown("x".into())
+            .to_string()
+            .contains("`daimon-expert upgrade`"));
         assert_eq!(EXIT_REFUSED, 3);
     }
 
@@ -312,11 +375,24 @@ mod tests {
     #[test]
     fn the_page_for_installer_authors_names_what_the_code_checks() {
         let page = include_str!("../docs/managed-install.md");
-        for needle in [MARKER, ENV, "daimon-expert upgrade", "exit status 3", "beside the real binary", "root-owned"] {
-            assert!(page.contains(needle), "docs/managed-install.md does not mention {needle:?}");
+        for needle in [
+            MARKER,
+            ENV,
+            "daimon-expert upgrade",
+            "exit status 3",
+            "beside the real binary",
+            "root-owned",
+        ] {
+            assert!(
+                page.contains(needle),
+                "docs/managed-install.md does not mention {needle:?}"
+            );
         }
         for spelling in ["`1`", "`true`", "`yes`", "`on`"] {
-            assert!(page.contains(spelling), "docs/managed-install.md does not list {spelling}");
+            assert!(
+                page.contains(spelling),
+                "docs/managed-install.md does not list {spelling}"
+            );
         }
     }
 }

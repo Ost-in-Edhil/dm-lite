@@ -16,12 +16,22 @@ mod testutil;
 const TPL_FILES: &[(&str, &str)] = &[
     ("README.md", include_str!("../templates/README.md")),
     ("persona.md", include_str!("../templates/persona.md")),
-    ("save-discipline.md", include_str!("../templates/save-discipline.md")),
-    ("behavioral-discipline.md", include_str!("../templates/behavioral-discipline.md")),
+    (
+        "save-discipline.md",
+        include_str!("../templates/save-discipline.md"),
+    ),
+    (
+        "behavioral-discipline.md",
+        include_str!("../templates/behavioral-discipline.md"),
+    ),
 ];
 
 #[derive(Parser)]
-#[command(name = "dmem", version, about = "daimon-memory v2: typed memory with hybrid recall; client/server in one binary")]
+#[command(
+    name = "dmem",
+    version,
+    about = "daimon-memory v2: typed memory with hybrid recall; client/server in one binary"
+)]
 struct Cli {
     /// Point at a remote server URL for this invocation (overrides DM_ENDPOINT and the [server]
     /// config; the token still comes from DM_TOKEN or the config). For CI and scripted ops.
@@ -181,9 +191,7 @@ enum Cmd {
         limit: usize,
     },
     /// Retract a record by uri: drop it from recall, keep its history.
-    Forget {
-        uri: String,
-    },
+    Forget { uri: String },
     /// Erase at rest every record under a namespace (and everything below it): every version,
     /// its full-text entry, vectors and edges. Nothing is kept, not even history. Needs a
     /// full-tenant identity.
@@ -208,8 +216,19 @@ enum Cmd {
         rel: String,
     },
     /// Show the edges touching a record (its graph connections).
-    Links {
-        uri: String,
+    Links { uri: String },
+    /// Read-only check of the store: links that did not derive, records one newer record may replace,
+    /// records nobody recalls, empty bodies and the size of the session-start block. Reports; never writes.
+    Lint {
+        /// Print the whole report as JSON.
+        #[arg(long)]
+        json: bool,
+        /// A record not recalled for this many days counts as unused.
+        #[arg(long, default_value_t = 180)]
+        stale_days: i64,
+        /// Word overlap (0.3 to 1.0) from which two records of one kind and scope are listed as a pair.
+        #[arg(long, default_value_t = 0.8)]
+        similar: f64,
     },
     /// Show the records reachable from a uri within N hops (its graph neighborhood).
     Neighbors {
@@ -219,7 +238,7 @@ enum Cmd {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
-    /// Rebuild edges from the [[name]] references in every record body (batch).
+    /// Repair: re-derive the link edges from the [[name]] references in every record body. Saves already derive their own links.
     ReindexLinks,
     /// Deterministic graph pass: link records to the entities they mention in plain text
     /// (word-boundary, exact case). Adds `mentions` edges, distinct from curated `links`.
@@ -356,6 +375,10 @@ enum Cmd {
         /// the client passes hostname verification.
         #[arg(long = "tls-san")]
         tls_san: Vec<String>,
+        /// requests per minute allowed to each token (and to each unauthenticated socket IP at 60);
+        /// 0 turns limiting off. Overrides DM_RATE_PER_MIN.
+        #[arg(long = "rate-per-min")]
+        rate_per_min: Option<u32>,
     },
     /// Manage the local `dmem serve` daemon as an OS service (launchd/systemd). Needs --features server.
     #[cfg(feature = "server")]
@@ -449,6 +472,9 @@ enum AdminCmd {
         /// With --adapter and no --scope-read: an uncapped adapter (any scope the request names).
         #[arg(long = "adapter-uncapped")]
         adapter_uncapped: bool,
+        /// With --scope-read: the token's reads drop the global scope '' (only its own scopes show).
+        #[arg(long = "no-global")]
+        no_global: bool,
     },
     /// List tenants and live token counts.
     List,
@@ -480,7 +506,8 @@ enum TemplateCmd {
 #[derive(Subcommand)]
 #[command(rename_all = "snake_case")]
 enum SkillsCmd {
-    /// Import each <dir>/<name>/SKILL.md as a skill record (idempotent upsert).
+    /// Import each <dir>/<name>/SKILL.md as a skill record (idempotent upsert). With a [server] block the
+    /// root admin token is needed (DM_TOKEN or [server].token); a tenant token is refused.
     Import { dir: String },
     /// Materialize skill records to ~/.claude/skills/<name>/SKILL.md (overwrite).
     Sync,
@@ -524,7 +551,10 @@ fn print_explain(ex: &tools::RecallExplain) {
         ex.keyword_hits,
         ex.vector_hits
     );
-    println!("{:>5}  {:<18} {:<18} {:<8} title", "final", "keyword rank/-bm25", "vector rank/cosine", "state");
+    println!(
+        "{:>5}  {:<18} {:<18} {:<8} title",
+        "final", "keyword rank/-bm25", "vector rank/cosine", "state"
+    );
     for h in &ex.hits {
         let kw = match (h.kw_rank, h.kw_score) {
             (Some(r), Some(s)) => format!("{r}/{s:.3}"),
@@ -536,9 +566,17 @@ fn print_explain(ex: &tools::RecallExplain) {
             _ => "-".to_string(),
         };
         let fin = h.final_rank.map_or("-".to_string(), |r| r.to_string());
-        let state = if h.final_rank.is_some() { "kept" } else { "dropped" };
+        let state = if h.final_rank.is_some() {
+            "kept"
+        } else {
+            "dropped"
+        };
         let title: String = h.title.chars().take(60).collect();
-        let reason = if h.drop_reason.is_empty() { String::new() } else { format!("  [{}]", h.drop_reason) };
+        let reason = if h.drop_reason.is_empty() {
+            String::new()
+        } else {
+            format!("  [{}]", h.drop_reason)
+        };
         println!("{fin:>5}  {kw:<18} {vec:<18} {state:<8} {title}{reason}");
     }
 }
@@ -571,42 +609,97 @@ fn run() -> Result<()> {
         // Warn (not fail) when no token will resolve: requests would be unauthenticated (a visible
         // 401, not silent), but for CI/scripted ops this catches the missing DM_TOKEN early.
         #[cfg(feature = "client")]
-        if config::server_link().map(|l| l.token.is_empty()).unwrap_or(false) {
+        if config::server_link()
+            .map(|l| l.token.is_empty())
+            .unwrap_or(false)
+        {
             eprintln!("dmem: --endpoint set but no token resolved (set DM_TOKEN or a [server].token); requests will be unauthenticated");
         }
     }
     match cli.cmd {
         #[cfg(feature = "wizard")]
         Cmd::Setup => setup::run(),
-        Cmd::Bootstrap { devin, claude, codex, hermes, opencode, grok, workbuddy, claude_desktop, cowork, all, remove } => {
-            bootstrap::run_mode(devin || all, claude || all, codex || all, hermes || all, opencode || all, grok || all, workbuddy || all, claude_desktop || all, cowork || all, remove)
-        }
+        Cmd::Bootstrap {
+            devin,
+            claude,
+            codex,
+            hermes,
+            opencode,
+            grok,
+            workbuddy,
+            claude_desktop,
+            cowork,
+            all,
+            remove,
+        } => bootstrap::run_mode(
+            devin || all,
+            claude || all,
+            codex || all,
+            hermes || all,
+            opencode || all,
+            grok || all,
+            workbuddy || all,
+            claude_desktop || all,
+            cowork || all,
+            remove,
+        ),
         Cmd::Hook { event, hermes, raw } => match event {
             HookCmd::SessionStart => hooks::session_start(hermes, raw),
             HookCmd::UserPromptSubmit { prompt } => {
-                let arg = if prompt.is_empty() { None } else { Some(prompt.join(" ")) };
+                let arg = if prompt.is_empty() {
+                    None
+                } else {
+                    Some(prompt.join(" "))
+                };
                 hooks::user_prompt_submit(arg, hermes, raw)
             }
             HookCmd::SessionEnd => hooks::session_end(raw),
             HookCmd::PreToolUse => hooks::pre_tool_use(raw),
         },
-        Cmd::LogDecision { title, context, decision, rationale, namespace } => {
-            let uri = Memory::open_in_project()?.log_decision(&title, &context, &decision, &rationale, &namespace)?;
+        Cmd::LogDecision {
+            title,
+            context,
+            decision,
+            rationale,
+            namespace,
+        } => {
+            let uri = Memory::open_in_project()?
+                .log_decision(&title, &context, &decision, &rationale, &namespace)?;
             println!("stored {}", uri);
             Ok(())
         }
-        Cmd::LogLesson { title, lesson, namespace } => {
+        Cmd::LogLesson {
+            title,
+            lesson,
+            namespace,
+        } => {
             let uri = Memory::open_in_project()?.log_lesson(&title, &lesson, &namespace)?;
             println!("stored {}", uri);
             Ok(())
         }
-        Cmd::LogIncident { title, impact, resolution, namespace } => {
-            let uri = Memory::open_in_project()?.log_incident(&title, &impact, &resolution, &namespace)?;
+        Cmd::LogIncident {
+            title,
+            impact,
+            resolution,
+            namespace,
+        } => {
+            let uri = Memory::open_in_project()?.log_incident(
+                &title,
+                &impact,
+                &resolution,
+                &namespace,
+            )?;
             println!("stored {}", uri);
             Ok(())
         }
-        Cmd::Remember { text, namespace, valid_from, valid_to } => {
-            let uri = Memory::open_in_project()?.remember(&text, &namespace, valid_from, valid_to)?;
+        Cmd::Remember {
+            text,
+            namespace,
+            valid_from,
+            valid_to,
+        } => {
+            let uri =
+                Memory::open_in_project()?.remember(&text, &namespace, valid_from, valid_to)?;
             println!("stored {}", uri);
             Ok(())
         }
@@ -615,11 +708,25 @@ fn run() -> Result<()> {
             if n == 0 {
                 println!("nothing to invalidate for {}", uri);
             } else {
-                println!("invalidated {} ({} segment{} ended at {})", uri, n, if n == 1 { "" } else { "s" }, valid_to);
+                println!(
+                    "invalidated {} ({} segment{} ended at {})",
+                    uri,
+                    n,
+                    if n == 1 { "" } else { "s" },
+                    valid_to
+                );
             }
             Ok(())
         }
-        Cmd::Recall { query, limit, as_of, valid_at, expand, full, explain } => {
+        Cmd::Recall {
+            query,
+            limit,
+            as_of,
+            valid_at,
+            expand,
+            full,
+            explain,
+        } => {
             let q = query.join(" ");
             let m = Memory::open_in_project()?;
             if explain {
@@ -630,11 +737,19 @@ fn run() -> Result<()> {
                 let now = entry::now_ms();
                 let sys = as_of.unwrap_or(now);
                 let val = valid_at.or(as_of).unwrap_or(now);
-                tools::RecallGraph { seeds: m.recall_as_of(&q, limit, sys, val)?, riders: Vec::new(), links: Vec::new() }
+                tools::RecallGraph {
+                    seeds: m.recall_as_of(&q, limit, sys, val)?,
+                    riders: Vec::new(),
+                    links: Vec::new(),
+                }
             } else if expand > 0 {
                 m.recall_expanded_graph(&q, limit, expand)?
             } else {
-                tools::RecallGraph { seeds: m.recall(&q, limit)?, riders: Vec::new(), links: Vec::new() }
+                tools::RecallGraph {
+                    seeds: m.recall(&q, limit)?,
+                    riders: Vec::new(),
+                    links: Vec::new(),
+                }
             };
             if graph.seeds.is_empty() && graph.riders.is_empty() {
                 println!("(no matches for '{}')", q);
@@ -647,7 +762,12 @@ fn run() -> Result<()> {
                 }
                 for r in &graph.riders {
                     if r.via.is_empty() {
-                        println!("- ({}, linked) {}  [{}]", r.entry.kind.as_str(), r.entry.title, r.entry.uri);
+                        println!(
+                            "- ({}, linked) {}  [{}]",
+                            r.entry.kind.as_str(),
+                            r.entry.title,
+                            r.entry.uri
+                        );
                     } else {
                         println!(
                             "- ({}, linked, hop {}, score {:.2}, via {}) {}  [{}]",
@@ -683,6 +803,24 @@ fn run() -> Result<()> {
             }
             Ok(())
         }
+        Cmd::Lint {
+            json,
+            stale_days,
+            similar,
+        } => {
+            let opts = lint::LintOpts {
+                stale_days: stale_days.clamp(1, 36_500),
+                similar: similar.clamp(0.3, 1.0),
+                now_ms: entry::now_ms(),
+            };
+            let r = Memory::open()?.lint(&opts)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&r)?);
+            } else {
+                print!("{}", lint::render(&r));
+            }
+            Ok(())
+        }
         Cmd::Links { uri } => {
             let edges = Memory::open()?.edges_of(&uri)?;
             if edges.is_empty() {
@@ -701,7 +839,12 @@ fn run() -> Result<()> {
         Cmd::Neighbors { uri, depth, limit } => {
             let uris = Memory::open()?.neighbors(&[uri.clone()], depth, limit)?;
             if uris.is_empty() {
-                println!("(no neighbors for {} within {} hop{})", uri, depth, if depth == 1 { "" } else { "s" });
+                println!(
+                    "(no neighbors for {} within {} hop{})",
+                    uri,
+                    depth,
+                    if depth == 1 { "" } else { "s" }
+                );
             } else {
                 for u in uris {
                     println!("- {}", u);
@@ -723,7 +866,10 @@ fn run() -> Result<()> {
         Cmd::ReindexMentions { dry_run } => {
             let (found, added) = Memory::open()?.reindex_mentions(dry_run)?;
             let verb = if dry_run { "would add" } else { "added" };
-            println!("mention pairs: {found}; {verb} {added} new `mentions` edge{}", if added == 1 { "" } else { "s" });
+            println!(
+                "mention pairs: {found}; {verb} {added} new `mentions` edge{}",
+                if added == 1 { "" } else { "s" }
+            );
             Ok(())
         }
         Cmd::ReindexEmbeddings => {
@@ -742,13 +888,22 @@ fn run() -> Result<()> {
                 Ok(())
             }
         }
-        Cmd::Entity { kind, name, attr, desc, namespace } => {
+        Cmd::Entity {
+            kind,
+            name,
+            attr,
+            desc,
+            namespace,
+        } => {
             let k = entry::Kind::from_str(&kind).filter(|k| k.is_entity()).ok_or_else(|| {
                 anyhow::anyhow!("not an entity kind: '{kind}' (use org/engagement/product/solution_stack/person/framework/site)")
             })?;
             let attrs: Vec<(String, String)> = attr
                 .iter()
-                .filter_map(|a| a.split_once('=').map(|(k, v)| (k.trim().to_string(), v.trim().to_string())))
+                .filter_map(|a| {
+                    a.split_once('=')
+                        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+                })
                 .collect();
             let body = tools::entity_body(k, &name, &attrs, &desc);
             let uri = Memory::open()?.import_record(k, &namespace, &name, &body)?;
@@ -767,35 +922,62 @@ fn run() -> Result<()> {
                 println!("(no record for '{}')", uri);
             } else {
                 for (i, e) in versions.iter().enumerate() {
-                    let sys_to = e.system_to_ms.map(|t| t.to_string()).unwrap_or_else(|| "current".into());
-                    let val_to = e.valid_to_ms.map(|t| t.to_string()).unwrap_or_else(|| "open".into());
+                    let sys_to = e
+                        .system_to_ms
+                        .map(|t| t.to_string())
+                        .unwrap_or_else(|| "current".into());
+                    let val_to = e
+                        .valid_to_ms
+                        .map(|t| t.to_string())
+                        .unwrap_or_else(|| "open".into());
                     println!(
                         "- [v{}] ({}) {}  sys[{}..{}] valid[{}..{}]",
-                        versions.len() - i, e.kind.as_str(), e.title,
-                        e.system_from_ms, sys_to, e.valid_from_ms, val_to
+                        versions.len() - i,
+                        e.kind.as_str(),
+                        e.title,
+                        e.system_from_ms,
+                        sys_to,
+                        e.valid_from_ms,
+                        val_to
                     );
                 }
             }
             Ok(())
         }
-        Cmd::AddReminder { title, text, namespace } => {
+        Cmd::AddReminder {
+            title,
+            text,
+            namespace,
+        } => {
             let uri = Memory::open_in_project()?.add_reminder(&title, &text, &namespace)?;
             println!("stored {}", uri);
             Ok(())
         }
-        Cmd::LogRunbook { title, steps, namespace } => {
+        Cmd::LogRunbook {
+            title,
+            steps,
+            namespace,
+        } => {
             let uri = Memory::open_in_project()?.log_runbook(&title, &steps, &namespace)?;
             println!("stored {}", uri);
             Ok(())
         }
-        Cmd::LogConvention { title, rule, namespace } => {
+        Cmd::LogConvention {
+            title,
+            rule,
+            namespace,
+        } => {
             let uri = Memory::open_in_project()?.log_convention(&title, &rule, &namespace)?;
             println!("stored {}", uri);
             Ok(())
         }
         Cmd::Purge { namespaces } => {
             let (versions, records) = Memory::open()?.purge(&namespaces)?;
-            println!("erased {records} record{} ({versions} version{})", if records == 1 { "" } else { "s" }, if versions == 1 { "" } else { "s" });
+            println!(
+                "erased {records} record{} ({versions} version{})",
+                if records == 1 { "" } else { "s" },
+                if versions == 1 { "" } else { "s" }
+            );
             Ok(())
         }
         Cmd::Forget { uri } => {
@@ -803,7 +985,12 @@ fn run() -> Result<()> {
             if n == 0 {
                 println!("nothing to forget for {}", uri);
             } else {
-                println!("forgot {} ({} version{} retired, history kept)", uri, n, if n == 1 { "" } else { "s" });
+                println!(
+                    "forgot {} ({} version{} retired, history kept)",
+                    uri,
+                    n,
+                    if n == 1 { "" } else { "s" }
+                );
             }
             Ok(())
         }
@@ -820,7 +1007,10 @@ fn run() -> Result<()> {
                 collect_md(p, &mut v)?;
                 (p.to_path_buf(), v)
             } else {
-                (p.parent().map(|x| x.to_path_buf()).unwrap_or_default(), vec![p.to_path_buf()])
+                (
+                    p.parent().map(|x| x.to_path_buf()).unwrap_or_default(),
+                    vec![p.to_path_buf()],
+                )
             };
             files.sort();
             if files.is_empty() {
@@ -831,9 +1021,17 @@ fn run() -> Result<()> {
             for f in &files {
                 let text = match std::fs::read_to_string(f) {
                     Ok(t) => t,
-                    Err(_) => { skipped += 1; continue; }
+                    Err(_) => {
+                        skipped += 1;
+                        continue;
+                    }
                 };
-                let fkey = config::import_manifest_key(&f.canonicalize().unwrap_or_else(|_| f.clone()).display().to_string());
+                let fkey = config::import_manifest_key(
+                    &f.canonicalize()
+                        .unwrap_or_else(|_| f.clone())
+                        .display()
+                        .to_string(),
+                );
                 let fhash = config::sha256_hex_bytes(text.as_bytes());
                 if import_unchanged(&manifest, &fkey, &fhash, force) {
                     unchanged += 1;
@@ -853,9 +1051,17 @@ fn run() -> Result<()> {
                     Ok(uri) => {
                         ok += 1;
                         manifest.insert(fkey, fhash);
-                        println!("imported {} ({}) -> {}", f.file_name().and_then(|n| n.to_str()).unwrap_or("?"), kind.as_str(), uri);
+                        println!(
+                            "imported {} ({}) -> {}",
+                            f.file_name().and_then(|n| n.to_str()).unwrap_or("?"),
+                            kind.as_str(),
+                            uri
+                        );
                     }
-                    Err(e) => { skipped += 1; eprintln!("skip {}: {e}", f.display()); }
+                    Err(e) => {
+                        skipped += 1;
+                        eprintln!("skip {}: {e}", f.display());
+                    }
                 }
             }
             config::import_manifest_save(&manifest);
@@ -863,7 +1069,12 @@ fn run() -> Result<()> {
             Ok(())
         }
         #[cfg(feature = "client")]
-        Cmd::Migrate { file, url, token, ca_cert } => migrate::run(file, url, token, ca_cert),
+        Cmd::Migrate {
+            file,
+            url,
+            token,
+            ca_cert,
+        } => migrate::run(file, url, token, ca_cert),
         Cmd::Template(TemplateCmd::Export { dir }) => {
             let d = std::path::Path::new(&dir);
             std::fs::create_dir_all(d)?;
@@ -871,7 +1082,10 @@ fn run() -> Result<()> {
                 std::fs::write(d.join(name), content)?;
             }
             println!("wrote {} templates to {}", TPL_FILES.len(), d.display());
-            println!("edit persona.md (fill the <PLACEHOLDERS>), then:  dmem import {}", d.display());
+            println!(
+                "edit persona.md (fill the <PLACEHOLDERS>), then:  dmem import {}",
+                d.display()
+            );
             Ok(())
         }
         Cmd::Skills(s) => match s {
@@ -887,13 +1101,29 @@ fn run() -> Result<()> {
         #[cfg(feature = "ui")]
         Cmd::Ui { addr, open } => ui::run(&addr, open),
         #[cfg(feature = "server")]
-        Cmd::Serve { addr, tls_cert, tls_key, tls_generate, tls_san, allow_insecure_http, allow_env_only } => {
-            server::run_blocking(
-                &addr,
-                server::TlsOpts { cert: tls_cert, key: tls_key, generate: tls_generate, sans: tls_san },
-                server::HardeningOpts { allow_insecure_http, allow_env_only },
-            )
-        }
+        Cmd::Serve {
+            addr,
+            tls_cert,
+            tls_key,
+            tls_generate,
+            tls_san,
+            allow_insecure_http,
+            allow_env_only,
+            rate_per_min,
+        } => server::run_blocking(
+            &addr,
+            server::TlsOpts {
+                cert: tls_cert,
+                key: tls_key,
+                generate: tls_generate,
+                sans: tls_san,
+            },
+            server::HardeningOpts {
+                allow_insecure_http,
+                allow_env_only,
+                rate_per_min,
+            },
+        ),
         #[cfg(feature = "server")]
         Cmd::Service(s) => match s {
             ServiceCmd::Install { addr } => service::install(&addr),
@@ -906,7 +1136,13 @@ fn run() -> Result<()> {
         #[cfg(feature = "self-update")]
         Cmd::Upgrade { pre, yes } => upgrade::run(pre, yes),
         #[cfg(feature = "client")]
-        Cmd::Login { url, token, ca_cert, client_cert, client_key } => {
+        Cmd::Login {
+            url,
+            token,
+            ca_cert,
+            client_cert,
+            client_key,
+        } => {
             // Token sourcing ladder (audit High #3): flag-less env var, then an stdin prompt.
             // The positional form still works but is discouraged - it leaks via shell history
             // and process listings.
@@ -915,19 +1151,24 @@ fn run() -> Result<()> {
                     eprintln!("dmem login: NOTE - passing the token as an argument leaks it into shell history/ps; prefer $DM_LOGIN_TOKEN or the interactive prompt.");
                     t
                 }
-                None => match std::env::var("DM_LOGIN_TOKEN").ok().filter(|t| !t.trim().is_empty()) {
-                    Some(t) => t.trim().to_string(),
-                    None => {
-                        eprint!("token: ");
-                        let mut buf = String::new();
-                        std::io::stdin().read_line(&mut buf)?;
-                        let t = buf.trim().to_string();
-                        if t.is_empty() {
-                            anyhow::bail!("no token provided (set $DM_LOGIN_TOKEN or paste it at the prompt)");
+                None => {
+                    match std::env::var("DM_LOGIN_TOKEN")
+                        .ok()
+                        .filter(|t| !t.trim().is_empty())
+                    {
+                        Some(t) => t.trim().to_string(),
+                        None => {
+                            eprint!("token: ");
+                            let mut buf = String::new();
+                            std::io::stdin().read_line(&mut buf)?;
+                            let t = buf.trim().to_string();
+                            if t.is_empty() {
+                                anyhow::bail!("no token provided (set $DM_LOGIN_TOKEN or paste it at the prompt)");
+                            }
+                            t
                         }
-                        t
                     }
-                },
+                }
             };
             client::login(&url, &token, ca_cert, client_cert, client_key)
         }
@@ -940,7 +1181,17 @@ fn run() -> Result<()> {
             })?;
             let rc = client::RemoteClient::new(link)?;
             match a {
-                AdminCmd::Add { tenant, label, display, agent, scope_read, scope_write, adapter, adapter_uncapped } => {
+                AdminCmd::Add {
+                    tenant,
+                    label,
+                    display,
+                    agent,
+                    scope_read,
+                    scope_write,
+                    adapter,
+                    adapter_uncapped,
+                    no_global,
+                } => {
                     let (t, tok) = rc.admin_add(
                         &tenant,
                         &label,
@@ -950,14 +1201,17 @@ fn run() -> Result<()> {
                         scope_write.as_deref(),
                         adapter,
                         adapter_uncapped,
+                        no_global,
                     )?;
-                    let scoped = !scope_read.is_empty() || scope_write.is_some() || adapter;
+                    let scoped =
+                        !scope_read.is_empty() || scope_write.is_some() || adapter || no_global;
                     match (&agent, scoped) {
                         (Some(a), false) => println!("created tenant '{t}' (token agent: {a}). one-time token (save it now, shown once):"),
                         (None, false) => println!("created tenant '{t}'. one-time token (save it now, shown once):"),
                         (_, true) => println!(
-                            "minted scope-bound token for tenant '{t}' (read: {}, write: {}, adapter: {adapter}). one-time token (save it now, shown once):",
+                            "minted scope-bound token for tenant '{t}' (read: {}{}, write: {}, adapter: {adapter}). one-time token (save it now, shown once):",
                             read_cap(&scope_read, adapter),
+                            if no_global { ", global excluded" } else { "" },
                             scope_write.as_deref().map(|s| if s.is_empty() { "'' (global)" } else { s }.to_string()).unwrap_or_else(|| "none (read-only)".into()),
                         ),
                     }
@@ -968,27 +1222,47 @@ fn run() -> Result<()> {
                     if let Some(arr) = rc.admin_list()?.as_array() {
                         for row in arr {
                             let agents = row.get("agents").and_then(|x| x.as_str()).unwrap_or("");
-                            let explicit = row.get("require_explicit_write_scope").and_then(|x| x.as_bool()).unwrap_or(false);
+                            let explicit = row
+                                .get("require_explicit_write_scope")
+                                .and_then(|x| x.as_bool())
+                                .unwrap_or(false);
                             println!(
                                 "- {:<20} {:<10} {} token(s){}{}",
                                 row.get("tenant").and_then(|x| x.as_str()).unwrap_or("?"),
                                 row.get("status").and_then(|x| x.as_str()).unwrap_or("?"),
                                 row.get("tokens").and_then(|x| x.as_i64()).unwrap_or(0),
-                                if agents.is_empty() { String::new() } else { format!("  agents: {agents}") },
-                                if explicit { "  explicit write scope" } else { "" }
+                                if agents.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("  agents: {agents}")
+                                },
+                                if explicit {
+                                    "  explicit write scope"
+                                } else {
+                                    ""
+                                }
                             );
                         }
                     }
                 }
-                AdminCmd::Policy { tenant, require_explicit_write_scope } => {
+                AdminCmd::Policy {
+                    tenant,
+                    require_explicit_write_scope,
+                } => {
                     let on = rc.admin_policy(&tenant, require_explicit_write_scope)?;
                     println!(
                         "tenant '{}': require_explicit_write_scope = {on}{}",
                         config::canonical_tenant(&tenant),
-                        if on { " (full-tenant writes must name their scope: dmem --scope <s>, '' = global)" } else { "" }
+                        if on {
+                            " (full-tenant writes must name their scope: dmem --scope <s>, '' = global)"
+                        } else {
+                            ""
+                        }
                     );
                 }
-                AdminCmd::Revoke { target } => println!("revoked {} token(s)", rc.admin_revoke(&target)?),
+                AdminCmd::Revoke { target } => {
+                    println!("revoked {} token(s)", rc.admin_revoke(&target)?)
+                }
                 AdminCmd::Rm { tenant } => {
                     rc.admin_rm(&tenant)?;
                     println!("removed tenant {tenant}");
@@ -1011,7 +1285,12 @@ fn run() -> Result<()> {
 }
 
 /// True when the manifest already holds this exact content hash for the file (and not --force).
-fn import_unchanged(manifest: &std::collections::HashMap<String, String>, key: &str, hash: &str, force: bool) -> bool {
+fn import_unchanged(
+    manifest: &std::collections::HashMap<String, String>,
+    key: &str,
+    hash: &str,
+    force: bool,
+) -> bool {
     !force && manifest.get(key).map(|h| h == hash).unwrap_or(false)
 }
 
@@ -1020,7 +1299,11 @@ fn collect_md(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) -> Resul
     for e in std::fs::read_dir(dir)? {
         let p = e?.path();
         if p.is_dir() {
-            let hidden = p.file_name().and_then(|n| n.to_str()).map(|n| n.starts_with('.')).unwrap_or(false);
+            let hidden = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.starts_with('.'))
+                .unwrap_or(false);
             if !hidden {
                 collect_md(&p, out)?;
             }
@@ -1033,12 +1316,21 @@ fn collect_md(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) -> Resul
 
 /// Infer a record from a plain markdown file (no frontmatter): title from the first `# H1`
 /// (else the filename), namespace from the folder path under `root`, kind defaults to memory.
-fn infer_record(root: &std::path::Path, file: &std::path::Path, content: &str) -> (entry::Kind, String, String, String) {
+fn infer_record(
+    root: &std::path::Path,
+    file: &std::path::Path,
+    content: &str,
+) -> (entry::Kind, String, String, String) {
     let title = content
         .lines()
         .find_map(|l| l.strip_prefix("# ").map(|s| s.trim().to_string()))
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| file.file_stem().and_then(|s| s.to_str()).unwrap_or("untitled").to_string());
+        .unwrap_or_else(|| {
+            file.file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("untitled")
+                .to_string()
+        });
     let folders = file
         .strip_prefix(root)
         .ok()
@@ -1051,7 +1343,11 @@ fn infer_record(root: &std::path::Path, file: &std::path::Path, content: &str) -
         .map(|s| s.to_lowercase().replace(' ', "-"))
         .collect::<Vec<_>>()
         .join("/");
-    let ns = if folders.is_empty() { "resources/notes".to_string() } else { format!("resources/{folders}") };
+    let ns = if folders.is_empty() {
+        "resources/notes".to_string()
+    } else {
+        format!("resources/{folders}")
+    };
     (entry::Kind::Memory, ns, title, content.to_string())
 }
 
@@ -1095,8 +1391,14 @@ fn status() -> Result<()> {
 /// so the agent report never depends on where the store lives.
 fn print_wiring() {
     if let Some(h) = dirs::home_dir() {
-        println!("devin  : {}", wired(&h.join(".config/devin/config.json"), "dmem hook"));
-        println!("claude : {}", wired(&h.join(".claude/settings.json"), "dmem hook"));
+        println!(
+            "devin  : {}",
+            wired(&h.join(".config/devin/config.json"), "dmem hook")
+        );
+        println!(
+            "claude : {}",
+            wired(&h.join(".claude/settings.json"), "dmem hook")
+        );
         // OpenCode merges config.json < opencode.json < opencode.jsonc; probe the winner.
         let oc = ["opencode.jsonc", "opencode.json", "config.json"]
             .iter()
@@ -1107,7 +1409,9 @@ fn print_wiring() {
             None => println!("opencode: not found"),
         }
     }
-    if let Some(cd) = dirs::config_dir().map(|d| d.join("Claude").join("claude_desktop_config.json")) {
+    if let Some(cd) =
+        dirs::config_dir().map(|d| d.join("Claude").join("claude_desktop_config.json"))
+    {
         println!("claude-desktop: {}", wired(&cd, "\"dmem\""));
     }
     println!("cowork : {}", bootstrap::cowork_status());
@@ -1127,22 +1431,35 @@ fn doctor(json: bool) -> Result<()> {
     // never anything from the key file.
     #[cfg(feature = "client")]
     let client_cert: Option<(&'static str, String)> = config::server_link().map(|l| {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
         let r = dm_lite::clientcert::report(l.client_cert.as_deref(), l.client_key.as_deref(), now);
         (r.state, r.line)
     });
     #[cfg(not(feature = "client"))]
     let client_cert: Option<(&'static str, String)> = None;
-    let mode = if server_url.is_some() { "remote client" } else { "embedded" };
+    let mode = if server_url.is_some() {
+        "remote client"
+    } else {
+        "embedded"
+    };
     // A remote client never loads the embedder: recall/save go over HTTPS and the server embeds.
     // The embedder section below is capability info for serve/embedded/air-gapped use only.
     let embedder_used = server_url.is_none();
 
     let tenant = config::tenant();
-    let store = config::db_path(&tenant).ok().map(|p| p.display().to_string());
+    let store = config::db_path(&tenant)
+        .ok()
+        .map(|p| p.display().to_string());
 
     #[cfg(target_arch = "x86_64")]
-    let avx2 = if std::is_x86_feature_detected!("avx2") { "yes" } else { "no" };
+    let avx2 = if std::is_x86_feature_detected!("avx2") {
+        "yes"
+    } else {
+        "no"
+    };
     #[cfg(not(target_arch = "x86_64"))]
     let avx2 = "n/a (non-x86)";
 
@@ -1152,7 +1469,11 @@ fn doctor(json: bool) -> Result<()> {
     // predicted from the cache without loading anything.
     let required = config::require_model();
     let hub_offline = dm_lite::embedder::hf_hub_offline();
-    let fallback = if required { "refuses to run" } else { "runs degraded: placeholder embedder" };
+    let fallback = if required {
+        "refuses to run"
+    } else {
+        "runs degraded: placeholder embedder"
+    };
     let model_state = if !embedder_used {
         "n/a (remote client: the server embeds)".to_string()
     } else if d.neural && d.cache_present {
@@ -1160,15 +1481,35 @@ fn doctor(json: bool) -> Result<()> {
     } else if d.neural && !hub_offline {
         format!("the model downloads on first use (needs network); without it dmem {fallback}")
     } else if required {
-        let why = if d.neural { "the model is not cached and HF_HUB_OFFLINE forbids a download" } else { "this build has no embedding model" };
-        format!("REFUSES to run: {why} (DM_REQUIRE_MODEL=0 opts out, for tests and development only)")
+        let why = if d.neural {
+            "the model is not cached and HF_HUB_OFFLINE forbids a download"
+        } else {
+            "this build has no embedding model"
+        };
+        format!(
+            "REFUSES to run: {why} (DM_REQUIRE_MODEL=0 opts out, for tests and development only)"
+        )
     } else {
         "degraded: placeholder embedder (DM_REQUIRE_MODEL=0)".to_string()
     };
-    let env: Vec<(&str, String)> = ["HF_HOME", "HUGGINGFACE_HUB_CACHE", "HF_HUB_OFFLINE", "DM_REQUIRE_MODEL", "DM_CANDLE_MODEL", "DM_M2V_MODEL", "DM_CANDLE_F16", "DM_ENDPOINT", "DM_CLIENT_CERT", "DM_CLIENT_KEY", "DM_RECALL_FLOOR", "DM_RECALL_FLOOR_SCOPE", "DM_RECALL_EXPAND"]
-        .iter()
-        .filter_map(|k| std::env::var(k).ok().map(|v| (*k, v)))
-        .collect();
+    let env: Vec<(&str, String)> = [
+        "HF_HOME",
+        "HUGGINGFACE_HUB_CACHE",
+        "HF_HUB_OFFLINE",
+        "DM_REQUIRE_MODEL",
+        "DM_CANDLE_MODEL",
+        "DM_M2V_MODEL",
+        "DM_CANDLE_F16",
+        "DM_ENDPOINT",
+        "DM_CLIENT_CERT",
+        "DM_CLIENT_KEY",
+        "DM_RECALL_FLOOR",
+        "DM_RECALL_FLOOR_SCOPE",
+        "DM_RECALL_EXPAND",
+    ]
+    .iter()
+    .filter_map(|k| std::env::var(k).ok().map(|v| (*k, v)))
+    .collect();
 
     if json {
         let obj = serde_json::json!({
@@ -1201,7 +1542,11 @@ fn doctor(json: bool) -> Result<()> {
         println!("server      : {u}");
     }
     if let Some((state, line)) = &client_cert {
-        let mark = match *state { "warn" => " [warning]", "error" => " [ERROR]", _ => "" };
+        let mark = match *state {
+            "warn" => " [warning]",
+            "error" => " [ERROR]",
+            _ => "",
+        };
         println!("client cert : {line}{mark}");
     }
     println!("tenant      : {tenant}");
@@ -1220,7 +1565,10 @@ fn doctor(json: bool) -> Result<()> {
         println!("model       : {m}");
     }
     if d.neural {
-        println!("model_cache : {}", cache_dir.as_deref().unwrap_or("unknown"));
+        println!(
+            "model_cache : {}",
+            cache_dir.as_deref().unwrap_or("unknown")
+        );
         let cached = if d.cache_present {
             "yes"
         } else if embedder_used && hub_offline {
@@ -1241,7 +1589,11 @@ fn doctor(json: bool) -> Result<()> {
         println!("offline_ok  : {offline}");
     }
     if embedder_used {
-        let req = if required { "required (the default)" } else { "opted out (DM_REQUIRE_MODEL=0: tests and development only)" };
+        let req = if required {
+            "required (the default)"
+        } else {
+            "opted out (DM_REQUIRE_MODEL=0: tests and development only)"
+        };
         println!("model_req   : {req}");
     }
     println!("model_state : {model_state}");
@@ -1271,9 +1623,17 @@ mod tests {
     #[test]
     fn scope_flag_is_global_and_keeps_an_empty_value() {
         let cli = Cli::try_parse_from(["dmem", "remember", "a note", "--scope", "room:x"]).unwrap();
-        assert_eq!(cli.scope.as_deref(), Some("room:x"), "accepted after the subcommand");
+        assert_eq!(
+            cli.scope.as_deref(),
+            Some("room:x"),
+            "accepted after the subcommand"
+        );
         let cli = Cli::try_parse_from(["dmem", "--scope", "", "import", "notes/"]).unwrap();
-        assert_eq!(cli.scope.as_deref(), Some(""), "'' is a deliberate global write, not unset");
+        assert_eq!(
+            cli.scope.as_deref(),
+            Some(""),
+            "'' is a deliberate global write, not unset"
+        );
         let cli = Cli::try_parse_from(["dmem", "remember", "a note"]).unwrap();
         assert!(cli.scope.is_none());
     }
@@ -1291,26 +1651,53 @@ mod tests {
         let h1 = config::sha256_hex_bytes(b"one");
         assert!(!import_unchanged(&m, "k", &h1, false), "never imported");
         m.insert("k".to_string(), h1.clone());
-        assert!(import_unchanged(&m, "k", &h1, false), "same content is skipped");
-        assert!(!import_unchanged(&m, "k", &config::sha256_hex_bytes(b"two"), false), "changed content re-imports");
+        assert!(
+            import_unchanged(&m, "k", &h1, false),
+            "same content is skipped"
+        );
+        assert!(
+            !import_unchanged(&m, "k", &config::sha256_hex_bytes(b"two"), false),
+            "changed content re-imports"
+        );
         assert!(!import_unchanged(&m, "k", &h1, true), "--force re-imports");
-        assert!(!import_unchanged(&m, "other", &h1, false), "another key is not skipped");
+        assert!(
+            !import_unchanged(&m, "other", &h1, false),
+            "another key is not skipped"
+        );
     }
 
     #[test]
     fn infer_record_kind_namespace_and_title() {
         let root = std::path::Path::new("/v");
-        let (k, ns, t, b) = infer_record(root, &root.join("My Area/Sub/n.md"), "intro\n# Real Title\nbody");
-        assert_eq!((k, ns.as_str(), t.as_str()), (entry::Kind::Memory, "resources/my-area/sub", "Real Title"));
+        let (k, ns, t, b) = infer_record(
+            root,
+            &root.join("My Area/Sub/n.md"),
+            "intro\n# Real Title\nbody",
+        );
+        assert_eq!(
+            (k, ns.as_str(), t.as_str()),
+            (entry::Kind::Memory, "resources/my-area/sub", "Real Title")
+        );
         assert!(b.contains("body"));
         let (k, ns, t, _) = infer_record(root, &root.join("plain-note.md"), "no heading");
-        assert_eq!((k, ns.as_str(), t.as_str()), (entry::Kind::Memory, "resources/notes", "plain-note"), "root file, filename title");
+        assert_eq!(
+            (k, ns.as_str(), t.as_str()),
+            (entry::Kind::Memory, "resources/notes", "plain-note"),
+            "root file, filename title"
+        );
     }
 
     #[test]
     fn collect_md_walks_nested_md_only_and_skips_hidden_dirs() {
         let d = tmp("walk");
-        for f in ["a.md", "b.txt", "sub/deep/c.md", "sub/d.MD", ".obsidian/x.md", "sub/.hid/y.md"] {
+        for f in [
+            "a.md",
+            "b.txt",
+            "sub/deep/c.md",
+            "sub/d.MD",
+            ".obsidian/x.md",
+            "sub/.hid/y.md",
+        ] {
             let p = d.join(f);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, "x").unwrap();
@@ -1318,7 +1705,10 @@ mod tests {
         // "sub/d.MD" is excluded on purpose: collect_md matches the extension case-sensitively (existing behaviour).
         let mut v = Vec::new();
         collect_md(&d, &mut v).unwrap();
-        let mut got: Vec<String> = v.iter().map(|p| p.strip_prefix(&d).unwrap().to_string_lossy().into_owned()).collect();
+        let mut got: Vec<String> = v
+            .iter()
+            .map(|p| p.strip_prefix(&d).unwrap().to_string_lossy().into_owned())
+            .collect();
         got.sort();
         assert_eq!(got, ["a.md", "sub/deep/c.md"]);
         let _ = std::fs::remove_dir_all(&d);

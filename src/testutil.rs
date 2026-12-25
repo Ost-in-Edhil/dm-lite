@@ -43,11 +43,19 @@ impl Drop for TmpDir {
         }
         remove_entry(&self.path);
         if self.siblings {
-            let Some(name) = self.path.file_name().and_then(|n| n.to_str()) else { return };
+            let Some(name) = self.path.file_name().and_then(|n| n.to_str()) else {
+                return;
+            };
             let prefix = format!("{name}.");
-            let Ok(entries) = std::fs::read_dir(self.path.parent().unwrap_or(Path::new("."))) else { return };
+            let Ok(entries) = std::fs::read_dir(self.path.parent().unwrap_or(Path::new(".")))
+            else {
+                return;
+            };
             for e in entries.flatten() {
-                if e.file_name().to_str().is_some_and(|n| n.starts_with(&prefix)) {
+                if e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(&prefix))
+                {
                     remove_entry(&e.path());
                 }
             }
@@ -110,9 +118,14 @@ pub(crate) fn tmp_dir(tag: &str) -> TmpDir {
         reap_stale();
         note_panics();
     });
-    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    TmpDir { path: std::env::temp_dir().join(format!("dm{tag}-{}-{ms}-{n}", std::process::id())), siblings: false }
+    TmpDir {
+        path: std::env::temp_dir().join(format!("dm{tag}-{}-{ms}-{n}", std::process::id())),
+        siblings: false,
+    }
 }
 
 /// Records on this thread that a panic happened, then runs the previous hook.
@@ -137,22 +150,41 @@ fn reap_stale() {}
 #[cfg(unix)]
 fn reap_in(dir: &Path, min_age: Duration) {
     use std::os::unix::fs::MetadataExt;
-    let Ok(me) = std::fs::metadata("/proc/self") else { return };
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(me) = std::fs::metadata("/proc/self") else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     for e in entries.flatten() {
         let name = e.file_name();
         // a sibling (`<name>.scope-slots`, `<name>.corrupt-*`) is judged by its base name
-        let Some(pid) = name.to_str().and_then(|n| stale_pid(n.split('.').next().unwrap_or(n))) else { continue };
+        let Some(pid) = name
+            .to_str()
+            .and_then(|n| stale_pid(n.split('.').next().unwrap_or(n)))
+        else {
+            continue;
+        };
         let path = e.path();
-        let Ok(md) = std::fs::symlink_metadata(&path) else { continue };
+        let Ok(md) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
         if md.uid() != me.uid() {
             continue;
         }
-        let old = md.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age > min_age);
+        let old = md
+            .modified()
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .is_some_and(|age| age > min_age);
         if !old || Path::new("/proc").join(pid).exists() {
             continue;
         }
-        let _ = if md.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+        let _ = if md.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
     }
 }
 
@@ -170,7 +202,10 @@ fn stale_pid(name: &str) -> Option<&str> {
         return None;
     }
     let tag = parts[0].strip_prefix("dm")?;
-    let tag_ok = !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    let tag_ok = !tag.is_empty()
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
     tag_ok.then_some(pid)
 }
 
@@ -180,8 +215,15 @@ mod tests {
 
     #[test]
     fn matcher_accepts_only_test_dir_names() {
-        assert_eq!(stale_pid("dmtools-vec-12345-1796025243132-13"), Some("12345"));
-        assert_eq!(stale_pid("dmfence-0-12345-1796025243132-4"), Some("12345"), "a numeric tag segment is not the pid");
+        assert_eq!(
+            stale_pid("dmtools-vec-12345-1796025243132-13"),
+            Some("12345")
+        );
+        assert_eq!(
+            stale_pid("dmfence-0-12345-1796025243132-4"),
+            Some("12345"),
+            "a numeric tag segment is not the pid"
+        );
         assert_eq!(stale_pid("dmtools2-123-1796025243132-9"), Some("123"));
         for name in [
             "dmem-build.X",
@@ -198,12 +240,27 @@ mod tests {
         }
         // zvec siblings are judged by the name before the first dot
         let base = "dmtools-vec-12345-1796025243132-13";
-        for suffix in [".scope-slots", ".corrupt-20261201-022529Z", ".rebuild.lock", ".aside"] {
+        for suffix in [
+            ".scope-slots",
+            ".corrupt-20261201-022529Z",
+            ".rebuild.lock",
+            ".aside",
+        ] {
             let name = format!("{base}{suffix}");
-            assert_eq!(stale_pid(name.split('.').next().unwrap()), Some("12345"), "{name}");
+            assert_eq!(
+                stale_pid(name.split('.').next().unwrap()),
+                Some("12345"),
+                "{name}"
+            );
         }
-        assert_eq!(stale_pid("dm-notes-2024-1700000000000".split('.').next().unwrap()), None);
-        assert_eq!(stale_pid("dm-notes-2024-1700000000000.txt".split('.').next().unwrap()), None);
+        assert_eq!(
+            stale_pid("dm-notes-2024-1700000000000".split('.').next().unwrap()),
+            None
+        );
+        assert_eq!(
+            stale_pid("dm-notes-2024-1700000000000.txt".split('.').next().unwrap()),
+            None
+        );
     }
 
     #[cfg(unix)]
@@ -219,10 +276,16 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(&young, b"x").unwrap();
         for p in [&file, &dir] {
-            std::fs::File::open(p).unwrap().set_modified(std::time::SystemTime::now() - 2 * Duration::from_secs(3600)).unwrap();
+            std::fs::File::open(p)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - 2 * Duration::from_secs(3600))
+                .unwrap();
         }
         reap_in(&b, Duration::from_secs(3600));
-        assert!(!file.exists() && !dir.exists(), "old dead-pid siblings are removed");
+        assert!(
+            !file.exists() && !dir.exists(),
+            "old dead-pid siblings are removed"
+        );
         assert!(young.exists(), "a young sibling is kept");
     }
 
@@ -247,7 +310,10 @@ mod tests {
         std::fs::write(&other, b"x").unwrap();
         let p = d.path().to_path_buf();
         drop(d);
-        assert!(!p.exists() && !sib.exists(), "the dir and its dotted sibling go");
+        assert!(
+            !p.exists() && !sib.exists(),
+            "the dir and its dotted sibling go"
+        );
         assert!(other.exists(), "a name that only starts the same stays");
         std::fs::remove_file(&other).unwrap();
     }
@@ -296,7 +362,10 @@ mod tests {
             let p = base.join(name);
             std::fs::create_dir_all(&p).unwrap();
             if old {
-                std::fs::File::open(&p).unwrap().set_modified(SystemTime::now() - 2 * HOUR).unwrap();
+                std::fs::File::open(&p)
+                    .unwrap()
+                    .set_modified(SystemTime::now() - 2 * HOUR)
+                    .unwrap();
             }
             p
         }
@@ -312,7 +381,11 @@ mod tests {
         #[test]
         fn a_dir_of_a_live_pid_is_kept() {
             let b = base();
-            let p = mk_dir(&b, &format!("dmtools-vec-{}-1796025243132-1", std::process::id()), true);
+            let p = mk_dir(
+                &b,
+                &format!("dmtools-vec-{}-1796025243132-1", std::process::id()),
+                true,
+            );
             reap_in(&b, HOUR);
             assert!(p.exists());
         }
@@ -328,7 +401,12 @@ mod tests {
         #[test]
         fn names_that_do_not_match_are_kept() {
             let b = base();
-            let names = ["dm-notes-2024-1700000000000", "expert-catalog", "dmem-build.X", "dm-123-1796025243132-4"];
+            let names = [
+                "dm-notes-2024-1700000000000",
+                "expert-catalog",
+                "dmem-build.X",
+                "dm-123-1796025243132-4",
+            ];
             let paths: Vec<PathBuf> = names.iter().map(|n| mk_dir(&b, n, true)).collect();
             reap_in(&b, HOUR);
             for p in paths {
@@ -344,10 +422,17 @@ mod tests {
             let link = b.join(format!("dmtools-vec-{DEAD}-1796025243132-2"));
             std::os::unix::fs::symlink(&target, &link).unwrap();
             // Age the link itself (touch -h does not follow it).
-            let ok = std::process::Command::new("touch").args(["-h", "-d", "2 hours ago"]).arg(&link).status().unwrap();
+            let ok = std::process::Command::new("touch")
+                .args(["-h", "-d", "2 hours ago"])
+                .arg(&link)
+                .status()
+                .unwrap();
             assert!(ok.success());
             reap_in(&b, HOUR);
-            assert!(std::fs::symlink_metadata(&link).is_err(), "the link is removed");
+            assert!(
+                std::fs::symlink_metadata(&link).is_err(),
+                "the link is removed"
+            );
             assert!(target.join("keep.txt").exists(), "its target is untouched");
         }
     }

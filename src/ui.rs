@@ -19,14 +19,23 @@ const PAGE: &str = include_str!("ui_graph.html");
 /// Allow only localhost or a literal IP host (IP literals cannot be rebound via DNS; this
 /// keeps a deliberate `--addr <lan-ip>` bind usable). Browsers always send Host.
 fn host_allowed(headers: &axum::http::HeaderMap) -> bool {
-    let Some(host) = headers.get(axum::http::header::HOST).and_then(|v| v.to_str().ok()) else {
+    let Some(host) = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+    else {
         return false;
     };
-    let name = host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host).trim_matches(['[', ']']);
+    let name = host
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(host)
+        .trim_matches(['[', ']']);
     name == "localhost" || name.parse::<std::net::IpAddr>().is_ok()
 }
 
-async fn index(headers: axum::http::HeaderMap) -> Result<Html<&'static str>, axum::http::StatusCode> {
+async fn index(
+    headers: axum::http::HeaderMap,
+) -> Result<Html<&'static str>, axum::http::StatusCode> {
     if !host_allowed(&headers) {
         return Err(axum::http::StatusCode::FORBIDDEN);
     }
@@ -142,7 +151,11 @@ mod tests {
             50,
             "daimon://x".into(),
         );
-        let edges = vec![Edge { from_uri: "daimon://x".into(), to_uri: "daimon://y".into(), rel: "for".into() }];
+        let edges = vec![Edge {
+            from_uri: "daimon://x".into(),
+            to_uri: "daimon://y".into(),
+            rel: "for".into(),
+        }];
         let g = graph_json(&[e], &edges);
         assert_eq!(g["nodes"].as_array().unwrap().len(), 1);
         assert_eq!(g["nodes"][0]["kind"], "org");

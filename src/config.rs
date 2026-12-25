@@ -44,7 +44,10 @@ static CONFIG: OnceLock<Config> = OnceLock::new();
 
 /// Path to the config file: `$DM_CONFIG`, else `<config-dir>/dmem/config.toml`.
 pub fn config_path() -> Option<PathBuf> {
-    if let Some(p) = std::env::var("DM_CONFIG").ok().filter(|s| !s.trim().is_empty()) {
+    if let Some(p) = std::env::var("DM_CONFIG")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    {
         return Some(PathBuf::from(p));
     }
     dirs::config_dir().map(|d| d.join("dmem").join("config.toml"))
@@ -107,12 +110,16 @@ fn parse_position(raw: &str, e: &toml::de::Error) -> String {
 /// opaque-token charset dmem mints (`dmem_<hex>`) plus `-`. Rejects quotes, whitespace, and
 /// control characters that could break TOML/plist/systemd or inject extra directives.
 pub fn is_safe_token(s: &str) -> bool {
-    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 /// Write a file that holds a secret (bearer token) with 0600 from the start. Writes to a sibling
 /// temp file opened 0600, then atomically renames over the target, so there is no window where the
 /// secret is readable at the default umask (the previous write-then-chmod had a TOCTOU gap).
+/// Under sudo a root rewrite keeps the user's owner when `inherit_owner` allows it (fchown on the
+/// open temp file, before the secret is written).
 pub fn write_secret(path: &Path, contents: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -121,22 +128,89 @@ pub fn write_secret(path: &Path, contents: &str) -> std::io::Result<()> {
     {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "secret".into());
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "secret".into());
         let tmp = path.with_file_name(format!(".{name}.tmp.{}", std::process::id()));
+        // lstat, never follow. The rename below replaces a symlink at the target, not its destination.
+        let old = std::fs::symlink_metadata(path).ok().as_ref().map(Ent::of);
+        let parent = std::fs::metadata(
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+        )
+        .map(|m| Ent::of(&m));
+        let sudo_uid = std::env::var("SUDO_UID")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok());
+        let owner = match (unsafe { libc::geteuid() } == 0, parent) {
+            (true, Ok(parent)) => inherit_owner(old, parent, sudo_uid),
+            _ => None,
+        };
+        // create_new + O_NOFOLLOW: fails on any pre-existing entry (incl. a symlink) at the temp path.
         let mut f = std::fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW)
             .mode(0o600)
             .open(&tmp)?;
-        f.write_all(contents.as_bytes())?;
-        f.sync_all().ok();
-        std::fs::rename(&tmp, path)
+        let written = (|| -> std::io::Result<()> {
+            if let Some((uid, gid)) = owner {
+                std::os::unix::fs::fchown(&f, Some(uid), Some(gid))?;
+            }
+            f.write_all(contents.as_bytes())?;
+            f.sync_all().ok();
+            std::fs::rename(&tmp, path)
+        })();
+        if written.is_err() {
+            // We created this file (open succeeded), so it is ours to remove.
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written
     }
     #[cfg(not(unix))]
     {
         std::fs::write(path, contents)
     }
+}
+
+/// The stat fields `inherit_owner` looks at (from lstat for the target, stat for its parent).
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+struct Ent {
+    regular: bool,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+}
+
+#[cfg(unix)]
+impl Ent {
+    fn of(m: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Ent {
+            regular: m.file_type().is_file(),
+            uid: m.uid(),
+            gid: m.gid(),
+            mode: m.mode(),
+        }
+    }
+}
+
+/// The (uid, gid) a root rewrite keeps: the existing target's, but only for a regular file owned by
+/// the `sudo` caller (SUDO_UID) inside a parent that caller owns and nobody else can write to.
+/// Anything else (no SUDO_UID, a link or special file, a parent another user could plant in) gives
+/// None, so the file stays owned by root. Without these checks a user who pre-creates the target in
+/// a directory they control would receive root's secret.
+#[cfg(unix)]
+fn inherit_owner(old: Option<Ent>, parent: Ent, sudo_uid: Option<u32>) -> Option<(u32, u32)> {
+    let old = old?;
+    let sudo = sudo_uid?;
+    if !old.regular || old.uid != sudo || parent.uid != sudo || parent.mode & 0o022 != 0 {
+        return None;
+    }
+    Some((old.uid, old.gid))
 }
 
 #[cfg_attr(not(feature = "client"), allow(dead_code))]
@@ -165,7 +239,10 @@ pub fn server_link() -> Option<&'static ServerLink> {
 /// An env var with surrounding whitespace removed (a CRLF env file or a pasted value); blank = unset.
 #[cfg_attr(not(feature = "client"), allow(dead_code))]
 fn env_trimmed(name: &str) -> Option<String> {
-    std::env::var(name).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 /// Pure precedence resolver for the server link (unit-tested). url = endpoint else config; token =
@@ -181,7 +258,9 @@ fn resolve_server_link(
     match (endpoint, cfg) {
         (Some(url), cfg) => Some(ServerLink {
             url,
-            token: token_env.or_else(|| cfg.as_ref().map(|s| s.token.clone())).unwrap_or_default(),
+            token: token_env
+                .or_else(|| cfg.as_ref().map(|s| s.token.clone()))
+                .unwrap_or_default(),
             insecure: cfg.as_ref().map(|s| s.insecure).unwrap_or(false),
             client_cert: cert_env.or_else(|| cfg.as_ref().and_then(|s| s.client_cert.clone())),
             client_key: key_env.or_else(|| cfg.as_ref().and_then(|s| s.client_key.clone())),
@@ -199,7 +278,10 @@ fn resolve_server_link(
 
 /// Base data dir: $DM_DATA_DIR, else config `data_dir`, else ~/.local/share/dm, else ~/.dm.
 pub fn data_dir() -> Result<PathBuf> {
-    if let Some(d) = std::env::var("DM_DATA_DIR").ok().filter(|s| !s.trim().is_empty()) {
+    if let Some(d) = std::env::var("DM_DATA_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    {
         return Ok(PathBuf::from(d));
     }
     if let Some(d) = &config().data_dir {
@@ -233,7 +315,13 @@ pub fn canonical_tenant(raw: &str) -> String {
     let safe: String = raw
         .to_lowercase()
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     if safe.is_empty() {
         "default".to_string()
@@ -250,7 +338,13 @@ pub fn canonical_agent(raw: &str) -> Option<String> {
     let safe: String = raw
         .to_lowercase()
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     if safe.is_empty() {
         None
@@ -317,8 +411,12 @@ impl RecallFloor {
     /// absolute cosine floor already delivers off-topic-zero, so the relative gate is a gentle tail
     /// trim, not the guarantee. The placeholder HashEmbedder disables the absolute cosine gate at
     /// the call site (its cosine is keyword-overlap, not bge-scale). Dial via `DM_RECALL_FLOOR=0`.
-    pub const DEFAULTS: RecallFloor =
-        RecallFloor { enabled: true, abs_cosine: 0.62, abs_keyword: 0.0, rel_ratio: 0.45 };
+    pub const DEFAULTS: RecallFloor = RecallFloor {
+        enabled: true,
+        abs_cosine: 0.62,
+        abs_keyword: 0.0,
+        rel_ratio: 0.45,
+    };
 }
 
 /// Parse the `DM_RECALL_FLOOR` kill-switch value into a RecallFloor. "0"/"off"/"false"/"no"
@@ -327,9 +425,10 @@ impl RecallFloor {
 /// touching the process environment.
 pub fn parse_recall_floor(val: Option<&str>) -> RecallFloor {
     match val.map(|v| v.trim().to_ascii_lowercase()) {
-        Some(v) if matches!(v.as_str(), "0" | "off" | "false" | "no") => {
-            RecallFloor { enabled: false, ..RecallFloor::DEFAULTS }
-        }
+        Some(v) if matches!(v.as_str(), "0" | "off" | "false" | "no") => RecallFloor {
+            enabled: false,
+            ..RecallFloor::DEFAULTS
+        },
         _ => RecallFloor::DEFAULTS,
     }
 }
@@ -344,7 +443,10 @@ pub fn recall_floor() -> RecallFloor {
 /// floor's relative gate against the best hit inside the folders instead of the whole tenant's
 /// best hit. Off by default: a scoped recall then gates exactly as a whole-tenant recall does.
 pub fn parse_recall_floor_scope_area(val: Option<&str>) -> bool {
-    matches!(val.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("area"))
+    matches!(
+        val.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("area")
+    )
 }
 
 pub fn recall_floor_scope_area() -> bool {
@@ -386,7 +488,10 @@ pub fn recall_decay() -> f64 {
 /// the TOKEN, never from this env (the env is the local trust boundary, the token is the
 /// remote one).
 pub fn scope() -> Option<String> {
-    std::env::var("DM_SCOPE").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    std::env::var("DM_SCOPE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 /// The global `--scope` flag of this invocation, recorded by `main` before any Memory opens.
@@ -406,7 +511,10 @@ pub fn set_cli_write_scope(scope: String) {
 /// write. None = unset (the token's own default applies, and a tenant that requires an
 /// explicit write scope refuses the write).
 pub fn write_scope() -> Option<String> {
-    resolve_write_scope(CLI_WRITE_SCOPE.get().map(String::as_str), std::env::var("DM_WRITE_SCOPE").ok())
+    resolve_write_scope(
+        CLI_WRITE_SCOPE.get().map(String::as_str),
+        std::env::var("DM_WRITE_SCOPE").ok(),
+    )
 }
 
 fn resolve_write_scope(cli: Option<&str>, env: Option<String>) -> Option<String> {
@@ -433,7 +541,9 @@ pub fn import_manifest_key(file: &str) -> String {
 }
 
 pub fn import_manifest_load() -> std::collections::HashMap<String, String> {
-    let Ok(dir) = data_dir() else { return Default::default() };
+    let Ok(dir) = data_dir() else {
+        return Default::default();
+    };
     std::fs::read_to_string(dir.join("import-manifest.json"))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -497,7 +607,10 @@ pub fn require_model() -> bool {
 /// Required unless explicitly opted out: only `0`, `false` and `no` turn it off; unset, empty and
 /// any other value (`1`, `off`, a typo) keep the model required.
 fn parse_require_model(v: Option<&str>) -> bool {
-    !matches!(v.map(|s| s.trim().to_ascii_lowercase()).as_deref(), Some("0" | "false" | "no"))
+    !matches!(
+        v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "no")
+    )
 }
 
 /// `DM_REQUIRE_VECTORS`: a tenant whose vector index cannot open fails to open (its requests
@@ -511,14 +624,24 @@ pub fn require_vectors() -> bool {
 /// so a burst of saves must queue for the model instead of all running together. Default:
 /// half the CPUs, between 1 and 2.
 pub fn embed_concurrency() -> usize {
-    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-    parse_concurrency("DM_EMBED_CONCURRENCY", std::env::var("DM_EMBED_CONCURRENCY").ok().as_deref(), (cpus / 2).clamp(1, 2))
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    parse_concurrency(
+        "DM_EMBED_CONCURRENCY",
+        std::env::var("DM_EMBED_CONCURRENCY").ok().as_deref(),
+        (cpus / 2).clamp(1, 2),
+    )
 }
 
 /// `DM_EMBED_QUERY_CONCURRENCY`: how many recall queries `dmem serve` embeds at once. Queries
 /// have their own permits, so a recall never queues behind long saves. Default 2.
 pub fn embed_query_concurrency() -> usize {
-    parse_concurrency("DM_EMBED_QUERY_CONCURRENCY", std::env::var("DM_EMBED_QUERY_CONCURRENCY").ok().as_deref(), 2)
+    parse_concurrency(
+        "DM_EMBED_QUERY_CONCURRENCY",
+        std::env::var("DM_EMBED_QUERY_CONCURRENCY").ok().as_deref(),
+        2,
+    )
 }
 
 /// A permit count from 1 to 64; unset or empty is `default`, anything else warns and uses it.
@@ -583,7 +706,10 @@ mod tests {
         std::env::remove_var("DM_TENANT");
         std::env::remove_var("DM_DATA_DIR");
         assert!(!t.is_empty(), "empty DM_TENANT must not win");
-        assert!(d.unwrap().is_absolute(), "empty DM_DATA_DIR must not give a relative dir");
+        assert!(
+            d.unwrap().is_absolute(),
+            "empty DM_DATA_DIR must not give a relative dir"
+        );
     }
 
     #[test]
@@ -595,7 +721,9 @@ mod tests {
         for bad in ["0", "65", "-1", "two", "1.5"] {
             assert_eq!(parse_concurrency("X", Some(bad), 2), 2, "{bad}");
         }
-        assert!((1..=2).contains(&embed_concurrency()) || std::env::var("DM_EMBED_CONCURRENCY").is_ok());
+        assert!(
+            (1..=2).contains(&embed_concurrency()) || std::env::var("DM_EMBED_CONCURRENCY").is_ok()
+        );
     }
 
     #[test]
@@ -612,8 +740,13 @@ mod tests {
     #[test]
     fn the_model_is_required_unless_explicitly_opted_out() {
         assert!(parse_require_model(None), "unset: required");
-        for on in ["", " ", "1", "true", "yes", "on", "off", "required", "treu", "00"] {
-            assert!(parse_require_model(Some(on)), "{on:?} keeps the model required");
+        for on in [
+            "", " ", "1", "true", "yes", "on", "off", "required", "treu", "00",
+        ] {
+            assert!(
+                parse_require_model(Some(on)),
+                "{on:?} keeps the model required"
+            );
         }
         for off in ["0", "false", "no", "FALSE", " No ", "0\n"] {
             assert!(!parse_require_model(Some(off)), "{off:?} opts out");
@@ -622,7 +755,10 @@ mod tests {
 
     #[test]
     fn save_nudge_default_off_env_opt_in() {
-        assert!(!parse_save_nudge(None), "unset -> nudge off (protocol layer already covers it)");
+        assert!(
+            !parse_save_nudge(None),
+            "unset -> nudge off (protocol layer already covers it)"
+        );
         for on in ["1", "on", "true", "yes", "ON", " 1 "] {
             assert!(parse_save_nudge(Some(on)), "{on:?} should enable");
         }
@@ -634,13 +770,30 @@ mod tests {
     #[test]
     fn only_the_flag_names_a_global_write_an_empty_env_is_unset() {
         assert_eq!(parse_write_scope(None), None, "unset: the token's default");
-        assert_eq!(parse_write_scope(Some(String::new())), None, "an empty DM_WRITE_SCOPE is unset, not global");
+        assert_eq!(
+            parse_write_scope(Some(String::new())),
+            None,
+            "an empty DM_WRITE_SCOPE is unset, not global"
+        );
         assert_eq!(parse_write_scope(Some("  ".into())), None, "blank too");
-        assert_eq!(parse_write_scope(Some(" room:x ".into())), Some("room:x".into()), "trimmed");
+        assert_eq!(
+            parse_write_scope(Some(" room:x ".into())),
+            Some("room:x".into()),
+            "trimmed"
+        );
         // --scope wins over the environment, and '' from the flag IS a deliberate global write
-        assert_eq!(resolve_write_scope(Some(""), Some("room:x".into())), Some(String::new()));
-        assert_eq!(resolve_write_scope(Some(" room:y "), None), Some("room:y".into()));
-        assert_eq!(resolve_write_scope(None, Some("room:x".into())), Some("room:x".into()));
+        assert_eq!(
+            resolve_write_scope(Some(""), Some("room:x".into())),
+            Some(String::new())
+        );
+        assert_eq!(
+            resolve_write_scope(Some(" room:y "), None),
+            Some("room:y".into())
+        );
+        assert_eq!(
+            resolve_write_scope(None, Some("room:x".into())),
+            Some("room:x".into())
+        );
         assert_eq!(resolve_write_scope(None, Some(String::new())), None);
     }
 
@@ -672,8 +825,14 @@ mod tests {
         assert!(parse_recall_floor(Some("on")).enabled);
         // explicit off values disable, keeping the same thresholds otherwise
         for off in ["0", "off", "false", "no", "OFF", " 0 "] {
-            assert!(!parse_recall_floor(Some(off)).enabled, "{off:?} should disable");
-            assert_eq!(parse_recall_floor(Some(off)).abs_cosine, RecallFloor::DEFAULTS.abs_cosine);
+            assert!(
+                !parse_recall_floor(Some(off)).enabled,
+                "{off:?} should disable"
+            );
+            assert_eq!(
+                parse_recall_floor(Some(off)).abs_cosine,
+                RecallFloor::DEFAULTS.abs_cosine
+            );
         }
     }
 
@@ -684,9 +843,17 @@ mod tests {
         assert_eq!(parse_expand_depth(Some("2")), 2);
         assert_eq!(parse_expand_depth(Some("99")), 5, "capped at 5");
         for off in ["0", "off", "false", "no", "OFF", " 0 "] {
-            assert_eq!(parse_expand_depth(Some(off)), 0, "{off:?} should disable expansion");
+            assert_eq!(
+                parse_expand_depth(Some(off)),
+                0,
+                "{off:?} should disable expansion"
+            );
         }
-        assert_eq!(parse_expand_depth(Some("garbage")), 1, "unparseable falls back to 1");
+        assert_eq!(
+            parse_expand_depth(Some("garbage")),
+            1,
+            "unparseable falls back to 1"
+        );
     }
 
     #[test]
@@ -694,15 +861,30 @@ mod tests {
         assert_eq!(parse_recall_decay(None), 0.5, "unset defaults to 0.5");
         assert_eq!(parse_recall_decay(Some("")), 0.5);
         assert_eq!(parse_recall_decay(Some("0.3")), 0.3);
-        assert_eq!(parse_recall_decay(Some("1")), 1.0, "1.0 disables the hop penalty");
+        assert_eq!(
+            parse_recall_decay(Some("1")),
+            1.0,
+            "1.0 disables the hop penalty"
+        );
         for bad in ["0", "-0.2", "1.5", "garbage"] {
-            assert_eq!(parse_recall_decay(Some(bad)), 0.5, "{bad:?} falls back to the default");
+            assert_eq!(
+                parse_recall_decay(Some(bad)),
+                0.5,
+                "{bad:?} falls back to the default"
+            );
         }
     }
 
     #[test]
     fn server_link_resolution_precedence() {
-        let cfg = || ServerLink { url: "https://cfg".into(), token: "ctok".into(), insecure: true, ca_cert: Some("/ca.pem".into()), client_cert: None, client_key: None };
+        let cfg = || ServerLink {
+            url: "https://cfg".into(),
+            token: "ctok".into(),
+            insecure: true,
+            ca_cert: Some("/ca.pem".into()),
+            client_cert: None,
+            client_key: None,
+        };
         let r = |ep: Option<&str>, tok: Option<&str>, cfg: Option<ServerLink>| {
             resolve_server_link(ep.map(Into::into), tok.map(Into::into), None, None, cfg)
         };
@@ -712,10 +894,18 @@ mod tests {
         assert_eq!(l.token, "ctok");
         assert!(l.insecure && l.ca_cert.as_deref() == Some("/ca.pem"));
         // DM_TOKEN overrides the config token
-        assert_eq!(r(Some("https://flag"), Some("etok"), Some(cfg())).unwrap().token, "etok");
+        assert_eq!(
+            r(Some("https://flag"), Some("etok"), Some(cfg()))
+                .unwrap()
+                .token,
+            "etok"
+        );
         // endpoint with no config -> empty token
         let l = r(Some("https://flag"), None, None).unwrap();
-        assert_eq!((l.url.as_str(), l.token.as_str(), l.insecure), ("https://flag", "", false));
+        assert_eq!(
+            (l.url.as_str(), l.token.as_str(), l.insecure),
+            ("https://flag", "", false)
+        );
         // no endpoint, config only -> config url + token
         let l = r(None, None, Some(cfg())).unwrap();
         assert_eq!((l.url.as_str(), l.token.as_str()), ("https://cfg", "ctok"));
@@ -728,21 +918,49 @@ mod tests {
     #[test]
     fn client_cert_env_overrides_the_config_field_by_field() {
         let cfg = || ServerLink {
-            url: "https://cfg".into(), token: "t".into(), insecure: false, ca_cert: None,
-            client_cert: Some("/cfg/c.pem".into()), client_key: Some("/cfg/k.pem".into()),
+            url: "https://cfg".into(),
+            token: "t".into(),
+            insecure: false,
+            ca_cert: None,
+            client_cert: Some("/cfg/c.pem".into()),
+            client_key: Some("/cfg/k.pem".into()),
         };
         let pair = |l: &ServerLink| (l.client_cert.clone(), l.client_key.clone());
         // nothing in the environment: the config's pair
         let l = resolve_server_link(None, None, None, None, Some(cfg())).unwrap();
-        assert_eq!(pair(&l), (Some("/cfg/c.pem".into()), Some("/cfg/k.pem".into())));
+        assert_eq!(
+            pair(&l),
+            (Some("/cfg/c.pem".into()), Some("/cfg/k.pem".into()))
+        );
         // one field overridden, the other kept
-        let l = resolve_server_link(None, None, Some("/env/c.pem".into()), None, Some(cfg())).unwrap();
-        assert_eq!(pair(&l), (Some("/env/c.pem".into()), Some("/cfg/k.pem".into())));
+        let l =
+            resolve_server_link(None, None, Some("/env/c.pem".into()), None, Some(cfg())).unwrap();
+        assert_eq!(
+            pair(&l),
+            (Some("/env/c.pem".into()), Some("/cfg/k.pem".into()))
+        );
         // an endpoint (the --endpoint flag) inherits the config's pair, and the env still wins
-        let l = resolve_server_link(Some("https://flag".into()), None, None, Some("/env/k.pem".into()), Some(cfg())).unwrap();
-        assert_eq!(pair(&l), (Some("/cfg/c.pem".into()), Some("/env/k.pem".into())));
+        let l = resolve_server_link(
+            Some("https://flag".into()),
+            None,
+            None,
+            Some("/env/k.pem".into()),
+            Some(cfg()),
+        )
+        .unwrap();
+        assert_eq!(
+            pair(&l),
+            (Some("/cfg/c.pem".into()), Some("/env/k.pem".into()))
+        );
         // env only, no config at all
-        let l = resolve_server_link(Some("https://flag".into()), None, Some("/e/c".into()), Some("/e/k".into()), None).unwrap();
+        let l = resolve_server_link(
+            Some("https://flag".into()),
+            None,
+            Some("/e/c".into()),
+            Some("/e/k".into()),
+            None,
+        )
+        .unwrap();
         assert_eq!(pair(&l), (Some("/e/c".into()), Some("/e/k".into())));
     }
 
@@ -772,5 +990,167 @@ mod tests {
         write_secret(&p, "token = \"y\"\n").unwrap();
         let mode2 = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode2, 0o600, "rewrite must re-tighten to 0600");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_secret_keeps_the_owner_when_root_rewrites_under_sudo() {
+        use std::os::unix::fs::MetadataExt;
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skipped: needs euid 0 (run as root or under `unshare -r`)");
+            return;
+        }
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = crate::testutil::tmp_dir("cfg");
+        std::fs::create_dir_all(&dir).unwrap();
+        // the parent must be the user's too (rule 3), so chown the dir as well
+        std::os::unix::fs::chown(&dir, Some(1000), Some(1000)).unwrap();
+        let p = dir.join("config.toml");
+        std::fs::write(&p, "old = true\n").unwrap();
+        std::os::unix::fs::chown(&p, Some(1000), Some(1000)).unwrap();
+        std::env::set_var("SUDO_UID", "1000");
+        let r = write_secret(&p, "token = \"x\"\n");
+        std::env::remove_var("SUDO_UID");
+        r.unwrap();
+        let md = std::fs::metadata(&p).unwrap();
+        assert_eq!(md.uid(), 1000, "sudo rewrite must keep the user's owner");
+        assert_eq!(md.gid(), 1000, "sudo rewrite must keep the user's group");
+        assert_eq!(md.mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "token = \"x\"\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_secret_root_without_sudo_uid_leaves_root_owner() {
+        use std::os::unix::fs::MetadataExt;
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skipped: needs euid 0 (run as root or under `unshare -r`)");
+            return;
+        }
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = crate::testutil::tmp_dir("cfg");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::chown(&dir, Some(1000), Some(1000)).unwrap();
+        let p = dir.join("config.toml");
+        std::fs::write(&p, "old = true\n").unwrap();
+        std::os::unix::fs::chown(&p, Some(1000), Some(1000)).unwrap();
+        std::env::remove_var("SUDO_UID");
+        write_secret(&p, "token = \"x\"\n").unwrap();
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().uid(),
+            0,
+            "without sudo, the file stays owned by the process"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inherit_owner_rules() {
+        let ok = Ent {
+            regular: true,
+            uid: 1000,
+            gid: 1000,
+            mode: 0o100600,
+        };
+        let dir = Ent {
+            regular: false,
+            uid: 1000,
+            gid: 1000,
+            mode: 0o040700,
+        };
+        let s = Some(1000);
+        assert_eq!(inherit_owner(Some(ok), dir, s), Some((1000, 1000)));
+        assert_eq!(
+            inherit_owner(
+                Some(Ent {
+                    regular: false,
+                    ..ok
+                }),
+                dir,
+                s
+            ),
+            None,
+            "a symlink (or dir/special) is never inherited"
+        );
+        assert_eq!(inherit_owner(Some(ok), dir, None), None, "no SUDO_UID");
+        assert_eq!(
+            inherit_owner(Some(Ent { uid: 1001, ..ok }), dir, s),
+            None,
+            "owner must be the sudo caller"
+        );
+        assert_eq!(
+            inherit_owner(
+                Some(ok),
+                Ent {
+                    mode: 0o040770,
+                    ..dir
+                },
+                s
+            ),
+            None,
+            "group-writable parent"
+        );
+        assert_eq!(
+            inherit_owner(Some(ok), Ent { uid: 0, ..dir }, s),
+            None,
+            "parent owned by someone else"
+        );
+        assert_eq!(inherit_owner(None, dir, s), None, "no existing target");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_secret_replaces_a_symlink_at_the_target_and_leaves_its_destination() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = crate::testutil::tmp_dir("cfg");
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.toml");
+        std::fs::write(&victim, "keep\n").unwrap();
+        let before = std::fs::metadata(&victim).unwrap().uid();
+        let p = dir.join("config.toml");
+        std::os::unix::fs::symlink(&victim, &p).unwrap();
+        write_secret(&p, "token = \"x\"\n").unwrap();
+        assert!(
+            !std::fs::symlink_metadata(&p)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "rename must replace the link itself, not write through it"
+        );
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "token = \"x\"\n");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep\n");
+        assert_eq!(std::fs::metadata(&victim).unwrap().uid(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_secret_refuses_a_symlink_at_the_temp_path() {
+        let dir = crate::testutil::tmp_dir("cfg");
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.toml");
+        std::fs::write(&victim, "keep\n").unwrap();
+        let p = dir.join("config.toml");
+        let tmp = dir.join(format!(".config.toml.tmp.{}", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &tmp).unwrap();
+        assert!(write_secret(&p, "token = \"x\"\n").is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep\n");
+        assert!(!p.exists(), "no secret may land at the target on error");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_secret_as_owner_keeps_owner_and_0600_on_overwrite() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = crate::testutil::tmp_dir("cfg");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.toml");
+        write_secret(&p, "token = \"a\"\n").unwrap();
+        let uid = std::fs::metadata(&p).unwrap().uid();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_secret(&p, "token = \"b\"\n").unwrap();
+        let md = std::fs::metadata(&p).unwrap();
+        assert_eq!(md.uid(), uid, "owner must stay the caller");
+        assert_eq!(md.mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "token = \"b\"\n");
     }
 }

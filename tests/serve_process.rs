@@ -48,7 +48,11 @@ fn scratch(tag: &str) -> Scratch {
 }
 
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
 }
 
 pub const TENANT_TOKEN: &str = "tenant-secret-0123456789abcdef";
@@ -115,7 +119,13 @@ impl Serve {
                 l.push('\n');
             }
         });
-        Serve { child, data: data.to_path_buf(), addr, log, root: root.to_path_buf() }
+        Serve {
+            child,
+            data: data.to_path_buf(),
+            addr,
+            log,
+            root: root.to_path_buf(),
+        }
     }
 
     pub fn log(&self) -> String {
@@ -193,11 +203,20 @@ impl Drop for Serve {
 }
 
 /// One plain HTTP/1.1 request (`Connection: close`): (status, body).
-pub fn http(addr: &str, method: &str, path: &str, token: Option<&str>, body: Option<&str>) -> std::io::Result<(u16, String)> {
+pub fn http(
+    addr: &str,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&str>,
+) -> std::io::Result<(u16, String)> {
     let mut s = TcpStream::connect(addr)?;
     s.set_read_timeout(Some(Duration::from_secs(600)))?;
     let body = body.unwrap_or("");
-    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n", body.len());
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
     if !body.is_empty() {
         req.push_str("Content-Type: application/json\r\n");
     }
@@ -215,7 +234,10 @@ pub fn http(addr: &str, method: &str, path: &str, token: Option<&str>, body: Opt
         .nth(1)
         .and_then(|c| c.parse::<u16>().ok())
         .ok_or_else(|| std::io::Error::other(format!("no status line in {text:?}")))?;
-    let body = text.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
+    let body = text
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_string())
+        .unwrap_or_default();
     Ok((status, body))
 }
 
@@ -265,14 +287,25 @@ fn serve_creates_only_owner_only_files() {
     assert!(s.wait_log("listening on https://", 300), "{}", s.log());
     s.kill();
     let files = modes_under(&s.data);
-    assert!(files.iter().any(|(p, _)| p.ends_with("iam.db")), "{files:?}");
-    assert!(files.iter().any(|(p, _)| p.ends_with("tls/key.pem")), "{files:?}");
+    assert!(
+        files.iter().any(|(p, _)| p.ends_with("iam.db")),
+        "{files:?}"
+    );
+    assert!(
+        files.iter().any(|(p, _)| p.ends_with("tls/key.pem")),
+        "{files:?}"
+    );
     for (p, mode) in &files {
         if p.ends_with("tls/cert.pem") {
             assert_eq!(*mode, 0o644, "the public certificate stays readable");
             continue;
         }
-        assert_eq!(mode & 0o077, 0, "{} is {mode:03o}, not owner-only", p.display());
+        assert_eq!(
+            mode & 0o077,
+            0,
+            "{} is {mode:03o}, not owner-only",
+            p.display()
+        );
     }
 }
 
@@ -283,10 +316,27 @@ fn start_up_guards_refuse_cleartext_public_bind_and_half_tls() {
     let root = scratch("guards");
     let (st, _, err) = run_dmem(&root, &[], &["serve", "--addr", "0.0.0.0:0"], "");
     assert!(!st.success(), "{err}");
-    assert!(err.contains("refusing to serve plain HTTP on non-loopback"), "{err}");
-    let (st, _, err) = run_dmem(&root, &[], &["serve", "--addr", "127.0.0.1:0", "--tls-cert", "/nonexistent/cert.pem"], "");
+    assert!(
+        err.contains("refusing to serve plain HTTP on non-loopback"),
+        "{err}"
+    );
+    let (st, _, err) = run_dmem(
+        &root,
+        &[],
+        &[
+            "serve",
+            "--addr",
+            "127.0.0.1:0",
+            "--tls-cert",
+            "/nonexistent/cert.pem",
+        ],
+        "",
+    );
     assert!(!st.success(), "{err}");
-    assert!(err.contains("--tls-cert and --tls-key must be given together"), "{err}");
+    assert!(
+        err.contains("--tls-cert and --tls-key must be given together"),
+        "{err}"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -300,10 +350,18 @@ fn a_busy_port_fails_before_the_certificate_is_written() {
     let owned = model_unavailable_env(&root);
     let mut env = as_refs(&owned);
     env.push(("DM_REQUIRE_MODEL", "0"));
-    let (st, _, err) = run_dmem(&root, &env, &["serve", "--addr", &addr, "--tls-generate"], "");
+    let (st, _, err) = run_dmem(
+        &root,
+        &env,
+        &["serve", "--addr", &addr, "--tls-generate"],
+        "",
+    );
     assert!(!st.success(), "{err}");
     assert!(err.contains("bind "), "{err}");
-    assert!(!root.join("data/tls").exists(), "no certificate before the bind: {err}");
+    assert!(
+        !root.join("data/tls").exists(),
+        "no certificate before the bind: {err}"
+    );
     drop(held);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -329,7 +387,10 @@ fn a_hostname_address_binds() {
     }
     let mut child = cmd.spawn().expect("spawn dmem serve");
     let mut log = String::new();
-    for line in BufReader::new(child.stderr.take().unwrap()).lines().map_while(Result::ok) {
+    for line in BufReader::new(child.stderr.take().unwrap())
+        .lines()
+        .map_while(Result::ok)
+    {
         log.push_str(&line);
         log.push('\n');
         if line.contains("serving plain HTTP on http://localhost:0") || line.contains("bad addr") {
@@ -338,7 +399,10 @@ fn a_hostname_address_binds() {
     }
     let _ = child.kill();
     let _ = child.wait();
-    assert!(log.contains("serving plain HTTP on http://localhost:0"), "{log}");
+    assert!(
+        log.contains("serving plain HTTP on http://localhost:0"),
+        "{log}"
+    );
     assert!(!log.contains("bad addr"), "{log}");
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -352,12 +416,27 @@ fn tenant_files_are_owner_only() {
     let mut s = Serve::start(&root, &[], &[]);
     unsafe { libc::umask(before) };
     s.wait_healthy(300);
-    let (st, body) = http(&s.addr, "POST", "/remember", Some(TENANT_TOKEN), Some(r#"{"text":"umask probe note"}"#)).unwrap();
+    let (st, body) = http(
+        &s.addr,
+        "POST",
+        "/remember",
+        Some(TENANT_TOKEN),
+        Some(r#"{"text":"umask probe note"}"#),
+    )
+    .unwrap();
     assert_eq!(st, 200, "{body}");
     let files = modes_under(&s.data);
-    assert!(files.iter().any(|(p, _)| p.ends_with("tenants/t.db-wal")), "{files:?}");
+    assert!(
+        files.iter().any(|(p, _)| p.ends_with("tenants/t.db-wal")),
+        "{files:?}"
+    );
     for (p, mode) in &files {
-        assert_eq!(mode & 0o077, 0, "{} is {mode:03o}, not owner-only", p.display());
+        assert_eq!(
+            mode & 0o077,
+            0,
+            "{} is {mode:03o}, not owner-only",
+            p.display()
+        );
     }
     s.kill();
 }
@@ -376,7 +455,10 @@ fn admin_token_from_env_is_never_printed_or_written() {
     s.kill();
     let log = s.log();
     assert!(!log.contains("ROOT ADMIN"), "{log}");
-    assert!(!log.contains("dmem_"), "no minted token text in the log: {log}");
+    assert!(
+        !log.contains("dmem_"),
+        "no minted token text in the log: {log}"
+    );
     assert!(!s.data.join("admin.token").exists());
 
     // set but empty: still nothing minted, printed or written
@@ -385,7 +467,11 @@ fn admin_token_from_env_is_never_printed_or_written() {
     s.wait_healthy(300);
     s.kill();
     assert!(!s.log().contains("ROOT ADMIN"), "{}", s.log());
-    assert!(s.log().contains("DM_ADMIN_TOKEN is set but empty"), "{}", s.log());
+    assert!(
+        s.log().contains("DM_ADMIN_TOKEN is set but empty"),
+        "{}",
+        s.log()
+    );
     assert!(!s.data.join("admin.token").exists());
 
     // control: unset on a fresh data dir mints, prints and writes the bootstrap token
@@ -393,7 +479,11 @@ fn admin_token_from_env_is_never_printed_or_written() {
     let mut s = Serve::start(&root, &[], &[]);
     s.wait_healthy(300);
     s.kill();
-    assert!(s.log().contains("generated ROOT ADMIN token"), "{}", s.log());
+    assert!(
+        s.log().contains("generated ROOT ADMIN token"),
+        "{}",
+        s.log()
+    );
     assert!(s.data.join("admin.token").exists());
 }
 
@@ -407,7 +497,10 @@ fn model_unavailable_env(root: &Path) -> Vec<(&'static str, String)> {
     vec![
         ("HOME", home.display().to_string()),
         ("HF_HOME", home.join("hf").display().to_string()),
-        ("HUGGINGFACE_HUB_CACHE", home.join("hf/hub").display().to_string()),
+        (
+            "HUGGINGFACE_HUB_CACHE",
+            home.join("hf/hub").display().to_string(),
+        ),
         ("HTTPS_PROXY", dead.clone()),
         ("HTTP_PROXY", dead.clone()),
         ("ALL_PROXY", dead.clone()),
@@ -439,7 +532,10 @@ fn require_model_refuses_to_start_on_the_placeholder_embedder() {
     assert!(!st.success(), "must not start: {}", s.log());
     assert!(s.log().contains("DM_REQUIRE_MODEL is set"), "{}", s.log());
     assert!(s.log().contains("refusing to start"), "{}", s.log());
-    assert!(http(&s.addr, "GET", "/healthz", None, None).is_err(), "nothing listens");
+    assert!(
+        http(&s.addr, "GET", "/healthz", None, None).is_err(),
+        "nothing listens"
+    );
 
     let root = scratch("reqmodel-ctl");
     let env = model_unavailable_env(&root);
@@ -448,16 +544,28 @@ fn require_model_refuses_to_start_on_the_placeholder_embedder() {
     opted_out.extend([("DM_REQUIRE_MODEL", "0"), ("DM_ADMIN_TOKEN", admin)]);
     let mut s = Serve::start(&root, &opted_out, &[]);
     s.wait_healthy(300);
-    assert!(s.log().contains("placeholder hash embedder is active"), "{}", s.log());
+    assert!(
+        s.log().contains("placeholder hash embedder is active"),
+        "{}",
+        s.log()
+    );
     // one loud line, once
-    assert_eq!(s.log().matches("WARNING memory recall is degraded").count(), 1, "{}", s.log());
+    assert_eq!(
+        s.log().matches("WARNING memory recall is degraded").count(),
+        1,
+        "{}",
+        s.log()
+    );
     // P0-3: live but not ready, and /readyz says which check fails
     let (st, body) = readyz_settled(&s.addr);
     assert_eq!(st, 503, "{body}");
     assert!(body.contains(r#""failing":["embedder"]"#), "{body}");
     assert_eq!(http(&s.addr, "GET", "/healthz", None, None).unwrap().0, 200);
     let (_, body) = http(&s.addr, "GET", "/readyz", Some(admin), None).unwrap();
-    assert!(body.contains("degraded: placeholder embedder"), "the admin token sees why: {body}");
+    assert!(
+        body.contains("degraded: placeholder embedder"),
+        "the admin token sees why: {body}"
+    );
     s.kill();
 }
 
@@ -474,12 +582,33 @@ fn require_vectors_fails_a_tenant_whose_vector_index_cannot_open() {
     let root = scratch("reqvec-off");
     let mut s = Serve::start_on(&root, &data, &[], &[]);
     s.wait_healthy(300);
-    let (st, body) = http(&s.addr, "POST", "/remember", Some(TENANT_TOKEN), Some(r#"{"text":"zrv keyword only note"}"#)).unwrap();
+    let (st, body) = http(
+        &s.addr,
+        "POST",
+        "/remember",
+        Some(TENANT_TOKEN),
+        Some(r#"{"text":"zrv keyword only note"}"#),
+    )
+    .unwrap();
     assert_eq!(st, 200, "{body}");
-    let (st, body) = http(&s.addr, "POST", "/recall", Some(TENANT_TOKEN), Some(r#"{"query":"zrv keyword"}"#)).unwrap();
+    let (st, body) = http(
+        &s.addr,
+        "POST",
+        "/recall",
+        Some(TENANT_TOKEN),
+        Some(r#"{"query":"zrv keyword"}"#),
+    )
+    .unwrap();
     assert_eq!(st, 200, "{body}");
-    assert!(body.contains("zrv keyword only note"), "keyword-only recall still answers: {body}");
-    assert!(s.log().contains("falling back to keyword-only recall"), "{}", s.log());
+    assert!(
+        body.contains("zrv keyword only note"),
+        "keyword-only recall still answers: {body}"
+    );
+    assert!(
+        s.log().contains("falling back to keyword-only recall"),
+        "{}",
+        s.log()
+    );
     // P0-3: the degraded tenant makes the server not ready (without naming it in the body)
     let (st, body) = readyz_settled(&s.addr);
     assert_eq!(st, 503, "{body}");
@@ -490,14 +619,31 @@ fn require_vectors_fails_a_tenant_whose_vector_index_cannot_open() {
     let root = scratch("reqvec-on");
     let mut s = Serve::start_on(&root, &data, &[("DM_REQUIRE_VECTORS", "1")], &[]);
     s.wait_healthy(300);
-    let (st, body) = http(&s.addr, "POST", "/recall", Some(TENANT_TOKEN), Some(r#"{"query":"zrv keyword"}"#)).unwrap();
+    let (st, body) = http(
+        &s.addr,
+        "POST",
+        "/recall",
+        Some(TENANT_TOKEN),
+        Some(r#"{"query":"zrv keyword"}"#),
+    )
+    .unwrap();
     assert_eq!(st, 500, "the tenant fails instead of degrading: {body}");
     assert!(!body.contains("zrv"), "{body}");
-    let (st, _) = http(&s.addr, "POST", "/remember", Some(TENANT_TOKEN), Some(r#"{"text":"zrv not stored"}"#)).unwrap();
+    let (st, _) = http(
+        &s.addr,
+        "POST",
+        "/remember",
+        Some(TENANT_TOKEN),
+        Some(r#"{"text":"zrv not stored"}"#),
+    )
+    .unwrap();
     assert_eq!(st, 500);
     assert!(s.log().contains("DM_REQUIRE_VECTORS is set"), "{}", s.log());
     let (st, body) = readyz_settled(&s.addr);
-    assert_eq!(st, 503, "a refused tenant counts as one without a vector index: {body}");
+    assert_eq!(
+        st, 503,
+        "a refused tenant counts as one without a vector index: {body}"
+    );
     assert!(body.contains(r#""failing":["vectors"]"#), "{body}");
     s.kill();
     let _ = std::fs::remove_dir_all(&shared);
@@ -531,19 +677,38 @@ fn a_vector_index_that_could_not_open_heals_without_a_restart() {
     std::fs::write(&blocker, "not a vector index").unwrap();
     let mut s = Serve::start_on(&root, &data, &[], &[]);
     s.wait_healthy(300);
-    let (st, body) = http(&s.addr, "POST", "/remember", Some(TENANT_TOKEN), Some(r#"{"text":"zvh saved while keyword only"}"#)).unwrap();
+    let (st, body) = http(
+        &s.addr,
+        "POST",
+        "/remember",
+        Some(TENANT_TOKEN),
+        Some(r#"{"text":"zvh saved while keyword only"}"#),
+    )
+    .unwrap();
     assert_eq!(st, 200, "{body}");
     let (st, body) = readyz_settled(&s.addr);
     assert_eq!(st, 503, "{body}");
     assert!(body.contains(r#""vectors":"fail""#), "{body}");
     std::fs::remove_file(&blocker).unwrap();
     let (_, body) = wait_check_passes(&s.addr, "vectors", 60);
-    assert!(!body.contains(r#""vectors":"fail""#), "never healed: {body}\n{}", s.log());
-    assert!(s.wait_log("vector index opened on retry", 10), "{}", s.log());
+    assert!(
+        !body.contains(r#""vectors":"fail""#),
+        "never healed: {body}\n{}",
+        s.log()
+    );
+    assert!(
+        s.wait_log("vector index opened on retry", 10),
+        "{}",
+        s.log()
+    );
     assert!(s.wait_log("re-embedded 1 record(s)", 30), "{}", s.log());
     s.signal(libc::SIGTERM);
     assert!(s.wait_exit(60).success(), "{}", s.log());
-    assert_eq!(uris_in_vector_index(&data, "t").len(), 1, "the keyword-only save has its vector now");
+    assert_eq!(
+        uris_in_vector_index(&data, "t").len(),
+        1,
+        "the keyword-only save has its vector now"
+    );
 
     // restart with the index blocked again: the start-up pass opens the tenant (it has a
     // database) and readiness fails before any request reaches it
@@ -554,8 +719,17 @@ fn a_vector_index_that_could_not_open_heals_without_a_restart() {
     s.wait_healthy(300);
     let (st, body) = readyz_settled(&s.addr);
     assert_eq!(st, 503, "{body}");
-    assert!(body.contains(r#""vectors":"fail""#), "judged at start-up: {body}\n{}", s.log());
-    assert!(s.log().contains("start-up checks done (1 known tenant(s) opened)"), "{}", s.log());
+    assert!(
+        body.contains(r#""vectors":"fail""#),
+        "judged at start-up: {body}\n{}",
+        s.log()
+    );
+    assert!(
+        s.log()
+            .contains("start-up checks done (1 known tenant(s) opened)"),
+        "{}",
+        s.log()
+    );
     s.kill();
     let _ = std::fs::remove_dir_all(&shared);
 }
@@ -577,7 +751,12 @@ fn wait_refused(addr: &str) -> bool {
 fn uris_in_vector_index(data: &Path, tenant: &str) -> Vec<String> {
     let idx = dm_lite::zvec_index::ZvecIndex::open(&data.join("vectors").join(tenant)).unwrap();
     let probe = vec![1.0 / (dm_lite::embedder::DIM as f32).sqrt(); dm_lite::embedder::DIM];
-    let mut uris: Vec<String> = idx.search(&probe, 50).unwrap().into_iter().map(|h| h.uri).collect();
+    let mut uris: Vec<String> = idx
+        .search(&probe, 50)
+        .unwrap()
+        .into_iter()
+        .map(|h| h.uri)
+        .collect();
     uris.sort();
     uris
 }
@@ -585,8 +764,13 @@ fn uris_in_vector_index(data: &Path, tenant: &str) -> Vec<String> {
 /// Live bodies in the tenant's database on disk.
 fn live_bodies(data: &Path, tenant: &str) -> Vec<String> {
     let c = rusqlite::Connection::open(data.join("tenants").join(format!("{tenant}.db"))).unwrap();
-    let mut st = c.prepare("SELECT body FROM entries WHERE system_to_ms IS NULL ORDER BY body").unwrap();
-    st.query_map([], |r| r.get::<_, String>(0)).unwrap().map(|r| r.unwrap()).collect()
+    let mut st = c
+        .prepare("SELECT body FROM entries WHERE system_to_ms IS NULL ORDER BY body")
+        .unwrap();
+    st.query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect()
 }
 
 // P0-2: SIGTERM on the plain path. The server stops accepting at once, lets the request already
@@ -597,7 +781,14 @@ fn sigterm_drains_the_request_in_flight_then_flushes_and_exits_cleanly() {
     let root = scratch("sigterm");
     let mut s = Serve::start(&root, &[], &[]);
     s.wait_healthy(300);
-    let (st, body) = http(&s.addr, "POST", "/remember", Some(TENANT_TOKEN), Some(r#"{"text":"zst saved before the stop"}"#)).unwrap();
+    let (st, body) = http(
+        &s.addr,
+        "POST",
+        "/remember",
+        Some(TENANT_TOKEN),
+        Some(r#"{"text":"zst saved before the stop"}"#),
+    )
+    .unwrap();
     assert_eq!(st, 200, "{body}");
     // P0-3: a healthy server with its model loaded is ready (the suite needs the model cached,
     // as the embedder tests do; on the placeholder /readyz is rightly 503)
@@ -623,12 +814,23 @@ fn sigterm_drains_the_request_in_flight_then_flushes_and_exits_cleanly() {
     std::thread::sleep(Duration::from_millis(300));
     s.signal(libc::SIGTERM);
     assert!(s.wait_log("SIGTERM received", 30), "{}", s.log());
-    assert!(s.log().contains("draining 1 in-flight request(s)"), "{}", s.log());
-    assert!(wait_refused(&s.addr), "still accepting connections after SIGTERM:\n{}", s.log());
+    assert!(
+        s.log().contains("draining 1 in-flight request(s)"),
+        "{}",
+        s.log()
+    );
+    assert!(
+        wait_refused(&s.addr),
+        "still accepting connections after SIGTERM:\n{}",
+        s.log()
+    );
     c.write_all(tail.as_bytes()).unwrap();
     let mut resp = String::new();
     c.read_to_string(&mut resp).unwrap();
-    assert!(resp.starts_with("HTTP/1.1 200"), "the in-flight save completed: {resp}");
+    assert!(
+        resp.starts_with("HTTP/1.1 200"),
+        "the in-flight save completed: {resp}"
+    );
 
     let st = s.wait_exit(120);
     assert!(st.success(), "exit {st}:\n{}", s.log());
@@ -637,9 +839,16 @@ fn sigterm_drains_the_request_in_flight_then_flushes_and_exits_cleanly() {
     #[cfg(feature = "zvec")]
     assert!(log.contains("vector index flushed for 1"), "{log}");
     assert!(log.contains("shutdown complete"), "{log}");
-    assert_eq!(live_bodies(&s.data, "t"), vec!["zst saved before the stop", "zst saved while draining"]);
+    assert_eq!(
+        live_bodies(&s.data, "t"),
+        vec!["zst saved before the stop", "zst saved while draining"]
+    );
     #[cfg(feature = "zvec")]
-    assert_eq!(uris_in_vector_index(&s.data, "t").len(), 2, "both vectors are on disk");
+    assert_eq!(
+        uris_in_vector_index(&s.data, "t").len(),
+        2,
+        "both vectors are on disk"
+    );
 }
 
 // P0-2: the TLS path had no stop handling at all (a SIGTERM killed it mid-request); SIGINT
@@ -652,7 +861,11 @@ fn sigterm_on_tls_and_sigint_on_plain_exit_cleanly() {
     s.signal(libc::SIGTERM);
     let st = s.wait_exit(60);
     assert!(st.success(), "exit {st}:\n{}", s.log());
-    assert!(s.log().contains("SIGTERM received") && s.log().contains("shutdown complete"), "{}", s.log());
+    assert!(
+        s.log().contains("SIGTERM received") && s.log().contains("shutdown complete"),
+        "{}",
+        s.log()
+    );
 
     let root = scratch("sigint");
     let mut s = Serve::start(&root, &[], &[]);
@@ -660,13 +873,22 @@ fn sigterm_on_tls_and_sigint_on_plain_exit_cleanly() {
     s.signal(libc::SIGINT);
     let st = s.wait_exit(60);
     assert!(st.success(), "exit {st}:\n{}", s.log());
-    assert!(s.log().contains("SIGINT received") && s.log().contains("shutdown complete"), "{}", s.log());
+    assert!(
+        s.log().contains("SIGINT received") && s.log().contains("shutdown complete"),
+        "{}",
+        s.log()
+    );
 }
 
 /// Run one `dmem` command to completion, `stdin` fed then closed: (status, stdout, stderr). No
 /// config and a data dir under `root`, none of the caller's server, tenant, scope, model or
 /// cache switches; then `env`.
-fn run_dmem(root: &Path, env: &[(&str, &str)], args: &[&str], stdin: &str) -> (ExitStatus, String, String) {
+fn run_dmem(
+    root: &Path,
+    env: &[(&str, &str)],
+    args: &[&str],
+    stdin: &str,
+) -> (ExitStatus, String, String) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_dmem"));
     cmd.args(args)
         .env("DM_DATA_DIR", root.join("data"))
@@ -676,16 +898,35 @@ fn run_dmem(root: &Path, env: &[(&str, &str)], args: &[&str], stdin: &str) -> (E
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     for k in [
-        "DM_ENDPOINT", "DM_TOKEN", "DM_TENANT", "DM_SCOPE", "DM_WRITE_SCOPE", "DM_ADMIN_TOKEN", "DM_REQUIRE_MODEL",
-        "DM_REQUIRE_VECTORS", "DM_CANDLE_MODEL", "HF_HOME", "HUGGINGFACE_HUB_CACHE", "HF_HUB_OFFLINE",
+        "DM_ENDPOINT",
+        "DM_TOKEN",
+        "DM_TENANT",
+        "DM_SCOPE",
+        "DM_WRITE_SCOPE",
+        "DM_ADMIN_TOKEN",
+        "DM_REQUIRE_MODEL",
+        "DM_REQUIRE_VECTORS",
+        "DM_CANDLE_MODEL",
+        "HF_HOME",
+        "HUGGINGFACE_HUB_CACHE",
+        "HF_HUB_OFFLINE",
     ] {
         cmd.env_remove(k);
     }
     apply_env(&mut cmd, env);
     let mut child = cmd.spawn().expect("spawn dmem");
-    child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
     let out = child.wait_with_output().unwrap();
-    (out.status, String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    (
+        out.status,
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
 }
 
 /// One MCP request line: a `ping`.
@@ -704,7 +945,10 @@ impl Canary {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.set_nonblocking(true).unwrap();
         let url = format!("http://{}", l.local_addr().unwrap());
-        let (hits, stop) = (Arc::new(AtomicU64::new(0)), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let (hits, stop) = (
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
         let (h, st) = (hits.clone(), stop.clone());
         std::thread::spawn(move || {
             while !st.load(Ordering::SeqCst) {
@@ -725,11 +969,21 @@ impl Canary {
     /// still lands here. A download blocks until the canary closes it, so once the command has
     /// exited, `hits` counts every attempt it made.
     fn env(&self) -> Vec<(&'static str, String)> {
-        let mut v: Vec<(&'static str, String)> = ["ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]
-            .iter()
-            .map(|k| (*k, self.url.clone()))
-            .collect();
-        v.extend([("NO_PROXY", "127.0.0.1,localhost".to_string()), ("no_proxy", "127.0.0.1,localhost".to_string())]);
+        let mut v: Vec<(&'static str, String)> = [
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+        ]
+        .iter()
+        .map(|k| (*k, self.url.clone()))
+        .collect();
+        v.extend([
+            ("NO_PROXY", "127.0.0.1,localhost".to_string()),
+            ("no_proxy", "127.0.0.1,localhost".to_string()),
+        ]);
         v
     }
 
@@ -776,7 +1030,8 @@ fn mirror_model_cache(hub: &Path) {
     let dst = repo.join("snapshots").join(&rev);
     std::fs::create_dir_all(&dst).unwrap();
     for f in ["config.json", "tokenizer.json", "model.safetensors"] {
-        let file = std::fs::canonicalize(src.join("snapshots").join(&rev).join(f)).unwrap_or_else(|e| panic!("{f}: {e}"));
+        let file = std::fs::canonicalize(src.join("snapshots").join(&rev).join(f))
+            .unwrap_or_else(|e| panic!("{f}: {e}"));
         std::os::unix::fs::symlink(file, dst.join(f)).unwrap();
     }
 }
@@ -794,7 +1049,10 @@ fn the_model_is_required_by_default_and_offline_loads_from_the_cache_only() {
     let mut env = no_model_env(&root, &canary);
     env.push(("HF_HUB_OFFLINE", "1".to_string()));
     let env = as_refs(&env);
-    let cache = root.join("home/.cache/huggingface/hub").display().to_string();
+    let cache = root
+        .join("home/.cache/huggingface/hub")
+        .display()
+        .to_string();
     let explains = |log: &str| {
         for needle in [
             "the embedding model BAAI/bge-small-en-v1.5 did not load",
@@ -813,8 +1071,14 @@ fn the_model_is_required_by_default_and_offline_loads_from_the_cache_only() {
     assert!(!st.success(), "must not start: {}", s.log());
     assert!(s.log().contains("refusing to start"), "{}", s.log());
     explains(&s.log());
-    assert!(http(&s.addr, "GET", "/healthz", None, None).is_err(), "nothing listens");
-    assert!(!s.data.join("iam.db").exists(), "refused before IAM mints anything");
+    assert!(
+        http(&s.addr, "GET", "/healthz", None, None).is_err(),
+        "nothing listens"
+    );
+    assert!(
+        !s.data.join("iam.db").exists(),
+        "refused before IAM mints anything"
+    );
 
     // the embedded CLI: the local tenant does not open, and nothing is written
     let (st, out, err) = run_dmem(&root, &env, &["remember", "zmr refused note"], "");
@@ -832,18 +1096,40 @@ fn the_model_is_required_by_default_and_offline_loads_from_the_cache_only() {
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["model_cache"], cache.as_str(), "{v}");
     assert_eq!(
-        (v["model_cached"].as_bool(), v["model_required"].as_bool(), v["hub_offline"].as_bool()),
+        (
+            v["model_cached"].as_bool(),
+            v["model_required"].as_bool(),
+            v["hub_offline"].as_bool()
+        ),
         (Some(false), Some(true), Some(true)),
         "{v}"
     );
-    assert!(v["model_state"].as_str().unwrap().starts_with("REFUSES to run"), "{v}");
-    assert_eq!(canary.hits(), 0, "HF_HUB_OFFLINE=1 never reaches the network");
+    assert!(
+        v["model_state"]
+            .as_str()
+            .unwrap()
+            .starts_with("REFUSES to run"),
+        "{v}"
+    );
+    assert_eq!(
+        canary.hits(),
+        0,
+        "HF_HUB_OFFLINE=1 never reaches the network"
+    );
 
     // control: online, the same host tries to download the model, and still refuses
     let online = no_model_env(&root, &canary);
-    let (st, out, err) = run_dmem(&root, &as_refs(&online), &["remember", "zmr refused note"], "");
+    let (st, out, err) = run_dmem(
+        &root,
+        &as_refs(&online),
+        &["remember", "zmr refused note"],
+        "",
+    );
     assert!(!st.success(), "{out}{err}");
-    assert!(err.contains("the embedding model BAAI/bge-small-en-v1.5 did not load"), "{err}");
+    assert!(
+        err.contains("the embedding model BAAI/bge-small-en-v1.5 did not load"),
+        "{err}"
+    );
     assert!(canary.hits() > 0, "the canary sees the download attempt");
 }
 
@@ -856,19 +1142,33 @@ fn opting_out_opens_a_local_tenant_on_the_placeholder_with_a_warning() {
     let root = scratch("modeloptout");
     for (i, off) in ["0", "false", "no"].into_iter().enumerate() {
         let mut env = no_model_env(&root, &canary);
-        env.extend([("HF_HUB_OFFLINE", "1".to_string()), ("DM_REQUIRE_MODEL", off.to_string())]);
+        env.extend([
+            ("HF_HUB_OFFLINE", "1".to_string()),
+            ("DM_REQUIRE_MODEL", off.to_string()),
+        ]);
         let env = as_refs(&env);
         let note = format!("zmo placeholder note {i}");
         let (st, out, err) = run_dmem(&root, &env, &["remember", &note], "");
         assert!(st.success(), "DM_REQUIRE_MODEL={off}: {out}{err}");
-        assert_eq!(err.matches("WARNING memory recall is degraded").count(), 1, "{err}");
-        assert_eq!(err.lines().filter(|l| l.contains("WARNING")).count(), 1, "one line: {err}");
+        assert_eq!(
+            err.matches("WARNING memory recall is degraded").count(),
+            1,
+            "{err}"
+        );
+        assert_eq!(
+            err.lines().filter(|l| l.contains("WARNING")).count(),
+            1,
+            "one line: {err}"
+        );
         assert!(err.contains("placeholder hash embedder is active"), "{err}");
         assert!(err.contains("BAAI/bge-small-en-v1.5 did not load"), "{err}");
         let (st, out, err) = run_dmem(&root, &env, &["recall", "zmo placeholder"], "");
         assert!(st.success() && out.contains(&note), "{out}{err}");
         let (st, out, _) = run_dmem(&root, &env, &["doctor"], "");
-        assert!(st.success() && out.contains("degraded: placeholder embedder"), "{out}");
+        assert!(
+            st.success() && out.contains("degraded: placeholder embedder"),
+            "{out}"
+        );
     }
     assert_eq!(canary.hits(), 0);
     let _ = std::fs::remove_dir_all(&root);
@@ -890,7 +1190,14 @@ fn a_remote_client_never_loads_the_model() {
 
     let root = scratch("rc-client");
     let config = root.join("config.toml");
-    std::fs::write(&config, format!("[server]\nurl = \"http://{}\"\ntoken = \"{TENANT_TOKEN}\"\n", s.addr)).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "[server]\nurl = \"http://{}\"\ntoken = \"{TENANT_TOKEN}\"\n",
+            s.addr
+        ),
+    )
+    .unwrap();
     let mut env = no_model_env(&root, &canary); // online: a model load would reach the canary
     env.push(("DM_CONFIG", config.display().to_string()));
     let env = as_refs(&env);
@@ -899,7 +1206,10 @@ fn a_remote_client_never_loads_the_model() {
     assert!(st.success(), "{out}{err}");
     stderr.push_str(&err);
     let (st, out, err) = run_dmem(&root, &env, &["recall", "zrc remote"], "");
-    assert!(st.success() && out.contains("zrc remote note"), "{out}{err}");
+    assert!(
+        st.success() && out.contains("zrc remote note"),
+        "{out}{err}"
+    );
     stderr.push_str(&err);
     let (st, out, err) = run_dmem(&root, &env, &["mcp"], MCP_PING);
     assert!(st.success() && out.contains(r#""result""#), "{out}{err}");
@@ -916,8 +1226,14 @@ fn a_remote_client_never_loads_the_model() {
         assert!(!stderr.contains(word), "{word:?} on the client:\n{stderr}");
     }
     assert_eq!(canary.hits(), 0, "the client made no download attempt");
-    assert!(!root.join("home/.cache").exists(), "no model cache on the client");
-    assert!(!root.join("data/vectors").exists(), "no local engine opened");
+    assert!(
+        !root.join("home/.cache").exists(),
+        "no model cache on the client"
+    );
+    assert!(
+        !root.join("data/vectors").exists(),
+        "no local engine opened"
+    );
     s.kill();
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -933,26 +1249,45 @@ fn hf_home_and_huggingface_hub_cache_locate_the_model() {
     let hf_home = root.join("hf");
     mirror_model_cache(&hf_home.join("hub"));
     let mut env = no_model_env(&root, &canary);
-    env.extend([("HF_HUB_OFFLINE", "1".to_string()), ("HF_HOME", hf_home.display().to_string())]);
+    env.extend([
+        ("HF_HUB_OFFLINE", "1".to_string()),
+        ("HF_HOME", hf_home.display().to_string()),
+    ]);
     let env = as_refs(&env);
     let (st, out, err) = run_dmem(&root, &env, &["doctor", "--json"], "");
     assert!(st.success(), "{out}{err}");
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(v["model_cache"], hf_home.join("hub").display().to_string(), "{v}");
+    assert_eq!(
+        v["model_cache"],
+        hf_home.join("hub").display().to_string(),
+        "{v}"
+    );
     assert_eq!(v["model_cached"], true, "{v}");
     assert!(v["model_state"].as_str().unwrap().starts_with("ok"), "{v}");
     let (st, out, err) = run_dmem(&root, &env, &["remember", "zhf note on the real model"], "");
     assert!(st.success(), "{out}{err}");
-    assert!(!err.contains("WARNING") && !err.contains("did not load"), "{err}");
+    assert!(
+        !err.contains("WARNING") && !err.contains("did not load"),
+        "{err}"
+    );
 
     // an HF_HOME without the model: refused, naming HF_HOME/hub
     let empty = root.join("empty-hf");
     std::fs::create_dir_all(&empty).unwrap();
     let mut env = no_model_env(&root, &canary);
-    env.extend([("HF_HUB_OFFLINE", "1".to_string()), ("HF_HOME", empty.display().to_string())]);
+    env.extend([
+        ("HF_HUB_OFFLINE", "1".to_string()),
+        ("HF_HOME", empty.display().to_string()),
+    ]);
     let (st, out, err) = run_dmem(&root, &as_refs(&env), &["remember", "zhf refused note"], "");
     assert!(!st.success(), "{out}{err}");
-    assert!(err.contains(&format!("Model cache: {} (the model is not there", empty.join("hub").display())), "{err}");
+    assert!(
+        err.contains(&format!(
+            "Model cache: {} (the model is not there",
+            empty.join("hub").display()
+        )),
+        "{err}"
+    );
 
     // HUGGINGFACE_HUB_CACHE wins over HF_HOME (the empty one), and serve starts on the model
     let root2 = scratch("hubcache");
@@ -966,8 +1301,19 @@ fn hf_home_and_huggingface_hub_cache_locate_the_model() {
     ]);
     let mut s = Serve::start(&root2, &as_refs(&env), &[]);
     s.wait_healthy(300);
-    assert!(s.log().contains(&format!("model=BAAI/bge-small-en-v1.5 cache={} (cached)", hub.display())), "{}", s.log());
-    assert!(!s.log().contains("WARNING memory recall is degraded"), "{}", s.log());
+    assert!(
+        s.log().contains(&format!(
+            "model=BAAI/bge-small-en-v1.5 cache={} (cached)",
+            hub.display()
+        )),
+        "{}",
+        s.log()
+    );
+    assert!(
+        !s.log().contains("WARNING memory recall is degraded"),
+        "{}",
+        s.log()
+    );
     let (st, body) = readyz_settled(&s.addr);
     assert_eq!(st, 200, "{body}");
     assert!(body.contains(r#""embedder":"pass""#), "{body}");
@@ -987,4 +1333,145 @@ fn an_unopenable_iam_db_refuses_to_start() {
     assert!(s.wait_log("IAM database unavailable", 120), "{}", s.log());
     let st = s.wait_exit(30);
     assert!(!st.success(), "must exit non-zero");
+}
+
+/// One `dmem` run with a clean remote/tenant environment (no `DM_ENDPOINT`, `DM_TOKEN` or tenant
+/// unless `env` names them), its own `HOME`, and the data dir the server writes.
+#[cfg(feature = "client")]
+fn dmem_run(root: &Path, data: &Path, env: &[(&str, &str)], args: &[&str]) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_dmem"));
+    cmd.args(args)
+        .env("DM_CONFIG", root.join("no-config.toml"))
+        .env("DM_DATA_DIR", data)
+        .env("HOME", root.join("home"))
+        .env_remove("DM_ENDPOINT")
+        .env_remove("DM_TOKEN")
+        .env_remove("DM_TENANT")
+        .env_remove("DM_TOKEN_T")
+        .env_remove("DM_WRITE_SCOPE");
+    apply_env(&mut cmd, env);
+    cmd.output().expect("run dmem")
+}
+
+// #43: `dmem skills import` in remote mode writes through the root admin route with the token
+// `dmem admin` uses (DM_TOKEN, else [server].token). A tenant token is refused and writes nothing;
+// the admin token writes the skill, which `skills list` and `skills sync` then read from the
+// tenant's store on this host.
+#[cfg(feature = "client")]
+#[test]
+fn skills_import_in_remote_mode_needs_the_root_admin_token() {
+    let admin = "env-admin-token-0123456789abcdef";
+    let root = scratch("skillsremote");
+    let mut s = Serve::start(&root, &[("DM_ADMIN_TOKEN", admin)], &[]);
+    s.wait_healthy(120);
+    let url = format!("http://{}", s.addr);
+    let data = s.data.clone();
+    let out = dmem_run(
+        &root,
+        &data,
+        &[("DM_ENDPOINT", &url), ("DM_TOKEN", admin)],
+        &["admin", "add", "remoteskills"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let tenant_tok = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find(|l| l.starts_with("    "))
+        .expect("one-time token")
+        .trim()
+        .to_string();
+
+    let skills = root.join("skills");
+    std::fs::create_dir_all(skills.join("demo-skill")).unwrap();
+    let text = "---\nname: demo-skill\ndescription: Demo skill from the test\n---\n# Demo\nbody\n";
+    std::fs::write(skills.join("demo-skill").join("SKILL.md"), text).unwrap();
+    let dir = skills.to_str().unwrap();
+
+    // the tenant token: refused by the admin route, nothing written
+    let as_tenant = [
+        ("DM_ENDPOINT", url.as_str()),
+        ("DM_TOKEN", tenant_tok.as_str()),
+        ("DM_TENANT", "remoteskills"),
+    ];
+    let out = dmem_run(&root, &data, &as_tenant, &["skills", "import", dir]);
+    assert!(
+        !out.status.success(),
+        "a tenant token must not import skills: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("admin token required"), "{err}");
+    let body = r#"{"kind":"skill","namespace":"agent/skills","title":"demo-skill","body":"x"}"#;
+    let (st, _) = http(
+        &s.addr,
+        "POST",
+        "/import",
+        Some(tenant_tok.as_str()),
+        Some(body),
+    )
+    .unwrap();
+    assert_eq!(
+        st, 400,
+        "the same skill over /import is refused for the tenant token"
+    );
+    let out = dmem_run(
+        &root,
+        &data,
+        &[("DM_TENANT", "remoteskills")],
+        &["skills", "list"],
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("no skills imported yet"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    // the root admin token: imported, then listed and synced from the local store
+    let as_admin = [
+        ("DM_ENDPOINT", url.as_str()),
+        ("DM_TOKEN", admin),
+        ("DM_TENANT", "remoteskills"),
+    ];
+    let out = dmem_run(&root, &data, &as_admin, &["skills", "import", dir]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "imported 1 skill(s), skipped 0"
+    );
+    let out = dmem_run(
+        &root,
+        &data,
+        &[("DM_TENANT", "remoteskills")],
+        &["skills", "list"],
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("- demo-skill  Demo skill from the test"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let out = dmem_run(
+        &root,
+        &data,
+        &[("DM_TENANT", "remoteskills")],
+        &["skills", "sync"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let synced = root
+        .join("home")
+        .join(".claude")
+        .join("skills")
+        .join("demo-skill")
+        .join("SKILL.md");
+    assert_eq!(std::fs::read_to_string(&synced).unwrap(), text);
 }

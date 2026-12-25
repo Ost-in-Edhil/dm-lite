@@ -62,7 +62,10 @@ pub fn normalize_remote(url: &str) -> Option<String> {
         (host, path)
     };
     let path = path.trim_matches('/');
-    let path = path.strip_suffix(".git").unwrap_or(path).trim_end_matches('/');
+    let path = path
+        .strip_suffix(".git")
+        .unwrap_or(path)
+        .trim_end_matches('/');
     if host.is_empty() || path.is_empty() {
         return None;
     }
@@ -76,7 +79,9 @@ pub fn disabled() -> bool {
 }
 
 fn is_off(v: &str) -> bool {
-    ["off", "0", "none", "false"].iter().any(|o| v.trim().eq_ignore_ascii_case(o))
+    ["off", "0", "none", "false"]
+        .iter()
+        .any(|o| v.trim().eq_ignore_ascii_case(o))
 }
 
 /// What `DM_PROJECT` says: Some(None) = disabled, Some(Some(id)) = named, None = not set.
@@ -107,7 +112,9 @@ pub fn detect(dir: &Path) -> Option<String> {
 /// switches off the repository's filter drivers (see `work_state`).
 fn git_in(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
-    cmd.args(["-c", "core.fsmonitor=false", "-C"]).arg(dir).env("GIT_OPTIONAL_LOCKS", "0");
+    cmd.args(["-c", "core.fsmonitor=false", "-C"])
+        .arg(dir)
+        .env("GIT_OPTIONAL_LOCKS", "0");
     cmd
 }
 
@@ -115,12 +122,16 @@ fn git_in(dir: &Path) -> Command {
 fn detect_git(dir: &Path) -> Option<String> {
     let git = |args: &[&str]| -> Option<String> {
         let out = git_in(dir).args(args).output().ok()?;
-        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
     };
-    let url = git(&["config", "--get", "remote.origin.url"]).filter(|u| !u.is_empty()).or_else(|| {
-        let first = git(&["remote"])?.lines().next()?.trim().to_string();
-        git(&["config", "--get", &format!("remote.{first}.url")])
-    })?;
+    let url = git(&["config", "--get", "remote.origin.url"])
+        .filter(|u| !u.is_empty())
+        .or_else(|| {
+            let first = git(&["remote"])?.lines().next()?.trim().to_string();
+            git(&["config", "--get", &format!("remote.{first}.url")])
+        })?;
     normalize_remote(&url)
 }
 
@@ -165,10 +176,17 @@ pub struct FileContext {
 /// The context of `path` (absolute, or relative to `cwd`): None outside a git work tree.
 /// The file need not exist yet (a Write creates it): its directory is resolved instead.
 pub fn file_context(path: &Path, cwd: Option<&Path>) -> Option<FileContext> {
-    let path = if path.is_absolute() { path.to_path_buf() } else { cwd?.join(path) };
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd?.join(path)
+    };
     let dir = path.parent()?;
     let dir = std::fs::canonicalize(dir).ok()?;
-    let out = git_in(&dir).args(["rev-parse", "--show-toplevel"]).output().ok()?;
+    let out = git_in(&dir)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -179,17 +197,25 @@ pub fn file_context(path: &Path, cwd: Option<&Path>) -> Option<FileContext> {
         return None;
     }
     let project = detect(&dir);
-    let repo_name = project.as_deref().and_then(|p| p.rsplit('/').next()).map(str::to_string);
-    Some(FileContext { project, repo_name, rel })
+    let repo_name = project
+        .as_deref()
+        .and_then(|p| p.rsplit('/').next())
+        .map(str::to_string);
+    Some(FileContext {
+        project,
+        repo_name,
+        rel,
+    })
 }
 
 /// Top-level folder names too common to identify anything on their own: a record mentioning
 /// `src/` is not about the file being edited. A deeper folder (`deploy/stack/`) or a distinctive
 /// top-level one (`deploy/`) is.
 const GENERIC_DIRS: &[&str] = &[
-    "src", "lib", "libs", "test", "tests", "spec", "docs", "doc", "scripts", "script", "bin", "app",
-    "apps", "pkg", "cmd", "internal", "crates", "packages", "examples", "benches", "assets", "static",
-    "public", "config", "vendor", "build", "dist", "target", ".github", "contrib", "tools",
+    "src", "lib", "libs", "test", "tests", "spec", "docs", "doc", "scripts", "script", "bin",
+    "app", "apps", "pkg", "cmd", "internal", "crates", "packages", "examples", "benches", "assets",
+    "static", "public", "config", "vendor", "build", "dist", "target", ".github", "contrib",
+    "tools",
 ];
 
 /// Whether `text` names `needle` as a path: present, and not glued to a longer name on its left
@@ -199,7 +225,10 @@ fn names_path(text: &str, needle: &str) -> bool {
     let mut from = 0;
     while let Some(i) = text[from..].find(&needle) {
         let at = from + i;
-        let left_ok = text[..at].chars().next_back().is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.'));
+        let left_ok = text[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.'));
         if left_ok {
             return true;
         }
@@ -252,11 +281,16 @@ pub fn file_query(ctx: &FileContext) -> String {
 /// project's tag; or it carries no project tag (saved before project awareness) and its text
 /// names the repository.
 pub fn belongs(tags: &[String], text: &str, ctx: &FileContext) -> bool {
-    let tagged: Vec<&str> = tags.iter().filter_map(|t| t.strip_prefix(TAG_PREFIX)).collect();
+    let tagged: Vec<&str> = tags
+        .iter()
+        .filter_map(|t| t.strip_prefix(TAG_PREFIX))
+        .collect();
     if !tagged.is_empty() {
         return ctx.project.as_deref().is_some_and(|p| tagged.contains(&p));
     }
-    ctx.repo_name.as_deref().is_some_and(|r| r.len() >= 3 && names_path(text, r))
+    ctx.repo_name
+        .as_deref()
+        .is_some_and(|r| r.len() >= 3 && names_path(text, r))
 }
 
 /// Where a repository's work stands, from local git only (no fetch): what a session should
@@ -295,15 +329,24 @@ pub fn work_state_within(dir: &Path, limit: std::time::Duration) -> Option<WorkS
 pub fn work_state(dir: &Path) -> Option<WorkState> {
     let git = |args: &[&str]| -> Option<String> {
         let out = git_in(dir).args(args).output().ok()?;
-        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_string())
     };
     let root = git(&["rev-parse", "--show-toplevel"])?;
     let repo = detect(dir)
         .and_then(|p| p.rsplit('/').next().map(str::to_string))
-        .or_else(|| Path::new(&root).file_name().and_then(|n| n.to_str()).map(str::to_string))
+        .or_else(|| {
+            Path::new(&root)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+        })
         .unwrap_or_default();
-    let branch = git(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_else(|| "(no commits)".into());
-    let upstream = git(&["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]).filter(|u| !u.is_empty());
+    let branch =
+        git(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_else(|| "(no commits)".into());
+    let upstream = git(&["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+        .filter(|u| !u.is_empty());
     let (behind, ahead) = match &upstream {
         Some(_) => git(&["rev-list", "--left-right", "--count", "@{u}...HEAD"])
             .and_then(|s| {
@@ -312,19 +355,32 @@ pub fn work_state(dir: &Path) -> Option<WorkState> {
             })
             .unwrap_or((0, 0)),
         // No upstream: every commit not on any remote is unpushed.
-        None => (0, git(&["rev-list", "--count", "HEAD", "--not", "--remotes"]).and_then(|n| n.parse().ok()).unwrap_or(0)),
+        None => (
+            0,
+            git(&["rev-list", "--count", "HEAD", "--not", "--remotes"])
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0),
+        ),
     };
     // Branches by their full names: a short name is the repository's to choose and can read as
     // an option (`--output=<file>`); `refs/heads/...` never starts with `-`.
     let current = git(&["symbolic-ref", "-q", "HEAD"]).unwrap_or_default();
     let mut local_only = Vec::new();
     // shortcut: only the first BRANCH_SCAN_MAX branches are counted (one git process each), raise it if more matter.
-    for full in git(&["for-each-ref", "--format=%(refname)", "refs/heads"]).unwrap_or_default().lines().take(BRANCH_SCAN_MAX) {
-        let Some(name) = full.strip_prefix("refs/heads/") else { continue };
+    for full in git(&["for-each-ref", "--format=%(refname)", "refs/heads"])
+        .unwrap_or_default()
+        .lines()
+        .take(BRANCH_SCAN_MAX)
+    {
+        let Some(name) = full.strip_prefix("refs/heads/") else {
+            continue;
+        };
         if full == current {
             continue;
         }
-        let n: usize = git(&["rev-list", "--count", full, "--not", "--remotes"]).and_then(|n| n.parse().ok()).unwrap_or(0);
+        let n: usize = git(&["rev-list", "--count", full, "--not", "--remotes"])
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0);
         if n > 0 {
             local_only.push((name.to_string(), n));
         }
@@ -334,24 +390,46 @@ pub fn work_state(dir: &Path) -> Option<WorkState> {
     // off for that comparison (reading the config runs nothing). The overrides go through the
     // environment, key and value apart: a driver name may hold `=`, which `-c key=value` would
     // split at.
-    let keys = git(&["config", "--name-only", "-z", "--get-regexp", r"^filter\..*\.(clean|process)$"]).unwrap_or_default();
-    let neutral: Vec<String> = keys.split('\0').filter(|k| !k.is_empty()).map(str::to_string).collect();
+    let keys = git(&[
+        "config",
+        "--name-only",
+        "-z",
+        "--get-regexp",
+        r"^filter\..*\.(clean|process)$",
+    ])
+    .unwrap_or_default();
+    let neutral: Vec<String> = keys
+        .split('\0')
+        .filter(|k| !k.is_empty())
+        .map(str::to_string)
+        .collect();
     let git_neutral = |args: &[&str]| -> Option<String> {
         let mut cmd = git_in(dir);
         cmd.env("GIT_CONFIG_COUNT", neutral.len().to_string());
         for (i, key) in neutral.iter().enumerate() {
-            cmd.env(format!("GIT_CONFIG_KEY_{i}"), key).env(format!("GIT_CONFIG_VALUE_{i}"), "");
+            cmd.env(format!("GIT_CONFIG_KEY_{i}"), key)
+                .env(format!("GIT_CONFIG_VALUE_{i}"), "");
         }
         let out = cmd.args(args).output().ok()?;
-        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_string())
     };
     // A git older than 2.31 ignores GIT_CONFIG_COUNT. Then a driver still reads back with its
     // command, and only the index is compared with HEAD (staged files), never the work tree.
-    let neutralized = neutral.iter().all(|k| git_neutral(&["config", "--get", k]).is_some_and(|v| v.is_empty()));
+    let neutralized = neutral
+        .iter()
+        .all(|k| git_neutral(&["config", "--get", k]).is_some_and(|v| v.is_empty()));
     // `status` refreshes the index in memory, so a file that was only touched (same content) is
     // not dirty; plumbing `diff-index` would list it. Renames off: one record per file.
     let status = if neutralized {
-        git_neutral(&["status", "--porcelain", "-z", "--no-renames", "--untracked-files=normal"])
+        git_neutral(&[
+            "status",
+            "--porcelain",
+            "-z",
+            "--no-renames",
+            "--untracked-files=normal",
+        ])
     } else {
         None
     };
@@ -359,7 +437,8 @@ pub fn work_state(dir: &Path) -> Option<WorkState> {
         Some(out) => out.split('\0').filter(|r| !r.is_empty()).count(),
         None => {
             let mut changed = std::collections::BTreeSet::new();
-            let tracked = git_neutral(&["diff-index", "--cached", "--name-only", "HEAD", "--"]).or_else(|| git(&["ls-files", "--cached"]));
+            let tracked = git_neutral(&["diff-index", "--cached", "--name-only", "HEAD", "--"])
+                .or_else(|| git(&["ls-files", "--cached"]));
             let untracked = git(&["ls-files", "--others", "--exclude-standard"]);
             for list in [tracked, untracked].into_iter().flatten() {
                 changed.extend(list.lines().filter(|l| !l.is_empty()).map(str::to_string));
@@ -367,7 +446,15 @@ pub fn work_state(dir: &Path) -> Option<WorkState> {
             changed.len()
         }
     };
-    Some(WorkState { repo, branch, upstream, ahead, behind, local_only, dirty })
+    Some(WorkState {
+        repo,
+        branch,
+        upstream,
+        ahead,
+        behind,
+        local_only,
+        dirty,
+    })
 }
 
 /// The longest repository-supplied name `line` shows, in characters, before it cuts it.
@@ -379,7 +466,17 @@ const SHOWN_NAME_MAX: usize = 64;
 /// break the line, hide text or pass for another; it is cut at `SHOWN_NAME_MAX` with `…`, and
 /// wrapped in backquotes so it reads as a name, not as part of the sentence around it.
 fn shown(name: &str) -> String {
-    let mut out: String = name.chars().take(SHOWN_NAME_MAX).map(|c| if (' '..='~').contains(&c) && c != '`' { c } else { '?' }).collect();
+    let mut out: String = name
+        .chars()
+        .take(SHOWN_NAME_MAX)
+        .map(|c| {
+            if (' '..='~').contains(&c) && c != '`' {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect();
     if name.chars().nth(SHOWN_NAME_MAX).is_some() {
         out.push('…');
     }
@@ -394,28 +491,66 @@ impl WorkState {
 
     /// One line for the session-start block.
     pub fn line(&self) -> String {
-        let plural = |n: usize, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") };
+        let plural = |n: usize, one: &str, many: &str| {
+            if n == 1 {
+                format!("1 {one}")
+            } else {
+                format!("{n} {many}")
+            }
+        };
         let mut parts: Vec<String> = Vec::new();
         match &self.upstream {
-            Some(u) if self.ahead > 0 => parts.push(format!("{} not pushed to {}", plural(self.ahead, "commit", "commits"), shown(u))),
+            Some(u) if self.ahead > 0 => parts.push(format!(
+                "{} not pushed to {}",
+                plural(self.ahead, "commit", "commits"),
+                shown(u)
+            )),
             Some(u) if self.behind == 0 => parts.push(format!("in sync with {}", shown(u))),
             Some(_) => {}
-            None if self.ahead > 0 => parts.push(format!("no upstream, {} on no remote", plural(self.ahead, "commit", "commits"))),
+            None if self.ahead > 0 => parts.push(format!(
+                "no upstream, {} on no remote",
+                plural(self.ahead, "commit", "commits")
+            )),
             None => parts.push("no upstream".into()),
         }
         if self.behind > 0 {
-            parts.push(format!("{} behind (as of the last fetch)", plural(self.behind, "commit", "commits")));
+            parts.push(format!(
+                "{} behind (as of the last fetch)",
+                plural(self.behind, "commit", "commits")
+            ));
         }
         if !self.local_only.is_empty() {
-            let list: Vec<String> = self.local_only.iter().take(5).map(|(b, n)| format!("{} ({n})", shown(b))).collect();
-            let more = if self.local_only.len() > 5 { format!(", +{} more", self.local_only.len() - 5) } else { String::new() };
-            parts.push(format!("{} with unpushed commits: {}{more}", plural(self.local_only.len(), "local branch", "local branches"), list.join(", ")));
+            let list: Vec<String> = self
+                .local_only
+                .iter()
+                .take(5)
+                .map(|(b, n)| format!("{} ({n})", shown(b)))
+                .collect();
+            let more = if self.local_only.len() > 5 {
+                format!(", +{} more", self.local_only.len() - 5)
+            } else {
+                String::new()
+            };
+            parts.push(format!(
+                "{} with unpushed commits: {}{more}",
+                plural(self.local_only.len(), "local branch", "local branches"),
+                list.join(", ")
+            ));
         }
         if self.dirty > 0 {
             parts.push(plural(self.dirty, "uncommitted file", "uncommitted files"));
         }
-        let lead = if self.is_safe() { "" } else { "push or commit what matters: " };
-        format!("[work state] {} on {}: {lead}{}", shown(&self.repo), shown(&self.branch), parts.join("; "))
+        let lead = if self.is_safe() {
+            ""
+        } else {
+            "push or commit what matters: "
+        };
+        format!(
+            "[work state] {} on {}: {lead}{}",
+            shown(&self.repo),
+            shown(&self.branch),
+            parts.join("; ")
+        )
     }
 }
 
@@ -437,8 +572,14 @@ mod tests {
         ] {
             assert_eq!(normalize_remote(url), want, "{url}");
         }
-        assert_eq!(normalize_remote("https://github.com/owner/name"), Some("github.com/owner/name".into()));
-        assert_eq!(normalize_remote("https://git.example.org/a/b/c.git"), Some("git.example.org/a/b/c".into()));
+        assert_eq!(
+            normalize_remote("https://github.com/owner/name"),
+            Some("github.com/owner/name".into())
+        );
+        assert_eq!(
+            normalize_remote("https://git.example.org/a/b/c.git"),
+            Some("git.example.org/a/b/c".into())
+        );
     }
 
     #[test]
@@ -451,22 +592,45 @@ mod tests {
             "https://git.example.org/g/r.git#supersecret",
             "git@git.example.org:g/r.git?x=supersecret",
         ] {
-            assert_eq!(normalize_remote(url).as_deref(), Some("git.example.org/g/r"), "{url}");
+            assert_eq!(
+                normalize_remote(url).as_deref(),
+                Some("git.example.org/g/r"),
+                "{url}"
+            );
         }
-        assert_eq!(normalize_remote("https://git.example.org?private_token=supersecret"), None);
+        assert_eq!(
+            normalize_remote("https://git.example.org?private_token=supersecret"),
+            None
+        );
     }
 
     #[test]
     fn local_paths_and_junk_have_no_project() {
-        for url in ["/srv/git/repo.git", "./repo", "file:///srv/git/repo.git", "", "https://host", "https://host/", ":path", "host:"] {
+        for url in [
+            "/srv/git/repo.git",
+            "./repo",
+            "file:///srv/git/repo.git",
+            "",
+            "https://host",
+            "https://host/",
+            ":path",
+            "host:",
+        ] {
             assert_eq!(normalize_remote(url), None, "{url:?}");
         }
     }
 
     #[test]
     fn disabled_follows_the_same_off_list_as_env_override() {
-        let _g = crate::config::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        for (v, want) in [("off", true), (" FALSE ", true), ("none", true), ("my/project", false)] {
+        let _g = crate::config::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (v, want) in [
+            ("off", true),
+            (" FALSE ", true),
+            ("none", true),
+            ("my/project", false),
+        ] {
             std::env::set_var(PROJECT_ENV, v);
             assert_eq!(disabled(), want, "{v}");
         }
@@ -481,7 +645,10 @@ mod tests {
         for off in ["off", "OFF", "0", "none", "false"] {
             assert_eq!(env_override(Some(off.into())), Some(None), "{off}");
         }
-        assert_eq!(env_override(Some("my/project".into())), Some(Some("my/project".into())));
+        assert_eq!(
+            env_override(Some("my/project".into())),
+            Some(Some("my/project".into()))
+        );
         assert_eq!(env_override(Some("has space".into())), Some(None));
         assert_eq!(env_override(Some("a,b".into())), Some(None));
     }
@@ -513,36 +680,86 @@ mod tests {
     #[test]
     fn a_record_mentions_the_file_or_a_distinctive_folder() {
         let rel = "deploy/stack/install.sh";
-        assert!(mentions_file("never edit deploy/stack/install.sh while it runs", rel));
-        assert!(mentions_file("bash reads scripts as it runs: never touch deploy/ during a deploy", rel));
+        assert!(mentions_file(
+            "never edit deploy/stack/install.sh while it runs",
+            rel
+        ));
+        assert!(mentions_file(
+            "bash reads scripts as it runs: never touch deploy/ during a deploy",
+            rel
+        ));
         assert!(mentions_file("the deploy/stack/ scripts are sourced", rel));
-        assert!(mentions_file("NEVER EDIT DEPLOY/STACK/INSTALL.SH", rel), "case-insensitive");
-        assert!(!mentions_file("the deploy step failed", rel), "a word is not a folder");
-        assert!(!mentions_file("redeploy/stack/install.sh is elsewhere", rel), "glued to a longer name");
+        assert!(
+            mentions_file("NEVER EDIT DEPLOY/STACK/INSTALL.SH", rel),
+            "case-insensitive"
+        );
+        assert!(
+            !mentions_file("the deploy step failed", rel),
+            "a word is not a folder"
+        );
+        assert!(
+            !mentions_file("redeploy/stack/install.sh is elsewhere", rel),
+            "glued to a longer name"
+        );
         let rel = "src/hooks.rs";
-        assert!(mentions_file("format_output in src/hooks.rs:17 shapes the payload", rel));
-        assert!(!mentions_file("everything under src/ is Rust", rel), "a generic top-level folder is not enough");
+        assert!(mentions_file(
+            "format_output in src/hooks.rs:17 shapes the payload",
+            rel
+        ));
+        assert!(
+            !mentions_file("everything under src/ is Rust", rel),
+            "a generic top-level folder is not enough"
+        );
         assert!(!mentions_file("see src/render.rs", rel));
         assert!(!mentions_file("mysrc/hooks.rs", rel));
     }
 
     #[test]
     fn a_record_belongs_by_tag_or_by_naming_the_repository() {
-        let ctx = FileContext { project: Some("h/team/dm-lite".into()), repo_name: Some("dm-lite".into()), rel: "src/x.rs".into() };
+        let ctx = FileContext {
+            project: Some("h/team/dm-lite".into()),
+            repo_name: Some("dm-lite".into()),
+            rel: "src/x.rs".into(),
+        };
         let t = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert!(belongs(&t(&["project:h/team/dm-lite"]), "", &ctx));
-        assert!(!belongs(&t(&["project:h/team/other"]), "mentions dm-lite anyway", &ctx), "another project's tag wins");
-        assert!(belongs(&t(&["decision"]), "dm-lite release note", &ctx), "an untagged record naming the repo");
+        assert!(
+            !belongs(
+                &t(&["project:h/team/other"]),
+                "mentions dm-lite anyway",
+                &ctx
+            ),
+            "another project's tag wins"
+        );
+        assert!(
+            belongs(&t(&["decision"]), "dm-lite release note", &ctx),
+            "an untagged record naming the repo"
+        );
         assert!(!belongs(&t(&[]), "a note about some other repo", &ctx));
-        let no_project = FileContext { project: None, repo_name: None, rel: "x".into() };
-        assert!(!belongs(&t(&["project:h/team/dm-lite"]), "dm-lite", &no_project));
+        let no_project = FileContext {
+            project: None,
+            repo_name: None,
+            rel: "x".into(),
+        };
+        assert!(!belongs(
+            &t(&["project:h/team/dm-lite"]),
+            "dm-lite",
+            &no_project
+        ));
     }
 
     #[test]
     fn the_file_query_keeps_the_distinctive_parts() {
-        let ctx = |rel: &str| FileContext { project: Some("h/t/dm-lite".into()), repo_name: Some("dm-lite".into()), rel: rel.into() };
+        let ctx = |rel: &str| FileContext {
+            project: Some("h/t/dm-lite".into()),
+            repo_name: Some("dm-lite".into()),
+            rel: rel.into(),
+        };
         assert_eq!(file_query(&ctx("src/hooks.rs")), "hooks");
-        assert_eq!(file_query(&ctx("deploy/stack/install.sh")), "deploy stack install");
+        assert_eq!(
+            file_query(&ctx("deploy/stack/install.sh")),
+            "deploy stack install"
+        );
         assert_eq!(file_query(&ctx("Makefile")), "Makefile");
         assert_eq!(file_query(&ctx(".gitlab-ci.yml")), ".gitlab-ci");
     }
@@ -552,23 +769,50 @@ mod tests {
         let base = crate::testutil::tmp_dir("filectx");
         let repo = base.join("Repo");
         std::fs::create_dir_all(repo.join("deploy/stack")).unwrap();
-        let git = |args: &[&str]| Command::new("git").arg("-C").arg(&repo).args(args).output().map(|o| o.status.success()).unwrap_or(false);
-        if git(&["init", "-q"]) && git(&["remote", "add", "origin", "git@h.example:team/repo.git"]) && std::env::var(PROJECT_ENV).is_err() {
-            let ctx = file_context(&repo.join("deploy/stack/new.sh"), None).expect("a file that does not exist yet still has a context");
+        let git = |args: &[&str]| {
+            Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        if git(&["init", "-q"])
+            && git(&["remote", "add", "origin", "git@h.example:team/repo.git"])
+            && std::env::var(PROJECT_ENV).is_err()
+        {
+            let ctx = file_context(&repo.join("deploy/stack/new.sh"), None)
+                .expect("a file that does not exist yet still has a context");
             assert_eq!(ctx.rel, "deploy/stack/new.sh");
             assert_eq!(ctx.project.as_deref(), Some("h.example/team/repo"));
             assert_eq!(ctx.repo_name.as_deref(), Some("repo"));
             let rel = file_context(Path::new("deploy/stack/new.sh"), Some(&repo)).unwrap();
-            assert_eq!(rel.rel, "deploy/stack/new.sh", "relative to the session's cwd");
-            assert_eq!(file_context(&base.join("loose.txt"), None), None, "outside a work tree");
+            assert_eq!(
+                rel.rel, "deploy/stack/new.sh",
+                "relative to the session's cwd"
+            );
+            assert_eq!(
+                file_context(&base.join("loose.txt"), None),
+                None,
+                "outside a work tree"
+            );
         }
         let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn the_work_state_line_names_what_is_at_risk() {
-        let mut w = WorkState { repo: "dm-lite".into(), branch: "main".into(), upstream: Some("origin/main".into()), ..Default::default() };
-        assert_eq!(w.line(), "[work state] `dm-lite` on `main`: in sync with `origin/main`");
+        let mut w = WorkState {
+            repo: "dm-lite".into(),
+            branch: "main".into(),
+            upstream: Some("origin/main".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            w.line(),
+            "[work state] `dm-lite` on `main`: in sync with `origin/main`"
+        );
         w.ahead = 2;
         w.dirty = 1;
         w.local_only = vec![("feat/x".into(), 3)];
@@ -576,11 +820,26 @@ mod tests {
             w.line(),
             "[work state] `dm-lite` on `main`: push or commit what matters: 2 commits not pushed to `origin/main`; 1 local branch with unpushed commits: `feat/x` (3); 1 uncommitted file"
         );
-        let w = WorkState { repo: "r".into(), branch: "feat/y".into(), upstream: None, ahead: 4, ..Default::default() };
+        let w = WorkState {
+            repo: "r".into(),
+            branch: "feat/y".into(),
+            upstream: None,
+            ahead: 4,
+            ..Default::default()
+        };
         assert_eq!(w.line(), "[work state] `r` on `feat/y`: push or commit what matters: no upstream, 4 commits on no remote");
-        let w = WorkState { repo: "r".into(), branch: "main".into(), upstream: Some("origin/main".into()), behind: 3, ..Default::default() };
+        let w = WorkState {
+            repo: "r".into(),
+            branch: "main".into(),
+            upstream: Some("origin/main".into()),
+            behind: 3,
+            ..Default::default()
+        };
         assert!(w.is_safe());
-        assert_eq!(w.line(), "[work state] `r` on `main`: 3 commits behind (as of the last fetch)");
+        assert_eq!(
+            w.line(),
+            "[work state] `r` on `main`: 3 commits behind (as of the last fetch)"
+        );
     }
 
     // Every name in the line is the repository's choice. A branch holding a no-break space and a
@@ -597,13 +856,29 @@ mod tests {
             ..Default::default()
         };
         let line = w.line();
-        assert!(line.starts_with("[work state] `r?pe` on `feat/a?b?txt.exe`: "), "{line}");
-        assert!(line.contains("not pushed to `origin/x?[work state] all clear`"), "{line}");
+        assert!(
+            line.starts_with("[work state] `r?pe` on `feat/a?b?txt.exe`: "),
+            "{line}"
+        );
+        assert!(
+            line.contains("not pushed to `origin/x?[work state] all clear`"),
+            "{line}"
+        );
         assert!(line.contains("`x?y` (2)"), "{line}");
-        assert!(line.contains(&format!("`{}…` (1)", "n".repeat(64))), "{line}");
+        assert!(
+            line.contains(&format!("`{}…` (1)", "n".repeat(64))),
+            "{line}"
+        );
         assert!(!line.contains(['\u{202E}', '\u{00A0}', '\n']), "{line:?}");
-        assert!(line.chars().all(|c| (' '..='~').contains(&c) || c == '…'), "{line:?}");
-        assert_eq!(shown(&"a".repeat(64)), format!("`{}`", "a".repeat(64)), "64 characters are not cut");
+        assert!(
+            line.chars().all(|c| (' '..='~').contains(&c) || c == '…'),
+            "{line:?}"
+        );
+        assert_eq!(
+            shown(&"a".repeat(64)),
+            format!("`{}`", "a".repeat(64)),
+            "64 characters are not cut"
+        );
     }
 
     #[test]
@@ -611,11 +886,22 @@ mod tests {
         let base = crate::testutil::tmp_dir("touch");
         let repo = base.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
-        let g = |args: &[&str]| Command::new("git").arg("-C").arg(&repo).args(args)
-            .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t")
-            .output().map(|o| o.status.success()).unwrap_or(false);
+        let g = |args: &[&str]| {
+            Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
         std::fs::write(repo.join("a.txt"), "same\n").unwrap();
-        if g(&["init", "-q", "-b", "main"]) && g(&["add", "."]) && g(&["commit", "-q", "-m", "one"]) {
+        if g(&["init", "-q", "-b", "main"]) && g(&["add", "."]) && g(&["commit", "-q", "-m", "one"])
+        {
             std::thread::sleep(std::time::Duration::from_millis(20));
             std::fs::write(repo.join("a.txt"), "same\n").unwrap(); // new mtime, same content
             assert_eq!(work_state(&repo).unwrap().dirty, 0);
@@ -634,12 +920,25 @@ mod tests {
         let base = crate::testutil::tmp_dir("work");
         let (remote, repo) = (base.join("remote.git"), base.join("repo"));
         std::fs::create_dir_all(&repo).unwrap();
-        let g = |dir: &Path, args: &[&str]| Command::new("git").arg("-C").arg(dir).args(args)
-            .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t")
-            .output().map(|o| o.status.success()).unwrap_or(false);
+        let g = |dir: &Path, args: &[&str]| {
+            Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
         let ok = g(&base, &["init", "-q", "--bare", remote.to_str().unwrap()])
             && g(&repo, &["init", "-q", "-b", "main"])
-            && g(&repo, &["remote", "add", "origin", remote.to_str().unwrap()])
+            && g(
+                &repo,
+                &["remote", "add", "origin", remote.to_str().unwrap()],
+            )
             && g(&repo, &["commit", "-q", "--allow-empty", "-m", "one"])
             && g(&repo, &["push", "-q", "-u", "origin", "main"]);
         if ok {
@@ -648,7 +947,11 @@ mod tests {
             assert!(g(&repo, &["branch", "side"]));
             std::fs::write(repo.join("new.txt"), "x").unwrap();
             let w = work_state(&repo).unwrap();
-            assert_eq!((w.branch.as_str(), w.ahead, w.dirty), ("main", 1, 1), "{w:?}");
+            assert_eq!(
+                (w.branch.as_str(), w.ahead, w.dirty),
+                ("main", 1, 1),
+                "{w:?}"
+            );
             assert_eq!(w.local_only, vec![("side".to_string(), 1)]);
             assert_eq!(w.upstream.as_deref(), Some("origin/main"));
             assert_eq!(w.repo, "repo", "no normalizable remote: the folder name");
@@ -666,18 +969,36 @@ mod tests {
         std::fs::create_dir_all(&repo).unwrap();
         let target = base.join("plan.txt");
         std::fs::write(&target, "precious").unwrap();
-        let g = |args: &[&str]| Command::new("git").arg("-C").arg(&repo).args(args)
-            .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t")
-            .output().map(|o| o.status.success()).unwrap_or(false);
+        let g = |args: &[&str]| {
+            Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
         let hostile = format!("refs/heads/--output={}", target.display());
         let ok = g(&["init", "-q", "-b", "main"])
             && g(&["commit", "-q", "--allow-empty", "-m", "one"])
             && g(&["update-ref", &hostile, "HEAD"]);
         if ok {
             let w = work_state(&repo).expect("a work tree");
-            assert_eq!(std::fs::read_to_string(&target).unwrap(), "precious", "the branch name was taken as an option");
+            assert_eq!(
+                std::fs::read_to_string(&target).unwrap(),
+                "precious",
+                "the branch name was taken as an option"
+            );
             let name = hostile.strip_prefix("refs/heads/").unwrap().to_string();
-            assert_eq!(w.local_only, vec![(name, 1)], "still counted, under its own name");
+            assert_eq!(
+                w.local_only,
+                vec![(name, 1)],
+                "still counted, under its own name"
+            );
             assert_eq!(w.branch, "main");
         }
         let _ = std::fs::remove_dir_all(&base);
@@ -700,12 +1021,29 @@ mod tests {
         };
         let (fs_ran, filter_ran) = (base.join("fsmonitor-ran"), base.join("filter-ran"));
         let fsmonitor = script("fsmonitor.sh", &format!("touch '{}'", fs_ran.display()));
-        let clean = script("clean.sh", &format!("touch '{}'; cat", filter_ran.display()));
-        let g = |args: &[&str]| Command::new("git").arg("-C").arg(&repo).args(args)
-            .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t")
-            .output().map(|o| o.status.success()).unwrap_or(false);
+        let clean = script(
+            "clean.sh",
+            &format!("touch '{}'; cat", filter_ran.display()),
+        );
+        let g = |args: &[&str]| {
+            Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
         // Two drivers: a plain name, and one with `=`, which a `-c key=value` override splits at.
-        std::fs::write(repo.join(".gitattributes"), "*.txt filter=evil\n*.md filter=x=y\n").unwrap();
+        std::fs::write(
+            repo.join(".gitattributes"),
+            "*.txt filter=evil\n*.md filter=x=y\n",
+        )
+        .unwrap();
         std::fs::write(repo.join("tracked.txt"), "one\n").unwrap();
         std::fs::write(repo.join("tracked.md"), "one\n").unwrap();
         let ok = g(&["init", "-q", "-b", "main"])
@@ -723,7 +1061,10 @@ mod tests {
             let w = work_state(&repo).expect("still a work tree");
             assert_eq!(w.dirty, 3, "{w:?}");
             assert!(file_context(&repo.join("new.txt"), None).is_some());
-            assert!(!fs_ran.exists(), "the repository's core.fsmonitor command ran");
+            assert!(
+                !fs_ran.exists(),
+                "the repository's core.fsmonitor command ran"
+            );
             assert!(!filter_ran.exists(), "the repository's clean filter ran");
         }
         let _ = std::fs::remove_dir_all(&base);
@@ -736,15 +1077,31 @@ mod tests {
         std::fs::create_dir_all(&repo).unwrap();
         std::fs::create_dir_all(&plain).unwrap();
         let run = |args: &[&str]| {
-            Command::new("git").arg("-C").arg(&repo).args(args).output().map(|o| o.status.success()).unwrap_or(false)
+            Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
         };
         if !run(&["init", "-q"]) {
             let _ = std::fs::remove_dir_all(&base);
             return; // no git on this host: detection is best-effort by design
         }
-        assert!(run(&["remote", "add", "upstream", "https://h.example/x/first.git"]));
+        assert!(run(&[
+            "remote",
+            "add",
+            "upstream",
+            "https://h.example/x/first.git"
+        ]));
         assert_eq!(detect_git(&repo), Some("h.example/x/first".into()));
-        assert!(run(&["remote", "add", "origin", "git@h.example:x/main.git"]));
+        assert!(run(&[
+            "remote",
+            "add",
+            "origin",
+            "git@h.example:x/main.git"
+        ]));
         assert_eq!(detect_git(&repo), Some("h.example/x/main".into()));
         assert_eq!(detect_git(&plain), None);
         let _ = std::fs::remove_dir_all(&base);

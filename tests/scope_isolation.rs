@@ -660,10 +660,11 @@ mod http {
                 Some("user:b"),
                 false,
                 false,
+                false,
             )
             .unwrap();
         let global_only = iam
-            .mint_scoped_token(&t, "empty", None, &[], None, false, false)
+            .mint_scoped_token(&t, "empty", None, &[], None, false, false, false)
             .unwrap();
         (
             router(Arc::new(IamOnly), Some(iam)),
@@ -765,6 +766,32 @@ mod http {
             v.as_array().unwrap().iter().any(|e| e["uri"] == a.as_str()),
             "sanity: the full token reads A's record"
         );
+    }
+
+    #[test]
+    fn lint_needs_a_full_tenant_token() {
+        let (app, t) = app("lint");
+        for (scope, text) in [
+            ("user:a", "Secret of a: kestrel plan"),
+            ("user:b", "Note of b"),
+            ("", "Global note"),
+        ] {
+            let (s, v) = post(
+                &app,
+                "/remember",
+                &t.full,
+                json!({"text": text, "namespace": "n"}),
+                &[("x-dm-write-scope", scope)],
+            );
+            assert_eq!(s, 200, "{v}");
+        }
+        let (s, all) = post(&app, "/lint", &t.full, json!({}), &[]);
+        assert_eq!(s, 200, "{all}");
+        assert_eq!(all["live"].as_u64(), Some(3), "{all}");
+        let (s, _) = post(&app, "/lint", &t.scoped_b, json!({}), &[]);
+        assert_eq!(s, 403, "a scoped token reached /lint");
+        let (s, _) = post(&app, "/lint", &t.global_only, json!({}), &[]);
+        assert_eq!(s, 403, "a scoped token reached /lint");
     }
 
     #[test]

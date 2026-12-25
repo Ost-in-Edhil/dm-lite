@@ -20,13 +20,23 @@ fn str_field<'a>(r: &'a Value, keys: &[&str]) -> Option<&'a str> {
 }
 
 fn first_line(s: &str) -> String {
-    s.lines().map(|l| l.trim_start_matches('#').trim()).find(|l| !l.is_empty()).unwrap_or("").chars().take(80).collect()
+    s.lines()
+        .map(|l| l.trim_start_matches('#').trim())
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .chars()
+        .take(80)
+        .collect()
 }
 
 /// Days from civil date (Howard Hinnant), used to turn an RFC3339 stamp into epoch-ms with no
 /// external date crate. Treats the time as UTC; ignores any fractional seconds / offset.
 fn rfc3339_ms(s: &str) -> i64 {
-    let num = |a: usize, n: usize| -> i64 { s.get(a..a + n).and_then(|x| x.parse::<i64>().ok()).unwrap_or(-1) };
+    let num = |a: usize, n: usize| -> i64 {
+        s.get(a..a + n)
+            .and_then(|x| x.parse::<i64>().ok())
+            .unwrap_or(-1)
+    };
     if s.len() < 19 {
         return 0;
     }
@@ -78,7 +88,9 @@ fn namespace_of(r: &Value) -> String {
 /// Original importance if the export carries one (0..=100), so migration preserves ranking
 /// weight instead of resetting to the kind default.
 fn importance_of(r: &Value) -> Option<i64> {
-    r.get("importance").and_then(|v| v.as_i64()).filter(|n| (0..=100).contains(n))
+    r.get("importance")
+        .and_then(|v| v.as_i64())
+        .filter(|n| (0..=100).contains(n))
 }
 
 /// Map one export record -> (kind, namespace, title, body, created_ms, importance). None if unusable.
@@ -101,7 +113,10 @@ fn map_record(r: &Value) -> Option<(Kind, String, String, String, i64, Option<i6
 /// characters) when it has one, and why.
 fn skip_line(n: usize, title: Option<&str>, why: &str) -> String {
     match title {
-        Some(t) => format!("skip line {n} ({}): {why}", t.chars().take(60).collect::<String>()),
+        Some(t) => format!(
+            "skip line {n} ({}): {why}",
+            t.chars().take(60).collect::<String>()
+        ),
         None => format!("skip line {n}: {why}"),
     }
 }
@@ -124,13 +139,15 @@ pub fn import_jsonl(m: &Memory, text: &str) -> (usize, usize) {
             }
         };
         match map_record(&r) {
-            Some((kind, ns, title, body, created, importance)) => match m.import_record_at(kind, &ns, &title, &body, created, importance) {
-                Ok(_) => ok += 1,
-                Err(e) => {
-                    skip += 1;
-                    eprintln!("{}", skip_line(i + 1, Some(&title), &format!("{e:#}")));
+            Some((kind, ns, title, body, created, importance)) => {
+                match m.import_record_at(kind, &ns, &title, &body, created, importance) {
+                    Ok(_) => ok += 1,
+                    Err(e) => {
+                        skip += 1;
+                        eprintln!("{}", skip_line(i + 1, Some(&title), &format!("{e:#}")));
+                    }
                 }
-            },
+            }
             None => {
                 skip += 1;
                 eprintln!("{}", skip_line(i + 1, None, "no title"));
@@ -149,7 +166,8 @@ fn fetch_export(url: &str, token: &str, ca_cert: Option<&str>) -> Result<String>
     let mut builder = crate::tls::http_builder().timeout(std::time::Duration::from_secs(180));
     if let Some(ca) = ca_cert {
         let pem = std::fs::read(ca).map_err(|e| anyhow!("read ca_cert {ca}: {e}"))?;
-        let cert = reqwest::Certificate::from_pem(&pem).map_err(|e| anyhow!("parse ca_cert {ca}: {e}"))?;
+        let cert =
+            reqwest::Certificate::from_pem(&pem).map_err(|e| anyhow!("parse ca_cert {ca}: {e}"))?;
         builder = builder.add_root_certificate(cert);
     }
     let http = builder.build()?;
@@ -160,12 +178,21 @@ fn fetch_export(url: &str, token: &str, ca_cert: Option<&str>) -> Result<String>
         // keep the source chain: reqwest's own message never names the TLS cause, `main`'s `{:#}` does
         .map_err(|e| anyhow::Error::new(e).context(format!("GET {base}/admin/export")))?;
     if !resp.status().is_success() {
-        anyhow::bail!("server {} on /admin/export: {}", resp.status().as_u16(), resp.text().unwrap_or_default().trim());
+        anyhow::bail!(
+            "server {} on /admin/export: {}",
+            resp.status().as_u16(),
+            resp.text().unwrap_or_default().trim()
+        );
     }
     Ok(resp.text().unwrap_or_default())
 }
 
-pub fn run(file: Option<String>, url: Option<String>, token: Option<String>, ca_cert: Option<String>) -> Result<()> {
+pub fn run(
+    file: Option<String>,
+    url: Option<String>,
+    token: Option<String>,
+    ca_cert: Option<String>,
+) -> Result<()> {
     let text = if let Some(u) = url {
         let t = token.ok_or_else(|| anyhow!("--url needs --token (the v1 admin token)"))?;
         fetch_export(&u, &t, ca_cert.as_deref())?
@@ -179,7 +206,9 @@ pub fn run(file: Option<String>, url: Option<String>, token: Option<String>, ca_
             std::fs::read_to_string(&f)?
         }
     } else {
-        return Err(anyhow!("migrate needs --file <jsonl> (or - for stdin), or --url <v1> --token <t>"));
+        return Err(anyhow!(
+            "migrate needs --file <jsonl> (or - for stdin), or --url <v1> --token <t>"
+        ));
     };
     let m = Memory::open()?;
     let (ok, skip) = import_jsonl(&m, &text);
@@ -204,7 +233,10 @@ mod tests {
         assert_eq!(ns, "resources/homelab");
         assert_eq!(title, "Ceph re-adoption");
         assert!(body.contains("auto re-adopt"));
-        assert!(created > 1_780_000_000_000, "created_at parsed to epoch-ms: {created}");
+        assert!(
+            created > 1_780_000_000_000,
+            "created_at parsed to epoch-ms: {created}"
+        );
         assert_eq!(importance, Some(75)); // original importance preserved, not reset to kind default
     }
 
@@ -223,7 +255,9 @@ mod tests {
         assert_eq!(importance, None); // no importance field -> fall back to kind default at write time
 
         // a genuinely unknown future kind still falls back to Memory, never dropped
-        let r2: Value = serde_json::from_str(r#"{"record_type":"some_future_kind","title":"x","body":"y"}"#).unwrap();
+        let r2: Value =
+            serde_json::from_str(r#"{"record_type":"some_future_kind","title":"x","body":"y"}"#)
+                .unwrap();
         assert_eq!(map_record(&r2).unwrap().0, Kind::Memory);
     }
 
@@ -233,11 +267,16 @@ mod tests {
     fn skipped_records_are_counted_and_named() {
         assert_eq!(skip_line(3, None, "no title"), "skip line 3: no title");
         let long = "t".repeat(80);
-        assert_eq!(skip_line(7, Some(&long), "why"), format!("skip line 7 ({}): why", "t".repeat(60)));
+        assert_eq!(
+            skip_line(7, Some(&long), "why"),
+            format!("skip line 7 ({}): why", "t".repeat(60))
+        );
 
         let dir = crate::testutil::tmp_dir("migrate");
         std::fs::create_dir_all(&dir).unwrap();
-        let mut l = crate::tools::LocalMemory::for_test(crate::sqlite::SqliteStore::open(&dir.join("t.db")).unwrap());
+        let mut l = crate::tools::LocalMemory::for_test(
+            crate::sqlite::SqliteStore::open(&dir.join("t.db")).unwrap(),
+        );
         // a scope-bound identity: its backdated record is refused, the others import
         l.set_scope_context(Some("room:a"), Some(vec!["room:a".into()]));
         let m = Memory::Local(l);
@@ -258,7 +297,11 @@ mod tests {
         let groups = crate::tls::tests::offered_groups(|url| {
             let _ = fetch_export(&url, "t", None);
         });
-        assert_eq!(groups.first(), Some(&rustls::NamedGroup::X25519MLKEM768), "{groups:?}");
+        assert_eq!(
+            groups.first(),
+            Some(&rustls::NamedGroup::X25519MLKEM768),
+            "{groups:?}"
+        );
     }
 
     // A pinned certificate is judged by rustls, stricter than the OpenSSL a 0.3.7 release used: a
@@ -279,12 +322,21 @@ mod tests {
             std::fs::write(&pem, cert.pem()).unwrap();
             crate::tls::install_provider();
             let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der());
-            let config = rustls::ServerConfig::builder().with_no_client_auth().with_single_cert(vec![cert.der().clone()], key.into()).unwrap();
+            let config = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.der().clone()], key.into())
+                .unwrap();
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let url = format!("https://127.0.0.1:{}", listener.local_addr().unwrap().port());
+            let url = format!(
+                "https://127.0.0.1:{}",
+                listener.local_addr().unwrap().port()
+            );
             let server = std::thread::spawn(move || {
                 let (sock, _) = listener.accept().unwrap();
-                let mut tls = rustls::StreamOwned::new(rustls::ServerConnection::new(std::sync::Arc::new(config)).unwrap(), sock);
+                let mut tls = rustls::StreamOwned::new(
+                    rustls::ServerConnection::new(std::sync::Arc::new(config)).unwrap(),
+                    sock,
+                );
                 // a refused certificate ends the handshake inside the first read
                 let (mut req, mut buf) = (Vec::new(), [0u8; 1024]);
                 while !req.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -293,7 +345,9 @@ mod tests {
                         Ok(n) => req.extend_from_slice(&buf[..n]),
                     }
                 }
-                let _ = tls.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                let _ = tls.write_all(
+                    b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                );
                 tls.conn.send_close_notify();
                 let _ = tls.flush();
             });
@@ -303,8 +357,14 @@ mod tests {
             format!("{:#}", out.expect_err("no export behind this server"))
         };
         let err = pull(true);
-        assert!(err.contains("CaUsedAsEndEntity"), "the cause must reach the user: {err}");
+        assert!(
+            err.contains("CaUsedAsEndEntity"),
+            "the cause must reach the user: {err}"
+        );
         let err = pull(false);
-        assert!(err.contains("server 404 on /admin/export"), "past TLS to the server: {err}");
+        assert!(
+            err.contains("server 404 on /admin/export"),
+            "past TLS to the server: {err}"
+        );
     }
 }

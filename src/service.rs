@@ -21,7 +21,10 @@ fn dmem_bin() -> Result<String> {
 }
 
 fn run_ok(cmd: &str, args: &[&str]) -> Result<()> {
-    let st = Command::new(cmd).args(args).status().map_err(|e| anyhow!("run {cmd}: {e}"))?;
+    let st = Command::new(cmd)
+        .args(args)
+        .status()
+        .map_err(|e| anyhow!("run {cmd}: {e}"))?;
     if !st.success() {
         bail!("`{cmd} {}` failed", args.join(" "));
     }
@@ -52,8 +55,12 @@ pub fn install(addr: &str) -> Result<()> {
     let data_dir = config::data_dir()?.to_string_lossy().into_owned();
     platform::install(addr, &token, &tenant, &data_dir)?;
     write_server_config(addr, &token, &tenant)?;
-    let cfg = config::config_path().map(|p| p.display().to_string()).unwrap_or_default();
-    println!("dmem: service '{NAME}' installed + started -> `dmem serve` on {addr}, tenant '{tenant}'");
+    let cfg = config::config_path()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    println!(
+        "dmem: service '{NAME}' installed + started -> `dmem serve` on {addr}, tenant '{tenant}'"
+    );
     println!("  clients connect via the [server] block in {cfg}");
     println!("  manage it:  dmem service status | stop | start | restart | uninstall");
     Ok(())
@@ -105,7 +112,8 @@ fn write_server_config(addr: &str, token: &str, tenant: &str) -> Result<()> {
 /// Set `tenant` and a fresh `[server]` (url, token) in the existing config text and keep every
 /// other key (data_dir, ...). Refuses text that is not valid TOML instead of replacing it.
 fn merge_server_config(existing: &str, addr: &str, token: &str, tenant: &str) -> Result<String> {
-    let mut doc: toml::Table = toml::from_str(existing).map_err(|e| anyhow!("config.toml is not valid TOML, nothing changed: {e}"))?;
+    let mut doc: toml::Table = toml::from_str(existing)
+        .map_err(|e| anyhow!("config.toml is not valid TOML, nothing changed: {e}"))?;
     doc.insert("tenant".into(), toml::Value::String(tenant.to_string()));
     // Fresh table: the old server's ca_cert, client_* and insecure keys do not apply to the daemon.
     let mut server = toml::Table::new();
@@ -119,7 +127,11 @@ fn merge_server_config(existing: &str, addr: &str, token: &str, tenant: &str) ->
 /// first `__`. A tenant with `-` or `__` would give an ignored or mis-bound token, so refuse it.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn check_unit_tenant(tenant: &str) -> Result<()> {
-    if tenant.contains("__") || !tenant.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
+    if tenant.contains("__")
+        || !tenant
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    {
         bail!("tenant {tenant:?} cannot be used for a systemd unit: use only a-z, 0-9 and single '_' (no '-' or '__')");
     }
     Ok(())
@@ -131,7 +143,9 @@ mod platform {
     use super::*;
 
     fn plist() -> Result<PathBuf> {
-        Ok(home()?.join("Library/LaunchAgents").join(format!("{NAME}.plist")))
+        Ok(home()?
+            .join("Library/LaunchAgents")
+            .join(format!("{NAME}.plist")))
     }
 
     /// Escape a value for an XML text node (the plist is XML). Paths and tokens go into
@@ -150,7 +164,12 @@ mod platform {
         if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let log = xml_escape(&home()?.join("Library/Logs/dmem-serve.log").display().to_string());
+        let log = xml_escape(
+            &home()?
+                .join("Library/Logs/dmem-serve.log")
+                .display()
+                .to_string(),
+        );
         // tenant is already canonical ([a-z0-9_-]); uppercased it stays a safe env-var key.
         let tenant_env = format!("DM_TOKEN_{}", tenant.to_uppercase());
         let content = format!(
@@ -181,7 +200,9 @@ mod platform {
 
     pub fn uninstall() -> Result<()> {
         let p = plist()?;
-        let _ = Command::new("launchctl").args(["unload", &p.to_string_lossy()]).output();
+        let _ = Command::new("launchctl")
+            .args(["unload", &p.to_string_lossy()])
+            .output();
         if p.exists() {
             std::fs::remove_file(&p)?;
         }
@@ -202,11 +223,16 @@ mod platform {
     }
 
     pub fn status() -> Result<()> {
-        let out = Command::new("launchctl").args(["list", NAME]).output().map_err(|e| anyhow!("launchctl: {e}"))?;
+        let out = Command::new("launchctl")
+            .args(["list", NAME])
+            .output()
+            .map_err(|e| anyhow!("launchctl: {e}"))?;
         if out.status.success() {
             println!("dmem service '{NAME}': RUNNING (launchd)");
         } else {
-            println!("dmem service '{NAME}': stopped (not loaded). start with `dmem service start`");
+            println!(
+                "dmem service '{NAME}': stopped (not loaded). start with `dmem service start`"
+            );
         }
         Ok(())
     }
@@ -218,7 +244,9 @@ mod platform {
     use super::*;
 
     fn unit() -> Result<PathBuf> {
-        Ok(home()?.join(".config/systemd/user").join(format!("{NAME}.service")))
+        Ok(home()?
+            .join(".config/systemd/user")
+            .join(format!("{NAME}.service")))
     }
 
     pub fn install(addr: &str, token: &str, tenant: &str, data_dir: &str) -> Result<()> {
@@ -256,12 +284,16 @@ mod platform {
     }
 
     pub fn uninstall() -> Result<()> {
-        let _ = Command::new("systemctl").args(["--user", "disable", "--now", NAME]).output();
+        let _ = Command::new("systemctl")
+            .args(["--user", "disable", "--now", NAME])
+            .output();
         let u = unit()?;
         if u.exists() {
             std::fs::remove_file(&u)?;
         }
-        let _ = Command::new("systemctl").args(["--user", "daemon-reload"]).output();
+        let _ = Command::new("systemctl")
+            .args(["--user", "daemon-reload"])
+            .output();
         Ok(())
     }
 
@@ -289,12 +321,24 @@ mod platform {
     fn unsupported() -> Result<()> {
         bail!("`dmem service` supports macOS (launchd) and Linux (systemd); on this OS run `dmem serve` directly or use your platform's service manager")
     }
-    pub fn install(_a: &str, _t: &str, _n: &str, _d: &str) -> Result<()> { unsupported() }
-    pub fn uninstall() -> Result<()> { unsupported() }
-    pub fn start() -> Result<()> { unsupported() }
-    pub fn stop() -> Result<()> { unsupported() }
-    pub fn restart() -> Result<()> { unsupported() }
-    pub fn status() -> Result<()> { unsupported() }
+    pub fn install(_a: &str, _t: &str, _n: &str, _d: &str) -> Result<()> {
+        unsupported()
+    }
+    pub fn uninstall() -> Result<()> {
+        unsupported()
+    }
+    pub fn start() -> Result<()> {
+        unsupported()
+    }
+    pub fn stop() -> Result<()> {
+        unsupported()
+    }
+    pub fn restart() -> Result<()> {
+        unsupported()
+    }
+    pub fn status() -> Result<()> {
+        unsupported()
+    }
 }
 
 #[cfg(test)]
@@ -310,7 +354,10 @@ mod tests {
         assert_eq!(t["tenant"].as_str(), Some("b"));
         assert_eq!(t["server"]["url"].as_str(), Some("http://127.0.0.1:1"));
         assert_eq!(t["server"]["token"].as_str(), Some("tok"));
-        assert!(t["server"].get("ca_cert").is_none(), "old server's cert does not stay");
+        assert!(
+            t["server"].get("ca_cert").is_none(),
+            "old server's cert does not stay"
+        );
         assert!(merge_server_config("not = = toml", "127.0.0.1:1", "tok", "b").is_err());
     }
 
